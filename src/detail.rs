@@ -1,0 +1,811 @@
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
+use std::path::Path;
+use std::sync::LazyLock;
+
+use anyhow::Result;
+use memchr::memmem;
+use regex::Regex;
+use serde::Deserialize;
+use serde_json::{Value, value::RawValue};
+use tiktoken_rs::{CoreBPE, o200k_base_singleton};
+
+use crate::index::{Request, Session};
+use crate::journal::{self, Client, Frame};
+
+struct Call {
+    offset: i64,
+    issuer: Option<usize>,
+    tool: Tool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Tool {
+    name: String,
+    pub description: String,
+}
+
+#[derive(Debug)]
+pub struct Output {
+    pub tool: Tool,
+    pub issuer: Option<usize>,
+    pub estimate: i64,
+}
+
+impl Output {
+    pub fn route(&self, received: usize) -> String {
+        let source = self
+            .issuer
+            .map_or_else(|| "—".into(), |issuer| format!("#{}", issuer + 1));
+        format!("{source} → #{received}")
+    }
+}
+
+#[derive(Default)]
+pub struct Attribution {
+    pub by_request: Vec<Vec<Output>>,
+    pub calls_by_request: Vec<Vec<Tool>>,
+    pub unassigned_calls: usize,
+    pub has_script_references: bool,
+    pub unmatched: usize,
+    pub partial: usize,
+}
+
+impl Attribution {
+    fn with_requests(requests: usize) -> Self {
+        Self {
+            by_request: (0..requests).map(|_| Vec::new()).collect(),
+            calls_by_request: vec![Vec::new(); requests],
+            ..Self::default()
+        }
+    }
+
+    pub fn call_count(&self) -> usize {
+        self.calls_by_request.iter().map(Vec::len).sum::<usize>() + self.unassigned_calls
+    }
+
+    pub fn largest(&self) -> Vec<(usize, &Output)> {
+        let mut largest = self
+            .by_request
+            .iter()
+            .enumerate()
+            .flat_map(|(i, outputs)| outputs.iter().map(move |output| (i + 1, output)))
+            .collect::<Vec<_>>();
+        largest.sort_by_key(|(_, output)| std::cmp::Reverse(output.estimate));
+        largest.truncate(5);
+        largest
+    }
+}
+
+#[derive(Deserialize)]
+struct CodexTool<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    call_id: Option<&'a str>,
+    id: Option<&'a str>,
+    name: Option<&'a str>,
+    namespace: Option<&'a str>,
+    #[serde(borrow)]
+    arguments: Option<&'a RawValue>,
+    #[serde(borrow)]
+    input: Option<&'a RawValue>,
+    #[serde(borrow)]
+    output: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeBlocks<'a> {
+    #[serde(borrow)]
+    content: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeTool<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    id: Option<&'a str>,
+    tool_use_id: Option<&'a str>,
+    name: Option<&'a str>,
+    #[serde(borrow)]
+    input: Option<&'a RawValue>,
+    #[serde(borrow)]
+    content: Option<&'a RawValue>,
+}
+
+struct Collector<'a> {
+    session: &'a Session,
+    requests: &'a [Request],
+    compactions: &'a [i64],
+    calls: HashMap<String, Call>,
+    seen_results: HashSet<String>,
+    data: Attribution,
+}
+
+impl Collector<'_> {
+    fn add_call(
+        &mut self,
+        offset: i64,
+        id: &str,
+        name: &str,
+        namespace: Option<&str>,
+        input: Option<&RawValue>,
+    ) {
+        let Entry::Vacant(entry) = self.calls.entry(id.to_owned()) else {
+            return;
+        };
+        let issuer = issuer(self.session.client, self.requests, self.compactions, offset);
+        let arguments = input.and_then(decode_arguments);
+        let references = arguments
+            .as_ref()
+            .filter(|_| name == "exec" && matches!(namespace, None | Some("functions")))
+            .and_then(|value| value.as_str().or_else(|| value.get("code")?.as_str()))
+            .map_or_else(Vec::new, script_tools);
+        self.data.has_script_references |= !references.is_empty();
+
+        let tool_name = match namespace.filter(|namespace| !namespace.is_empty()) {
+            Some(namespace) => crate::label(&format!("{namespace}.{name}"), 68),
+            None => crate::label(name, 68),
+        };
+        let description = if references.is_empty() {
+            match arguments
+                .as_ref()
+                .and_then(|value| subject(name, value, self.session.cwd.as_deref()))
+            {
+                Some(subject) => format!("{tool_name} · {subject}"),
+                None => tool_name.clone(),
+            }
+        } else {
+            format!("{tool_name} ↳ {}", references.join(", "))
+        };
+        let tool = Tool {
+            name: tool_name,
+            description,
+        };
+        if let Some(issuer) = issuer {
+            self.data.calls_by_request[issuer].push(tool.clone());
+        } else {
+            self.data.unassigned_calls += 1;
+        }
+        entry.insert(Call {
+            offset,
+            issuer,
+            tool,
+        });
+    }
+
+    fn add_result(&mut self, offset: i64, id: &str, content: Option<&RawValue>) {
+        if !self.seen_results.insert(id.to_owned()) {
+            return;
+        }
+        let eligible = self.calls.get(id).and_then(|call| {
+            let request = recipient(
+                self.session.client,
+                self.requests,
+                self.compactions,
+                call.offset,
+                offset,
+            )?;
+            Some((call, request))
+        });
+        let Some((call, request)) = eligible else {
+            self.data.unmatched += 1;
+            return;
+        };
+
+        let (tokens, complete) = estimate(content);
+        if !complete {
+            self.data.partial += 1;
+        }
+        if tokens > 0 {
+            self.data.by_request[request].push(Output {
+                tool: call.tool.clone(),
+                issuer: call.issuer,
+                estimate: tokens,
+            });
+        }
+    }
+
+    fn codex(&mut self, frame: Frame<'_>, offset: i64) {
+        let Some(value) = frame.payload.filter(|_| frame.kind == "response_item") else {
+            return;
+        };
+        let Ok(tool) = serde_json::from_str::<CodexTool<'_>>(value.get()) else {
+            return;
+        };
+        match tool.kind {
+            "function_call" | "custom_tool_call" | "mcp_tool_call" => {
+                if let (Some(id), Some(name)) = (tool.call_id.or(tool.id), tool.name) {
+                    self.add_call(
+                        offset,
+                        id,
+                        name,
+                        tool.namespace,
+                        tool.arguments.or(tool.input),
+                    );
+                }
+            }
+            "function_call_output" | "custom_tool_call_output" | "mcp_tool_call_output" => {
+                if let Some(id) = tool.call_id {
+                    self.add_result(offset, id, tool.output);
+                } else {
+                    self.data.unmatched += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn claude(&mut self, frame: Frame<'_>, offset: i64) {
+        let Some(message) = frame
+            .message
+            .filter(|_| matches!(frame.kind, "user" | "assistant"))
+        else {
+            return;
+        };
+        let Ok(message) = serde_json::from_str::<ClaudeBlocks<'_>>(message.get()) else {
+            return;
+        };
+        let Some(content) = message
+            .content
+            .filter(|content| content.get().starts_with('['))
+        else {
+            return;
+        };
+        let Ok(blocks) = serde_json::from_str::<Vec<ClaudeTool<'_>>>(content.get()) else {
+            return;
+        };
+        for block in blocks {
+            match block.kind {
+                "tool_use" => {
+                    if let (Some(id), Some(name)) = (block.id, block.name) {
+                        self.add_call(offset, id, name, None, block.input);
+                    }
+                }
+                "tool_result" => {
+                    if let Some(id) = block.tool_use_id {
+                        self.add_result(offset, id, block.content);
+                    } else {
+                        self.data.unmatched += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn epoch(compactions: &[i64], offset: i64) -> usize {
+    compactions.partition_point(|marker| *marker <= offset)
+}
+
+fn issuer(
+    client: Client,
+    requests: &[Request],
+    compactions: &[i64],
+    called_at: i64,
+) -> Option<usize> {
+    let after = requests.partition_point(|request| request.offset <= called_at);
+    let index = match client {
+        Client::Codex => after,
+        Client::Claude => after.checked_sub(1)?,
+    };
+    let request = requests.get(index)?;
+    (epoch(compactions, request.offset) == epoch(compactions, called_at)).then_some(index)
+}
+
+fn recipient(
+    client: Client,
+    requests: &[Request],
+    compactions: &[i64],
+    called_at: i64,
+    returned_at: i64,
+) -> Option<usize> {
+    if called_at > returned_at {
+        return None;
+    }
+    let after_result = requests.partition_point(|request| request.offset <= returned_at);
+    let next = if client == Client::Codex {
+        // Codex can record a call and its output before the usage for the
+        // request that issued it. That request could not see its own result.
+        let issuer = requests.partition_point(|request| request.offset <= called_at);
+        after_result.max(issuer + 1)
+    } else {
+        after_result
+    };
+    let request = requests.get(next)?;
+    let target_epoch = epoch(compactions, request.offset);
+    (epoch(compactions, returned_at) == target_epoch
+        && epoch(compactions, called_at) == target_epoch)
+        .then_some(next)
+}
+
+fn tool_lines(client: Client) -> memmem::Finder<'static> {
+    match client {
+        Client::Codex => memmem::Finder::new(b"_call"),
+        Client::Claude => memmem::Finder::new(b"\"tool_"),
+    }
+}
+
+pub fn collect(
+    session: &Session,
+    requests: &[Request],
+    compactions: &[i64],
+) -> Result<Attribution> {
+    let mut collector = Collector {
+        session,
+        requests,
+        compactions,
+        calls: HashMap::new(),
+        seen_results: HashSet::new(),
+        data: Attribution::with_requests(requests.len()),
+    };
+    let tool_lines = tool_lines(session.client);
+    journal::scan(
+        &session.path,
+        session.stamp,
+        0,
+        session.offset,
+        |offset, line| {
+            if tool_lines.find(line).is_some()
+                && let Ok(frame) = Frame::read(line)
+                && !frame.sidechain
+            {
+                match session.client {
+                    Client::Codex => collector.codex(frame, offset),
+                    Client::Claude => collector.claude(frame, offset),
+                }
+            }
+            Ok(())
+        },
+    )?;
+    for outputs in &mut collector.data.by_request {
+        outputs.sort_by_key(|output| std::cmp::Reverse(output.estimate));
+    }
+    Ok(collector.data)
+}
+
+pub fn call_summary(calls: &[Tool]) -> String {
+    let mut counts = BTreeMap::new();
+    for call in calls {
+        *counts.entry(&call.description).or_insert(0) += 1;
+    }
+    counts
+        .into_iter()
+        .map(|(description, count)| {
+            if count == 1 {
+                description.clone()
+            } else {
+                format!("{description} ×{count}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("  ·  ")
+}
+
+pub struct RequestChange {
+    pub compacted: bool,
+    pub model_changed: bool,
+    pub delta: Option<i64>,
+    pub tool_tokens: Option<i64>,
+    pub remainder: Option<i64>,
+}
+
+pub fn request_change(
+    previous: Option<&Request>,
+    request: &Request,
+    outputs: &[Output],
+    compactions: &[i64],
+) -> RequestChange {
+    let compacted = previous.is_some_and(|previous| {
+        epoch(compactions, previous.offset) != epoch(compactions, request.offset)
+    });
+    let model_changed = previous.is_some_and(|previous| previous.model != request.model);
+    let delta = previous.map(|previous| request.usage.input - previous.usage.input);
+    let tool_tokens = outputs.iter().map(|output| output.estimate).sum::<i64>();
+    let remainder = delta
+        .filter(|&delta| !compacted && !model_changed && delta >= tool_tokens)
+        .map(|delta| delta - tool_tokens);
+    RequestChange {
+        compacted,
+        model_changed,
+        delta,
+        tool_tokens: (tool_tokens > 0).then_some(tool_tokens),
+        remainder,
+    }
+}
+
+fn decode_arguments(raw: &RawValue) -> Option<Value> {
+    let value: Value = serde_json::from_str(raw.get()).ok()?;
+    Some(match value {
+        Value::String(nested) => serde_json::from_str(&nested).unwrap_or(Value::String(nested)),
+        _ => value,
+    })
+}
+
+fn subject(tool: &str, value: &Value, cwd: Option<&str>) -> Option<String> {
+    if let Some(file) = value
+        .get("file_path")
+        .or_else(|| value.get("path"))
+        .and_then(Value::as_str)
+    {
+        let path = Path::new(file);
+        let display = if path.is_absolute() {
+            cwd.and_then(|cwd| path.strip_prefix(cwd).ok())
+                .filter(|relative| !relative.as_os_str().is_empty())
+                .or_else(|| path.file_name().map(Path::new))
+                .unwrap_or(path)
+        } else {
+            path
+        };
+        return Some(crate::label(&display.to_string_lossy(), 74));
+    }
+    if matches!(
+        tool,
+        "Bash" | "shell" | "shell_command" | "exec_command" | "run_terminal_command" | "Terminal"
+    ) {
+        return value
+            .get("command")
+            .or_else(|| value.get("cmd"))
+            .and_then(Value::as_str)
+            .and_then(command_label);
+    }
+    None
+}
+
+fn script_tools(source: &str) -> Vec<String> {
+    // The journal holds the script and its combined result. Skip quoted
+    // strings and comments and keep only the names the script refers to.
+    static REFERENCES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r#"(?s)"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\x60(?:[^\x60\\]|\\.)*\x60"#,
+            r"|//[^\r\n]*|/\*.*?\*/",
+            r"|\btools\s*\.\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\("
+        ))
+        .expect("static script reference pattern")
+    });
+    let mut seen = HashSet::new();
+    REFERENCES
+        .captures_iter(source)
+        .filter_map(|captures| {
+            let name = captures.get(1)?.as_str();
+            let rest = &source[captures.get(0)?.end()..];
+            let command = (name == "exec_command")
+                .then(|| literal_command(rest))
+                .flatten();
+            let display = command.unwrap_or_else(|| {
+                let name = name.strip_prefix("mcp__codex_apps__").unwrap_or(name);
+                crate::label(&name.replace("__", "."), 68)
+            });
+            seen.insert(display.clone()).then_some(display)
+        })
+        .collect()
+}
+
+fn literal_command(arguments: &str) -> Option<String> {
+    let object = arguments.trim_start().strip_prefix('{')?.trim_start();
+    let (key, value) = object.split_once(':')?;
+    if !matches!(key.trim(), "cmd" | "\"cmd\"" | "'cmd'" | "command") {
+        return None;
+    }
+    let value = value.trim_start();
+    let quote = value.chars().next()?;
+    if !matches!(quote, '"' | '\'' | '\x60') {
+        return None;
+    }
+    let (command, _) = value[1..].split_once(quote)?;
+    command_label(command)
+}
+
+fn command_label(command: &str) -> Option<String> {
+    // Only show an executable and a recognized subcommand. Arguments and
+    // environment assignments can contain credentials or private data.
+    let mut words = command.split_whitespace();
+    let first = words.find(|word| !word.contains('='))?;
+    let base = Path::new(first).file_name()?.to_str()?;
+    let executables = [
+        "bash",
+        "bundle",
+        "bun",
+        "cargo",
+        "cat",
+        "clang",
+        "cmake",
+        "codex",
+        "curl",
+        "deno",
+        "docker",
+        "find",
+        "git",
+        "go",
+        "grep",
+        "head",
+        "jq",
+        "ls",
+        "make",
+        "mvn",
+        "node",
+        "npm",
+        "npx",
+        "php",
+        "pip",
+        "pnpm",
+        "pytest",
+        "python",
+        "python3",
+        "readlink",
+        "rg",
+        "ruby",
+        "rustc",
+        "sed",
+        "sh",
+        "sort",
+        "swift",
+        "tail",
+        "uv",
+        "wc",
+        "xcodebuild",
+        "yarn",
+        "zsh",
+    ];
+    if !executables.contains(&base) {
+        return None;
+    }
+    let subcommands = [
+        "build",
+        "check",
+        "clippy",
+        "diff",
+        "exec",
+        "fetch",
+        "fmt",
+        "install",
+        "lint",
+        "list",
+        "log",
+        "ls-files",
+        "run",
+        "show",
+        "status",
+        "test",
+        "typecheck",
+    ];
+    match words.next() {
+        Some(subcommand) if subcommands.contains(&subcommand) => {
+            Some(format!("{base} {subcommand}"))
+        }
+        _ => Some(base.to_owned()),
+    }
+}
+
+fn estimate(raw: Option<&RawValue>) -> (i64, bool) {
+    let Some(raw) = raw else {
+        return (0, false);
+    };
+    match serde_json::from_str::<Value>(raw.get()) {
+        Ok(content) => text_tokens(&content, o200k_base_singleton()),
+        Err(_) => (0, false),
+    }
+}
+
+fn text_tokens(value: &Value, bpe: &CoreBPE) -> (i64, bool) {
+    match value {
+        Value::String(text) => {
+            // Bound the tokenizer's work on a single long line (for example an encoded blob).
+            // Chunk boundaries can affect merges, so the result remains an estimate.
+            let mut rest = text.as_str();
+            let mut count = 0;
+            while !rest.is_empty() {
+                let end = rest.floor_char_boundary(rest.len().min(32 * 1024));
+                let (chunk, tail) = rest.split_at(end);
+                count += bpe.encode_ordinary(chunk).len() as i64;
+                rest = tail;
+            }
+            (count, true)
+        }
+        Value::Array(items) => items.iter().fold((0, true), |(sum, complete), item| {
+            let (count, counted) = text_tokens(item, bpe);
+            (sum + count, complete && counted)
+        }),
+        Value::Object(block)
+            if matches!(
+                block.get("type").and_then(Value::as_str),
+                Some("text" | "input_text" | "output_text") | None
+            ) =>
+        {
+            block
+                .get("text")
+                .map_or((0, false), |text| text_tokens(text, bpe))
+        }
+        _ => (0, false),
+    }
+}
+
+pub fn show(
+    out: &mut dyn Write,
+    session: &Session,
+    requests: &[Request],
+    compactions: &[i64],
+) -> Result<()> {
+    writeln!(
+        out,
+        "{}  {}  {}",
+        session.client.name(),
+        crate::label(session.project(), 50),
+        crate::label(&session.key, 80),
+    )?;
+    if requests.is_empty() {
+        writeln!(out, "This journal contains no usable model usage counters.")?;
+        return Ok(());
+    }
+
+    let data = match collect(session, requests, compactions) {
+        Ok(data) => data,
+        Err(_) => {
+            writeln!(
+                out,
+                "Tool output is unavailable because the indexed journal could not be read."
+            )?;
+            Attribution::with_requests(requests.len())
+        }
+    };
+
+    writeln!(
+        out,
+        "\nRequest counts are from client journals. Tool output uses local o200k estimates."
+    )?;
+    let largest = data.largest();
+    if !largest.is_empty() {
+        writeln!(
+            out,
+            "\nLargest tool results (called → received, estimated tokens)"
+        )?;
+        for (request, output) in largest {
+            write!(out, "  {:<14}  ", output.route(request))?;
+            write_output(out, output)?;
+        }
+    }
+    if data.has_script_references {
+        writeln!(
+            out,
+            "  ↳ Tool names found in a script. Its result has a combined estimate."
+        )?;
+    }
+    writeln!(
+        out,
+        "\n{:>4}  {:<14}  {:>10}  {:>10}  {:>10}  {:>12}  {:>11}  {:>12}",
+        "#", "TIME", "INPUT", "CACHE READ", "OUTPUT", "INPUT CHANGE", "TOOLS ~", "REMAINDER ~",
+    )?;
+
+    let mut totals = BTreeMap::<&str, i64>::new();
+    let mut prev: Option<&Request> = None;
+    for (i, (request, outputs)) in requests.iter().zip(&data.by_request).enumerate() {
+        let change = request_change(prev, request, outputs, compactions);
+        let time = crate::local(request.at, "%m-%d %H:%M:%S");
+        if change.compacted {
+            writeln!(out, "      [context compacted]")?;
+        }
+        if change.model_changed {
+            let model = request.model.as_deref().unwrap_or("unknown");
+            writeln!(out, "      [model changed to {}]", crate::label(model, 35))?;
+        }
+        writeln!(
+            out,
+            "{:>4}  {:<14}  {:>10}  {:>10}  {:>10}  {:>12}  {:>11}  {:>12}",
+            i + 1,
+            time,
+            crate::grouped(request.usage.input),
+            crate::number(request.usage.cached),
+            crate::grouped(request.usage.output),
+            change.delta.map_or_else(|| "—".to_owned(), crate::signed),
+            crate::number(change.tool_tokens),
+            crate::number(change.remainder),
+        )?;
+        for output in outputs.iter().take(3) {
+            write!(out, "      ")?;
+            write_output(out, output)?;
+        }
+        if outputs.len() > 3 {
+            writeln!(out, "      {} more tool results", outputs.len() - 3)?;
+        }
+        let called = call_summary(&data.calls_by_request[i]);
+        if !called.is_empty() {
+            writeln!(out, "      Called  {called}")?;
+        }
+        for output in outputs {
+            *totals.entry(&output.tool.name).or_default() += output.estimate;
+        }
+        prev = Some(request);
+    }
+
+    if !totals.is_empty() {
+        let mut totals = totals.into_iter().collect::<Vec<_>>();
+        totals.sort_by_key(|(_, estimate)| std::cmp::Reverse(*estimate));
+        writeln!(out, "\nEstimated tool output by tool")?;
+        for (tool, estimate) in totals {
+            writeln!(out, "  ~{:>10}  {tool}", crate::grouped(estimate))?;
+        }
+    }
+    if data.unmatched > 0 || data.partial > 0 {
+        writeln!(
+            out,
+            "\n{} tool result(s) lack a matching request. {} lack some or all visible text.",
+            data.unmatched, data.partial,
+        )?;
+    }
+    if data.unassigned_calls > 0 {
+        writeln!(
+            out,
+            "{} observed call(s) lack a matching request.",
+            data.unassigned_calls
+        )?;
+    }
+    if session.bad_records > 0 {
+        writeln!(out, "{} unreadable journal record(s).", session.bad_records)?;
+    }
+    Ok(())
+}
+
+fn write_output(out: &mut dyn Write, output: &Output) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "~{:>8}  {}",
+        crate::grouped(output.estimate),
+        output.tool.description
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::Usage;
+
+    fn requests(offsets: &[i64]) -> Vec<Request> {
+        offsets
+            .iter()
+            .map(|&offset| Request {
+                offset,
+                at: None,
+                model: None,
+                usage: Usage {
+                    input: 0,
+                    cached: None,
+                    output: 0,
+                },
+            })
+            .collect()
+    }
+
+    #[test]
+    fn receipt_follows_the_codex_issuing_request() {
+        let requests = requests(&[10, 30, 60, 90]);
+        assert_eq!(issuer(Client::Codex, &requests, &[], 20), Some(1));
+        assert_eq!(issuer(Client::Claude, &requests, &[], 20), Some(0));
+        assert_eq!(issuer(Client::Codex, &requests, &[22], 20), None);
+        assert_eq!(issuer(Client::Claude, &requests, &[15], 20), None);
+        assert_eq!(recipient(Client::Codex, &requests, &[], 20, 25), Some(2));
+        assert_eq!(recipient(Client::Codex, &requests, &[], 20, 40), Some(2));
+        assert_eq!(recipient(Client::Claude, &requests, &[], 20, 25), Some(1));
+        assert_eq!(recipient(Client::Codex, &requests, &[45], 20, 40), None);
+        assert_eq!(recipient(Client::Codex, &requests, &[], 67, 69), None);
+    }
+
+    #[test]
+    fn command_labels_discard_arguments_and_assignments() {
+        assert_eq!(
+            command_label("ENV_TOKEN=secret /usr/local/bin/npm test --token=hidden").as_deref(),
+            Some("npm test"),
+        );
+        assert_eq!(command_label("unknown-with-private-name --arg"), None);
+    }
+
+    #[test]
+    fn estimates_use_text_and_flag_opaque_blocks() {
+        let raw = RawValue::from_string(
+            r#"[{"type":"input_text","text":"Hello world"},{"type":"input_image","image_url":"opaque"}]"#
+                .to_owned(),
+        )
+        .unwrap();
+        assert_eq!(estimate(Some(&raw)), (2, false));
+    }
+}

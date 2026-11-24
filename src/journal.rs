@@ -1,0 +1,404 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fs::{self, File, Metadata};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use chrono::DateTime;
+use memchr::memmem;
+use serde::Deserialize;
+use serde_json::value::RawValue;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
+pub enum Client {
+    Claude,
+    Codex,
+}
+
+impl Client {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            "claude" => Self::Claude,
+            "codex" => Self::Codex,
+            _ => unreachable!("invalid client in the Lens index"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Journal {
+    pub client: Client,
+    pub path: PathBuf,
+    pub key: String,
+    pub stamp: FileStamp,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FileStamp {
+    pub dev: i64,
+    pub ino: i64,
+    pub size: i64,
+    pub mtime: i64,
+    pub mtime_ns: i64,
+}
+
+impl FileStamp {
+    pub fn from_meta(meta: &Metadata) -> Self {
+        Self {
+            dev: meta.dev() as i64,
+            ino: meta.ino() as i64,
+            size: meta.len() as i64,
+            mtime: meta.mtime(),
+            mtime_ns: meta.mtime_nsec(),
+        }
+    }
+
+    pub fn same_file(self, other: Self) -> bool {
+        self.dev == other.dev && self.ino == other.ino
+    }
+}
+
+pub struct Discovery {
+    pub journals: Vec<Journal>,
+    pub roots_found: usize,
+    pub unreadable: usize,
+}
+
+impl Discovery {
+    pub fn read(claude: &Path, codex: &Path) -> Self {
+        let roots = [
+            (Client::Claude, claude.join("projects")),
+            (Client::Codex, codex.join("sessions")),
+            (Client::Codex, codex.join("archived_sessions")),
+        ];
+        let mut discovery = Self {
+            journals: Vec::new(),
+            roots_found: 0,
+            unreadable: 0,
+        };
+        let mut journals = HashMap::new();
+        for (client, root) in roots {
+            match fs::symlink_metadata(&root) {
+                Ok(meta) if meta.is_dir() => {
+                    discovery.roots_found += 1;
+                    discovery.walk(client, &root, &mut journals);
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => discovery.unreadable += 1,
+            }
+        }
+        discovery.journals = journals.into_values().collect();
+        discovery
+            .journals
+            .sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        discovery
+    }
+
+    fn walk(&mut self, client: Client, root: &Path, journals: &mut HashMap<String, Journal>) {
+        let entries = match fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(_) => {
+                self.unreadable += 1;
+                return;
+            }
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                self.unreadable += 1;
+                continue;
+            };
+            let Ok(kind) = entry.file_type() else {
+                self.unreadable += 1;
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                // Child journals have their own counters and may replay a parent transcript.
+                if client == Client::Codex || entry.file_name() != "subagents" {
+                    self.walk(client, &path, journals);
+                }
+                continue;
+            }
+            if !kind.is_file() || path.extension().is_none_or(|ext| ext != "jsonl") {
+                continue;
+            }
+            if path.to_str().is_none() {
+                self.unreadable += 1;
+                continue;
+            }
+            let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                self.unreadable += 1;
+                continue;
+            };
+            if (client == Client::Codex && !name.starts_with("rollout-"))
+                || (client == Client::Claude && name.starts_with("agent-"))
+            {
+                continue;
+            }
+            let native_id = name
+                .get(name.len().saturating_sub(36)..)
+                .filter(|id| is_uuid(id))
+                .unwrap_or(name);
+            let key = format!("{}:{native_id}", client.id());
+            // The active root is read first. A duplicate archive is a second copy of that session.
+            if journals.contains_key(&key) {
+                continue;
+            }
+            match entry.metadata() {
+                Ok(meta) => {
+                    journals.insert(
+                        key.clone(),
+                        Journal {
+                            client,
+                            path,
+                            key,
+                            stamp: FileStamp::from_meta(&meta),
+                        },
+                    );
+                }
+                Err(_) => self.unreadable += 1,
+            }
+        }
+    }
+}
+
+fn is_uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(i, byte)| match i {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
+pub fn scan(
+    path: &Path,
+    stamp: FileStamp,
+    start: i64,
+    end: i64,
+    mut visit: impl FnMut(i64, &[u8]) -> Result<()>,
+) -> Result<i64> {
+    let file = File::open(path).context("open journal")?;
+    let opened = FileStamp::from_meta(&file.metadata()?);
+    if !stamp.same_file(opened) || opened.size < end {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "journal moved or was truncated during the read",
+        )
+        .into());
+    }
+    let mut input = BufReader::with_capacity(128 * 1024, file);
+    input.seek(SeekFrom::Start(start as u64))?;
+    let mut input = input.take((end - start) as u64);
+    let mut position = start;
+    let mut line = Vec::with_capacity(16 * 1024);
+    loop {
+        line.clear();
+        let count = input.read_until(b'\n', &mut line)?;
+        if count == 0 || !line.ends_with(b"\n") {
+            break;
+        }
+        if !line.iter().all(u8::is_ascii_whitespace) {
+            visit(position, &line)?;
+        }
+        position += count as i64;
+    }
+    Ok(position)
+}
+
+#[derive(Deserialize)]
+pub struct Frame<'a> {
+    #[serde(rename = "type", default)]
+    pub kind: &'a str,
+    pub subtype: Option<&'a str>,
+    pub timestamp: Option<&'a str>,
+    #[serde(borrow)]
+    pub cwd: Option<Cow<'a, str>>,
+    #[serde(rename = "requestId")]
+    pub request_id: Option<&'a str>,
+    pub uuid: Option<&'a str>,
+    #[serde(rename = "isSidechain", default)]
+    pub sidechain: bool,
+    #[serde(borrow)]
+    pub payload: Option<&'a RawValue>,
+    #[serde(borrow)]
+    pub message: Option<&'a RawValue>,
+}
+
+impl Frame<'_> {
+    pub fn read(bytes: &[u8]) -> serde_json::Result<Frame<'_>> {
+        serde_json::from_slice(bytes)
+    }
+
+    pub fn time(&self) -> Option<i64> {
+        DateTime::parse_from_rfc3339(self.timestamp?)
+            .ok()
+            .map(|ts| ts.timestamp_millis())
+    }
+
+    pub fn indexing(&self, client: Client, offset: i64) -> serde_json::Result<IndexEvent<'_>> {
+        let mut event = IndexEvent {
+            cwd: self.cwd.clone(),
+            ..IndexEvent::default()
+        };
+        match (client, self.kind, self.subtype) {
+            (Client::Claude, "assistant", _) => {
+                if let Some(message) = self.message {
+                    let claude: ClaudeMessage<'_> = serde_json::from_str(message.get())?;
+                    if claude.model != Some("<synthetic>") {
+                        event.model = claude.model;
+                        event.request = claude.usage.and_then(Usage::claude).map(|usage| {
+                            let key = match (self.request_id, claude.id.or(self.uuid)) {
+                                (Some(request), Some(message)) => format!("{request}/{message}"),
+                                (Some(id), None) | (None, Some(id)) => id.to_owned(),
+                                _ => format!("offset:{offset}"),
+                            };
+                            (key, usage)
+                        });
+                    }
+                }
+            }
+            (Client::Claude, "system", Some("compact_boundary")) => {
+                event.compaction = Some("compact_boundary");
+            }
+            (Client::Codex, "compacted", _) => {
+                event.compaction = Some("compacted");
+            }
+            (Client::Codex, "session_meta" | "turn_context", _) => {
+                if let Some(payload) = self.payload {
+                    let codex: CodexIndex<'_> = serde_json::from_str(payload.get())?;
+                    event.cwd = codex.cwd;
+                    event.model = codex.model;
+                }
+            }
+            (Client::Codex, "event_msg", _) => {
+                if let Some(payload) = self.payload.filter(|payload| {
+                    let bytes = payload.get().as_bytes();
+                    memmem::find(bytes, b"\"token_count\"").is_some()
+                        || memmem::find(bytes, b"\"context_compacted\"").is_some()
+                }) {
+                    let codex: CodexIndex<'_> = serde_json::from_str(payload.get())?;
+                    match codex.kind {
+                        "token_count" => {
+                            if let Some(info) = codex.info {
+                                event.request =
+                                    info.last_token_usage.and_then(Usage::codex).map(|usage| {
+                                        let key = info.total_token_usage.and_then(|total| {
+                                            Some(format!(
+                                                "{}/{}/{}/{}/{}/{}",
+                                                total.input_tokens?,
+                                                total.output_tokens?,
+                                                total.cached_input_tokens.unwrap_or_default(),
+                                                total.cache_write_input_tokens.unwrap_or_default(),
+                                                total.reasoning_output_tokens.unwrap_or_default(),
+                                                total.total_tokens.unwrap_or_default(),
+                                            ))
+                                        });
+                                        (key.unwrap_or_else(|| format!("offset:{offset}")), usage)
+                                    });
+                            }
+                        }
+                        "context_compacted" => event.compaction = Some("context_compacted"),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(event)
+    }
+}
+
+#[derive(Default)]
+pub struct IndexEvent<'a> {
+    pub cwd: Option<Cow<'a, str>>,
+    pub model: Option<&'a str>,
+    pub request: Option<(String, Usage)>,
+    pub compaction: Option<&'static str>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeMessage<'a> {
+    id: Option<&'a str>,
+    model: Option<&'a str>,
+    usage: Option<RawUsage>,
+}
+
+#[derive(Deserialize)]
+struct CodexIndex<'a> {
+    #[serde(rename = "type", default)]
+    kind: &'a str,
+    #[serde(borrow)]
+    cwd: Option<Cow<'a, str>>,
+    model: Option<&'a str>,
+    info: Option<CodexInfo>,
+}
+
+#[derive(Deserialize)]
+struct CodexInfo {
+    last_token_usage: Option<RawUsage>,
+    total_token_usage: Option<RawUsage>,
+}
+
+#[derive(Deserialize)]
+struct RawUsage {
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+    total_tokens: Option<i64>,
+    cached_input_tokens: Option<i64>,
+    cache_write_input_tokens: Option<i64>,
+    reasoning_output_tokens: Option<i64>,
+    cache_read_input_tokens: Option<i64>,
+    cache_creation_input_tokens: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Usage {
+    pub input: i64,
+    pub cached: Option<i64>,
+    pub output: i64,
+}
+
+impl Usage {
+    fn claude(raw: RawUsage) -> Option<Self> {
+        let uncached = nonnegative(raw.input_tokens)?;
+        let cached = nonnegative(raw.cache_read_input_tokens);
+        let writes = nonnegative(raw.cache_creation_input_tokens);
+        Some(Self {
+            input: uncached
+                .checked_add(cached.unwrap_or_default())?
+                .checked_add(writes.unwrap_or_default())?,
+            output: nonnegative(raw.output_tokens)?,
+            cached,
+        })
+    }
+
+    fn codex(raw: RawUsage) -> Option<Self> {
+        let input = nonnegative(raw.input_tokens)?;
+        Some(Self {
+            input,
+            cached: nonnegative(raw.cached_input_tokens).filter(|cached| *cached <= input),
+            output: nonnegative(raw.output_tokens)?,
+        })
+    }
+}
+
+fn nonnegative(value: Option<i64>) -> Option<i64> {
+    value.filter(|value| *value >= 0)
+}

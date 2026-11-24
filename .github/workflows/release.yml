@@ -1,0 +1,63 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build macOS aarch64
+    runs-on: macos-15
+    env:
+      CARGO_TARGET_DIR: target
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
+          rustup target add aarch64-apple-darwin
+      - name: Check
+        run: make check
+      - name: Package
+        run: make package RELEASE_DIR=dist
+      - name: Verify the tagged version
+        if: github.ref_type == 'tag'
+        run: test "$(target/aarch64-apple-darwin/release/lens --version)" = "lens ${GITHUB_REF_NAME#v}"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: lens-macos-aarch64
+          path: dist/lens-macos-aarch64.tar.gz*
+          if-no-files-found: error
+
+  publish:
+    name: Verify and publish the release archive
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: lens-macos-aarch64
+          path: dist
+      - name: Verify the archive and its SHA-256
+        working-directory: dist
+        run: |
+          shasum -a 256 -c lens-macos-aarch64.tar.gz.sha256
+          test "$(tar -tzf lens-macos-aarch64.tar.gz)" = lens
+      - name: Publish the tagged release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --latest \
+            dist/lens-macos-aarch64.tar.gz dist/lens-macos-aarch64.tar.gz.sha256
