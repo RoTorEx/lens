@@ -1,0 +1,332 @@
+mod detail;
+mod index;
+mod journal;
+mod titles;
+mod tui;
+mod update;
+
+use std::env;
+use std::fmt;
+use std::io::{self, BufWriter, ErrorKind, IsTerminal, Write};
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Local, TimeDelta, Utc};
+use clap::{Args, Parser, Subcommand};
+
+use index::{Index, Overview, Session};
+use journal::{Client, Discovery};
+
+#[derive(Parser)]
+#[command(
+    version,
+    about,
+    after_help = "Run lens in an interactive terminal to browse sessions. Use lens list for a text table."
+)]
+struct Cli {
+    /// Override the local SQLite index location.
+    #[arg(long, global = true, value_name = "PATH")]
+    db: Option<PathBuf>,
+
+    // Compatibility flag for earlier Lens invocations.
+    #[arg(long, hide = true)]
+    no_group: bool,
+
+    #[command(flatten)]
+    list: ListArgs,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Print a table of sessions ranked by peak request input.
+    List(ListArgs),
+    /// Show requests and tool output estimates for one session.
+    Show {
+        /// The session ID from the list or the full journal ID.
+        id: String,
+    },
+    /// Print the installed Lens version.
+    Version,
+    /// Install the latest GitHub release into Toolbelt.
+    Update {
+        /// Reinstall the release even when its version matches.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Args)]
+struct ListArgs {
+    /// Include sessions active during the last N days (e.g. 30d).
+    #[arg(long, value_name = "Nd", conflicts_with = "all", value_parser = parse_days)]
+    since: Option<TimeDelta>,
+
+    /// Include all available history.
+    #[arg(long)]
+    all: bool,
+
+    /// Show only one client.
+    #[arg(long, value_enum)]
+    client: Option<Client>,
+
+    /// Show only the first N results.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    limit: Option<u32>,
+}
+
+impl ListArgs {
+    fn overview(&self, index: &Index, most_recent_first: bool) -> Result<Overview> {
+        let cutoff = if self.all {
+            None
+        } else {
+            let since = self.since.unwrap_or_else(|| TimeDelta::days(7));
+            Some(
+                Utc::now()
+                    .checked_sub_signed(since)
+                    .context("the requested date range is too large")?
+                    .timestamp_millis(),
+            )
+        };
+        index.overview(cutoff, self.client, most_recent_first)
+    }
+}
+
+fn parse_days(value: &str) -> Result<TimeDelta, String> {
+    value
+        .strip_suffix('d')
+        .and_then(|days| days.parse::<i64>().ok())
+        .filter(|days| *days > 0)
+        .and_then(TimeDelta::try_days)
+        .ok_or_else(|| String::from("expected a positive number of days, for example 30d"))
+}
+
+fn main() -> std::process::ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == ErrorKind::BrokenPipe) =>
+        {
+            std::process::ExitCode::SUCCESS
+        }
+        Err(error) => {
+            let _ = writeln!(io::stderr().lock(), "lens: {error:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    ensure!(
+        cli.command.is_none()
+            || !(cli.no_group
+                || cli.list.all
+                || cli.list.since.is_some()
+                || cli.list.client.is_some()
+                || cli.list.limit.is_some()),
+        "use terminal UI options without a subcommand; pass text filters after 'lens list'"
+    );
+    match cli.command {
+        Some(Command::Version) => {
+            writeln!(io::stdout().lock(), "lens {}", env!("CARGO_PKG_VERSION"))?;
+            return Ok(());
+        }
+        Some(Command::Update { force }) => return update::run(force),
+        _ => {}
+    }
+    let home = env_path("HOME").context("HOME is required to locate the journal directories")?;
+    let claude = env_path("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude"));
+    let codex = env_path("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
+    let db = cli
+        .db
+        .unwrap_or_else(|| home.join(".toolbelt/lens/index.sqlite3"));
+    let sources = Discovery::read(&claude, &codex);
+    let mut index = Index::open(&db)?;
+    let refresh = index.refresh(&sources)?;
+    if cli.command.is_none()
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb"))
+    {
+        let mut report = cli.list.overview(&index, true)?;
+        if let Some(limit) = cli.list.limit {
+            report.sessions.truncate(limit as usize);
+        }
+        let keys = index.session_keys()?;
+        let titles = titles::read(&codex, &report.sessions);
+        return tui::run(index, report, refresh.unreadable, home, keys, titles);
+    }
+    if sources.roots_found == 0 {
+        writeln!(
+            io::stderr().lock(),
+            "lens: no Claude Code or Codex journal directories found"
+        )?;
+    }
+    if refresh.unreadable > 0 {
+        writeln!(
+            io::stderr().lock(),
+            "lens: could not read {} journal file(s) or directory entries",
+            refresh.unreadable,
+        )?;
+    }
+
+    let mut out = BufWriter::new(io::stdout().lock());
+    match cli.command.unwrap_or(Command::List(cli.list)) {
+        Command::List(args) => {
+            list(
+                &mut out,
+                args.overview(&index, false)?,
+                args.limit.map(|n| n as usize),
+            )?;
+        }
+        Command::Show { id } => {
+            ensure!(!id.is_empty(), "a session ID is required");
+            let (session, requests, compactions) = index.timeline(&id)?;
+            detail::show(&mut out, &session, &requests, &compactions)?;
+        }
+        Command::Version | Command::Update { .. } => {
+            unreachable!("handled before opening the index")
+        }
+    }
+    Ok(out.flush()?)
+}
+
+fn env_path(key: &str) -> Option<PathBuf> {
+    env::var_os(key)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn list(out: &mut dyn Write, report: Overview, limit: Option<usize>) -> Result<()> {
+    if report.sessions.is_empty() {
+        writeln!(out, "No sessions with model usage counters in this range.")?;
+    } else {
+        writeln!(
+            out,
+            "{:<12}  {:<10}  {:<11}  {:<22}  {:<22}  {:>8}  {:>10}  {:>11}  {:>7}  {:>8}",
+            "ID",
+            "DATE",
+            "CLIENT",
+            "PROJECT",
+            "MODEL",
+            "REQUESTS",
+            "SPAN",
+            "PEAK INPUT",
+            "CACHE",
+            "COMPACTS",
+        )?;
+        let n = limit.unwrap_or(report.sessions.len());
+        for session in report.sessions.iter().take(n) {
+            writeln!(
+                out,
+                "{:<12}  {:<10}  {:<11}  {:<22}  {:<22}  {:>8}  {:>10}  {:>11}  {:>7}  {:>8}",
+                label(session.short_id(), 12),
+                local(session.ended, "%Y-%m-%d"),
+                session.client.name(),
+                label(session.project(), 22),
+                label(session.model.as_deref().unwrap_or("—"), 22),
+                grouped(session.requests),
+                span(session.started, session.ended),
+                number(session.peak),
+                cache_share(session),
+                grouped(session.compactions),
+            )?;
+        }
+        if n < report.sessions.len() {
+            writeln!(out, "\nShowing {n} of {} sessions.", report.sessions.len())?;
+        }
+    }
+    if report.empty > 0 {
+        writeln!(
+            out,
+            "{} journal(s) skipped because they contain no usable model usage counters.",
+            report.empty,
+        )?;
+    }
+    if report.bad_records > 0 {
+        writeln!(
+            out,
+            "{} unreadable journal record(s) skipped in this range.",
+            report.bad_records
+        )?;
+    }
+    Ok(())
+}
+
+fn number(value: Option<i64>) -> String {
+    value.map_or_else(|| "—".to_owned(), grouped)
+}
+
+fn grouped(value: i64) -> String {
+    let digits = value.unsigned_abs().to_string();
+    let mut result = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+    if value.is_negative() {
+        result.push('-');
+    }
+    for (index, digit) in digits.bytes().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            result.push(',');
+        }
+        result.push(char::from(digit));
+    }
+    result
+}
+
+fn signed(value: i64) -> String {
+    if value.is_negative() {
+        grouped(value)
+    } else {
+        format!("+{}", grouped(value))
+    }
+}
+
+fn cache_share(session: &Session) -> String {
+    if session.input_with_cache_counts > 0 {
+        let percent = session.cached as f64 * 100.0 / session.input_with_cache_counts as f64;
+        format!("{percent:.0}%")
+    } else {
+        "—".to_owned()
+    }
+}
+
+fn local(at: Option<i64>, pattern: &str) -> String {
+    at.and_then(DateTime::<Utc>::from_timestamp_millis)
+        .map_or_else(
+            || "—".to_owned(),
+            |value| value.with_timezone(&Local).format(pattern).to_string(),
+        )
+}
+
+fn span(start: Option<i64>, end: Option<i64>) -> impl fmt::Display {
+    let elapsed = start
+        .zip(end)
+        .map(|(start, end)| (end - start).div_euclid(1000));
+    match elapsed {
+        Some(seconds) if seconds < 60 => format!("{seconds}s"),
+        Some(seconds) if seconds < 3600 => format!("{}m {}s", seconds / 60, seconds % 60),
+        Some(seconds) if seconds < 86_400 => format!("{}h {}m", seconds / 3600, seconds / 60 % 60),
+        Some(seconds) => format!("{}d {}h", seconds / 86_400, seconds / 3600 % 24),
+        None => "—".to_owned(),
+    }
+}
+
+fn label(value: &str, width: usize) -> String {
+    let mut characters = value.chars().map(|character| {
+        if character.is_control() {
+            '�'
+        } else {
+            character
+        }
+    });
+    let mut label = characters.by_ref().take(width).collect::<String>();
+    if characters.next().is_some() {
+        label.pop();
+        label.push('…');
+    }
+    label
+}
