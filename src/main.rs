@@ -1,6 +1,7 @@
 mod detail;
 mod index;
 mod journal;
+mod startup;
 mod titles;
 mod tui;
 mod update;
@@ -47,6 +48,11 @@ enum Command {
     Show {
         /// The session ID from the list or the full journal ID.
         id: String,
+    },
+    /// Browse, capture and compare startup context baselines.
+    Startup {
+        #[command(subcommand)]
+        command: Option<startup::Command>,
     },
     /// Print the installed Lens version.
     Version,
@@ -145,21 +151,32 @@ fn run(cli: Cli) -> Result<()> {
     let db = cli
         .db
         .unwrap_or_else(|| home.join(".toolbelt/lens/index.sqlite3"));
-    let sources = Discovery::read(&claude, &codex);
     let mut index = Index::open(&db)?;
-    let refresh = index.refresh(&sources)?;
-    if cli.command.is_none()
-        && io::stdin().is_terminal()
+    let interactive = io::stdin().is_terminal()
         && io::stdout().is_terminal()
-        && env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb"))
-    {
+        && env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb"));
+    if let Some(Command::Startup { command }) = cli.command {
+        return startup::run(command, &mut index, &claude, &codex, interactive);
+    }
+    let sources = Discovery::read(&claude, &codex);
+    let refresh = index.refresh(&sources)?;
+    if cli.command.is_none() && interactive {
         let mut report = cli.list.overview(&index, true)?;
         if let Some(limit) = cli.list.limit {
             report.sessions.truncate(limit as usize);
         }
         let keys = index.session_keys()?;
         let titles = titles::read(&codex, &report.sessions);
-        return tui::run(index, report, refresh.unreadable, home, keys, titles);
+        let instructions = startup::core_instructions(&codex, Client::Codex);
+        return tui::run(
+            index,
+            report,
+            refresh.unreadable,
+            home,
+            keys,
+            titles,
+            instructions,
+        );
     }
     if sources.roots_found == 0 {
         writeln!(
@@ -189,7 +206,7 @@ fn run(cli: Cli) -> Result<()> {
             let (session, requests, compactions) = index.timeline(&id)?;
             detail::show(&mut out, &session, &requests, &compactions)?;
         }
-        Command::Version | Command::Update { .. } => {
+        Command::Version | Command::Update { .. } | Command::Startup { .. } => {
             unreachable!("handled before opening the index")
         }
     }

@@ -8,6 +8,7 @@ use memchr::memmem;
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::index::Session;
 use crate::journal::{self, Client};
@@ -160,40 +161,153 @@ fn claude_title(session: &Session) -> Option<String> {
 fn codex_first_message(session: &Session) -> Option<String> {
     let file = File::open(&session.path).ok()?;
     for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
-        if memmem::find(&line, b"\"user_message\"").is_none() {
+        if memmem::find(&line, b"\"user_message\"").is_none()
+            && memmem::find(&line, b"\"user\"").is_none()
+        {
             continue;
         }
-        let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+        let Ok(frame) = journal::Frame::read(&line) else {
             continue;
         };
-        if record.get("type").and_then(Value::as_str) == Some("event_msg")
-            && let Some(payload) = record.get("payload")
-            && payload.get("type").and_then(Value::as_str) == Some("user_message")
-            && let Some(title) = field(payload, "message")
-        {
+        let title = match frame.kind {
+            "event_msg" => recorded_prompt(Client::Codex, &frame, &line),
+            "response_item" => codex_transcript_prompt(&frame),
+            _ => None,
+        };
+        if let Some(title) = title {
             return Some(title);
         }
     }
     None
 }
 
-fn user_text(value: &Value) -> Option<String> {
-    let message = |text: &str| {
-        let text = text.trim_start();
-        if text.starts_with("<system-reminder>") || text.starts_with("<local-command-") {
-            None
-        } else {
-            clean(text)
+pub fn recorded_prompt(client: Client, frame: &journal::Frame<'_>, line: &[u8]) -> Option<String> {
+    match (client, frame.kind) {
+        (Client::Codex, "event_msg") => {
+            let payload = serde_json::from_str::<Value>(frame.payload?.get()).ok()?;
+            (payload["type"].as_str() == Some("user_message"))
+                .then(|| field(&payload, "message").unwrap_or_else(|| "User prompt".to_owned()))
         }
-    };
+        (Client::Claude, "user") => {
+            let user: ClaudeUser<'_> = serde_json::from_slice(line).ok()?;
+            user.preview()
+        }
+        _ => None,
+    }
+}
+
+pub fn codex_user_blocks(payload: &Value) -> Option<impl Iterator<Item = &Value>> {
+    if payload["type"] != "message" || payload["role"] != "user" {
+        return None;
+    }
+    Some(payload["content"].as_array()?.iter().filter(|block| {
+        !block["text"].as_str().is_some_and(|text| {
+            let text = text.trim_start();
+            text.starts_with("<environment_context>")
+                || text.starts_with("<INSTRUCTIONS>")
+                || (text.starts_with("# AGENTS.md instructions") && text.contains("<INSTRUCTIONS>"))
+        })
+    }))
+}
+
+pub fn codex_transcript_prompt(frame: &journal::Frame<'_>) -> Option<String> {
+    let payload = serde_json::from_str::<Value>(frame.payload?.get()).ok()?;
+    let mut blocks = codex_user_blocks(&payload)?;
+    let first = blocks.next()?;
+    let mut attached = false;
+    for block in std::iter::once(first).chain(blocks) {
+        if let Some(text) = block["text"].as_str().and_then(user_preview) {
+            return Some(text);
+        }
+        attached |= matches!(block["type"].as_str(), Some("input_image" | "input_file"));
+    }
+    attached.then(|| "User attachment".to_owned())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeUser<'a> {
+    is_meta: Option<bool>,
+    is_compact_summary: Option<bool>,
+    is_visible_in_transcript_only: Option<bool>,
+    #[serde(borrow)]
+    message: UserMessage<'a>,
+}
+
+#[derive(Deserialize)]
+struct UserMessage<'a> {
+    #[serde(borrow)]
+    content: &'a RawValue,
+}
+
+#[derive(Deserialize)]
+struct UserBlock<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    #[serde(borrow)]
+    text: Option<std::borrow::Cow<'a, str>>,
+}
+
+impl ClaudeUser<'_> {
+    fn preview(&self) -> Option<String> {
+        if [
+            self.is_meta,
+            self.is_compact_summary,
+            self.is_visible_in_transcript_only,
+        ]
+        .contains(&Some(true))
+        {
+            return None;
+        }
+        let preview = |text: &str| {
+            (!text.trim_start().starts_with("<command-name>"))
+                .then(|| user_preview(text))
+                .flatten()
+        };
+        let content = self.message.content.get();
+        if !content.starts_with('[') {
+            return preview(&serde_json::from_str::<String>(content).ok()?);
+        }
+        let blocks: Vec<UserBlock<'_>> = serde_json::from_str(content).ok()?;
+        if blocks.iter().any(|block| block.kind == "tool_result") {
+            return None;
+        }
+        blocks
+            .iter()
+            .filter(|block| block.kind == "text")
+            .find_map(|block| block.text.as_deref().and_then(preview))
+            .or_else(|| {
+                blocks
+                    .iter()
+                    .any(|block| matches!(block.kind, "image" | "document"))
+                    .then(|| "User attachment".to_owned())
+            })
+    }
+}
+
+fn user_text(value: &Value) -> Option<String> {
     if let Some(text) = value.as_str() {
-        return message(text);
+        return user_preview(text);
     }
     value.as_array()?.iter().find_map(|block| {
         (block.get("type").and_then(Value::as_str) == Some("text"))
-            .then(|| block.get("text").and_then(Value::as_str).and_then(message))
+            .then(|| {
+                block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .and_then(user_preview)
+            })
             .flatten()
     })
+}
+
+fn user_preview(text: &str) -> Option<String> {
+    let text = text.trim_start();
+    if text.starts_with("<system-reminder>") || text.starts_with("<local-command-") {
+        None
+    } else {
+        clean(text)
+    }
 }
 
 fn field(record: &Value, name: &str) -> Option<String> {
@@ -204,4 +318,76 @@ fn clean(value: &str) -> Option<String> {
     let prefix = &value[..value.floor_char_boundary(value.len().min(1_024))];
     let words = prefix.split_whitespace().collect::<Vec<_>>().join(" ");
     (!words.is_empty()).then(|| crate::label(&words, 160))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn preview(client: Client, record: Value) -> Option<String> {
+        let line = serde_json::to_vec(&record).unwrap();
+        recorded_prompt(client, &journal::Frame::read(&line).unwrap(), &line)
+    }
+
+    #[test]
+    fn codex_transcript_prompt_uses_user_text_and_skips_startup_blocks() {
+        let transcript = |blocks: &[&str]| {
+            let line = serde_json::to_vec(&json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message", "role": "user",
+                    "content": blocks.iter().map(|text| json!({"type":"input_text", "text":text})).collect::<Vec<_>>(),
+                },
+            })).unwrap();
+            codex_transcript_prompt(&journal::Frame::read(&line).unwrap())
+        };
+        assert_eq!(
+            transcript(&[
+                "# AGENTS.md instructions\n<INSTRUCTIONS>setup</INSTRUCTIONS>",
+                "<environment_context>cwd</environment_context>"
+            ]),
+            None
+        );
+        assert_eq!(
+            transcript(&["Inspect the failing worker"]).as_deref(),
+            Some("Inspect the failing worker")
+        );
+    }
+
+    #[test]
+    fn prompt_previews_follow_client_records_instead_of_replayed_messages() {
+        assert_eq!(
+            preview(Client::Codex, json!({"type":"event_msg","payload":{"type":"user_message","message":"Look\n again"}})).as_deref(),
+            Some("Look again")
+        );
+        assert_eq!(
+            preview(
+                Client::Codex,
+                json!({"type":"response_item","payload":{"type":"message","role":"user","content":"Look again"}})
+            ),
+            None
+        );
+        let message = json!({"content":[{"type":"text","text":"<system-reminder>extra"},{"type":"text","text":"Inspect the runner"}]});
+        assert_eq!(
+            preview(Client::Claude, json!({"type":"user","message":message})).as_deref(),
+            Some("Inspect the runner")
+        );
+        for flag in ["isMeta", "isCompactSummary", "isVisibleInTranscriptOnly"] {
+            let mut record = json!({"type":"user","message":message});
+            record[flag] = json!(true);
+            assert_eq!(preview(Client::Claude, record), None);
+        }
+        assert_eq!(
+            preview(
+                Client::Claude,
+                json!({"type":"user","message":{"content":[{"type":"tool_result","content":"result"},{"type":"text","text":"generated text"}]}})
+            ),
+            None
+        );
+        assert_eq!(
+            preview(Client::Claude, json!({"type":"user","message":{"content":[{"type":"image","source":{"data":"fixture"}}]}})).as_deref(),
+            Some("User attachment")
+        );
+    }
 }

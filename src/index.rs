@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::journal::{self, Client, Discovery, FileStamp, Frame, Journal, Usage};
+use crate::startup::{Baseline, Snapshot};
 
 const SCHEMA: &str = "
 CREATE TABLE sessions (
@@ -46,6 +47,12 @@ CREATE TABLE compactions (
     PRIMARY KEY (session, offset)
 ) WITHOUT ROWID;
 PRAGMA user_version = 1;";
+
+const STARTUP_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS startup_baselines (
+    id INTEGER PRIMARY KEY,
+    snapshot TEXT NOT NULL
+);";
 
 pub struct Index {
     db: Connection,
@@ -153,8 +160,34 @@ impl Index {
             1 => {}
             version => bail!("unsupported Lens index version {version}"),
         }
+        tx.execute_batch(STARTUP_SCHEMA)?;
         tx.commit()?;
         Ok(Self { db })
+    }
+
+    pub fn save_baseline(&self, snapshot: &Snapshot) -> Result<i64> {
+        let json = serde_json::to_string(snapshot)?;
+        self.db.execute(
+            "INSERT INTO startup_baselines (snapshot) VALUES (?1)",
+            [json],
+        )?;
+        Ok(self.db.last_insert_rowid())
+    }
+
+    pub fn baselines(&self) -> Result<Vec<Baseline>> {
+        let mut statement = self
+            .db
+            .prepare("SELECT id, snapshot FROM startup_baselines ORDER BY id DESC")?;
+        let mut rows = statement.query([])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            let json: String = row.get(1)?;
+            result.push(Baseline {
+                id: row.get(0)?,
+                snapshot: serde_json::from_str(&json).context("read a saved startup baseline")?,
+            });
+        }
+        Ok(result)
     }
 
     pub fn refresh(&mut self, discovery: &Discovery) -> Result<Refresh> {

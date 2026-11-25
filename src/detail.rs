@@ -13,10 +13,11 @@ use tiktoken_rs::{CoreBPE, o200k_base_singleton};
 
 use crate::index::{Request, Session};
 use crate::journal::{self, Client, Frame};
+use crate::titles;
 
 struct Call {
     offset: i64,
-    issuer: Option<usize>,
+    location: Option<(usize, usize)>,
     tool: Tool,
 }
 
@@ -30,7 +31,24 @@ pub struct Tool {
 pub struct Output {
     pub tool: Tool,
     pub issuer: Option<usize>,
-    pub estimate: i64,
+    pub estimate: Option<i64>,
+    pub complete: bool,
+}
+
+#[derive(Debug)]
+pub struct ToolCall {
+    pub tool: Tool,
+    pub result: ResultState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResultState {
+    Unobserved,
+    Unlinked,
+    Linked {
+        request: usize,
+        estimate: Option<i64>,
+    },
 }
 
 impl Output {
@@ -45,18 +63,24 @@ impl Output {
 #[derive(Default)]
 pub struct Attribution {
     pub by_request: Vec<Vec<Output>>,
-    pub calls_by_request: Vec<Vec<Tool>>,
+    pub calls_by_request: Vec<Vec<ToolCall>>,
+    pub prompts: Vec<Prompt>,
     pub unassigned_calls: usize,
     pub has_script_references: bool,
     pub unmatched: usize,
     pub partial: usize,
 }
 
+pub struct Prompt {
+    pub offset: i64,
+    pub preview: String,
+}
+
 impl Attribution {
     fn with_requests(requests: usize) -> Self {
         Self {
             by_request: (0..requests).map(|_| Vec::new()).collect(),
-            calls_by_request: vec![Vec::new(); requests],
+            calls_by_request: (0..requests).map(|_| Vec::new()).collect(),
             ..Self::default()
         }
     }
@@ -71,6 +95,7 @@ impl Attribution {
             .iter()
             .enumerate()
             .flat_map(|(i, outputs)| outputs.iter().map(move |output| (i + 1, output)))
+            .filter(|(_, output)| output.estimate.is_some_and(|tokens| tokens > 0))
             .collect::<Vec<_>>();
         largest.sort_by_key(|(_, output)| std::cmp::Reverse(output.estimate));
         largest.truncate(5);
@@ -162,14 +187,21 @@ impl Collector<'_> {
             name: tool_name,
             description,
         };
-        if let Some(issuer) = issuer {
-            self.data.calls_by_request[issuer].push(tool.clone());
+        let location = if let Some(issuer) = issuer {
+            let calls = &mut self.data.calls_by_request[issuer];
+            let slot = calls.len();
+            calls.push(ToolCall {
+                tool: tool.clone(),
+                result: ResultState::Unobserved,
+            });
+            Some((issuer, slot))
         } else {
             self.data.unassigned_calls += 1;
-        }
+            None
+        };
         entry.insert(Call {
             offset,
-            issuer,
+            location,
             tool,
         });
     }
@@ -178,17 +210,21 @@ impl Collector<'_> {
         if !self.seen_results.insert(id.to_owned()) {
             return;
         }
-        let eligible = self.calls.get(id).and_then(|call| {
-            let request = recipient(
-                self.session.client,
-                self.requests,
-                self.compactions,
-                call.offset,
-                offset,
-            )?;
-            Some((call, request))
-        });
-        let Some((call, request)) = eligible else {
+        let Some(call) = self.calls.get(id) else {
+            self.data.unmatched += 1;
+            return;
+        };
+        let request = recipient(
+            self.session.client,
+            self.requests,
+            self.compactions,
+            call.offset,
+            offset,
+        );
+        let Some(request) = request else {
+            if let Some((issuer, slot)) = call.location {
+                self.data.calls_by_request[issuer][slot].result = ResultState::Unlinked;
+            }
             self.data.unmatched += 1;
             return;
         };
@@ -197,13 +233,17 @@ impl Collector<'_> {
         if !complete {
             self.data.partial += 1;
         }
-        if tokens > 0 {
-            self.data.by_request[request].push(Output {
-                tool: call.tool.clone(),
-                issuer: call.issuer,
-                estimate: tokens,
-            });
+        let estimate = (complete || tokens > 0).then_some(tokens);
+        if let Some((issuer, slot)) = call.location {
+            self.data.calls_by_request[issuer][slot].result =
+                ResultState::Linked { request, estimate };
         }
+        self.data.by_request[request].push(Output {
+            tool: call.tool.clone(),
+            issuer: call.location.map(|(issuer, _)| issuer),
+            estimate,
+            complete,
+        });
     }
 
     fn codex(&mut self, frame: Frame<'_>, offset: i64) {
@@ -327,6 +367,13 @@ fn tool_lines(client: Client) -> memmem::Finder<'static> {
     }
 }
 
+fn prompt_lines(client: Client) -> memmem::Finder<'static> {
+    match client {
+        Client::Codex => memmem::Finder::new(b"\"user_message\""),
+        Client::Claude => memmem::Finder::new(b"\"user\""),
+    }
+}
+
 pub fn collect(
     session: &Session,
     requests: &[Request],
@@ -341,34 +388,69 @@ pub fn collect(
         data: Attribution::with_requests(requests.len()),
     };
     let tool_lines = tool_lines(session.client);
+    let prompt_lines = prompt_lines(session.client);
+    let mut transcript_prompts = Vec::new();
+    let codex_user = memmem::Finder::new(b"\"user\"");
     journal::scan(
         &session.path,
         session.stamp,
         0,
         session.offset,
         |offset, line| {
-            if tool_lines.find(line).is_some()
+            let has_tools = tool_lines.find(line).is_some();
+            let has_prompt = prompt_lines.find(line).is_some();
+            let possible_transcript =
+                session.client == Client::Codex && codex_user.find(line).is_some();
+            if (has_tools || has_prompt || possible_transcript)
                 && let Ok(frame) = Frame::read(line)
                 && !frame.sidechain
             {
-                match session.client {
-                    Client::Codex => collector.codex(frame, offset),
-                    Client::Claude => collector.claude(frame, offset),
+                if has_prompt
+                    && let Some(preview) = titles::recorded_prompt(session.client, &frame, line)
+                {
+                    collector.data.prompts.push(Prompt { offset, preview });
+                }
+                if possible_transcript
+                    && frame.kind == "response_item"
+                    && let Some(preview) = titles::codex_transcript_prompt(&frame)
+                {
+                    transcript_prompts.push(Prompt { offset, preview });
+                }
+                if has_tools {
+                    match session.client {
+                        Client::Codex => collector.codex(frame, offset),
+                        Client::Claude => collector.claude(frame, offset),
+                    }
                 }
             }
             Ok(())
         },
     )?;
+    if !transcript_prompts.is_empty() {
+        let next_request = |offset| requests.partition_point(|request| request.offset < offset);
+        let explicit: HashSet<_> = collector
+            .data
+            .prompts
+            .iter()
+            .map(|prompt| next_request(prompt.offset))
+            .collect();
+        collector.data.prompts.extend(
+            transcript_prompts
+                .into_iter()
+                .filter(|prompt| !explicit.contains(&next_request(prompt.offset))),
+        );
+        collector.data.prompts.sort_by_key(|prompt| prompt.offset);
+    }
     for outputs in &mut collector.data.by_request {
         outputs.sort_by_key(|output| std::cmp::Reverse(output.estimate));
     }
     Ok(collector.data)
 }
 
-pub fn call_summary(calls: &[Tool]) -> String {
+pub fn call_summary(calls: &[ToolCall]) -> String {
     let mut counts = BTreeMap::new();
     for call in calls {
-        *counts.entry(&call.description).or_insert(0) += 1;
+        *counts.entry(&call.tool.description).or_insert(0) += 1;
     }
     counts
         .into_iter()
@@ -388,7 +470,6 @@ pub struct RequestChange {
     pub model_changed: bool,
     pub delta: Option<i64>,
     pub tool_tokens: Option<i64>,
-    pub remainder: Option<i64>,
 }
 
 pub fn request_change(
@@ -402,16 +483,15 @@ pub fn request_change(
     });
     let model_changed = previous.is_some_and(|previous| previous.model != request.model);
     let delta = previous.map(|previous| request.usage.input - previous.usage.input);
-    let tool_tokens = outputs.iter().map(|output| output.estimate).sum::<i64>();
-    let remainder = delta
-        .filter(|&delta| !compacted && !model_changed && delta >= tool_tokens)
-        .map(|delta| delta - tool_tokens);
+    let tool_tokens = outputs
+        .iter()
+        .filter_map(|output| output.estimate)
+        .reduce(i64::saturating_add);
     RequestChange {
         compacted,
         model_changed,
         delta,
-        tool_tokens: (tool_tokens > 0).then_some(tool_tokens),
-        remainder,
+        tool_tokens,
     }
 }
 
@@ -438,7 +518,7 @@ fn subject(tool: &str, value: &Value, cwd: Option<&str>) -> Option<String> {
         } else {
             path
         };
-        return Some(crate::label(&display.to_string_lossy(), 74));
+        return Some(crate::label(&display.to_string_lossy(), 4096));
     }
     if matches!(
         tool,
@@ -590,19 +670,7 @@ fn estimate(raw: Option<&RawValue>) -> (i64, bool) {
 
 fn text_tokens(value: &Value, bpe: &CoreBPE) -> (i64, bool) {
     match value {
-        Value::String(text) => {
-            // Bound the tokenizer's work on a single long line (for example an encoded blob).
-            // Chunk boundaries can affect merges, so the result remains an estimate.
-            let mut rest = text.as_str();
-            let mut count = 0;
-            while !rest.is_empty() {
-                let end = rest.floor_char_boundary(rest.len().min(32 * 1024));
-                let (chunk, tail) = rest.split_at(end);
-                count += bpe.encode_ordinary(chunk).len() as i64;
-                rest = tail;
-            }
-            (count, true)
-        }
+        Value::String(text) => (estimate_text(text, bpe), true),
         Value::Array(items) => items.iter().fold((0, true), |(sum, complete), item| {
             let (count, counted) = text_tokens(item, bpe);
             (sum + count, complete && counted)
@@ -619,6 +687,18 @@ fn text_tokens(value: &Value, bpe: &CoreBPE) -> (i64, bool) {
         }
         _ => (0, false),
     }
+}
+
+pub fn estimate_text(mut text: &str, bpe: &CoreBPE) -> i64 {
+    // Bound the tokenizer's work on a single long line. Chunk boundaries can affect merges.
+    let mut count = 0;
+    while !text.is_empty() {
+        let end = text.floor_char_boundary(text.len().min(32 * 1024));
+        let (chunk, tail) = text.split_at(end);
+        count += bpe.encode_ordinary(chunk).len() as i64;
+        text = tail;
+    }
+    count
 }
 
 pub fn show(
@@ -652,7 +732,7 @@ pub fn show(
 
     writeln!(
         out,
-        "\nRequest counts are from client journals. Tool output uses local o200k estimates."
+        "\nRequest counts are from client journals. Tool sizes estimate visible output text."
     )?;
     let largest = data.largest();
     if !largest.is_empty() {
@@ -673,8 +753,8 @@ pub fn show(
     }
     writeln!(
         out,
-        "\n{:>4}  {:<14}  {:>10}  {:>10}  {:>10}  {:>12}  {:>11}  {:>12}",
-        "#", "TIME", "INPUT", "CACHE READ", "OUTPUT", "INPUT CHANGE", "TOOLS ~", "REMAINDER ~",
+        "\n{:>4}  {:<14}  {:>10}  {:>10}  {:>10}  {:>12}  {:>11}",
+        "#", "TIME", "INPUT", "CACHE READ", "OUTPUT", "INPUT CHANGE", "TOOL TEXT ~",
     )?;
 
     let mut totals = BTreeMap::<&str, i64>::new();
@@ -691,7 +771,7 @@ pub fn show(
         }
         writeln!(
             out,
-            "{:>4}  {:<14}  {:>10}  {:>10}  {:>10}  {:>12}  {:>11}  {:>12}",
+            "{:>4}  {:<14}  {:>10}  {:>10}  {:>10}  {:>12}  {:>11}",
             i + 1,
             time,
             crate::grouped(request.usage.input),
@@ -699,7 +779,6 @@ pub fn show(
             crate::grouped(request.usage.output),
             change.delta.map_or_else(|| "—".to_owned(), crate::signed),
             crate::number(change.tool_tokens),
-            crate::number(change.remainder),
         )?;
         for output in outputs.iter().take(3) {
             write!(out, "      ")?;
@@ -713,7 +792,9 @@ pub fn show(
             writeln!(out, "      Called  {called}")?;
         }
         for output in outputs {
-            *totals.entry(&output.tool.name).or_default() += output.estimate;
+            if let Some(estimate) = output.estimate {
+                *totals.entry(&output.tool.name).or_default() += estimate;
+            }
         }
         prev = Some(request);
     }
@@ -747,12 +828,16 @@ pub fn show(
 }
 
 fn write_output(out: &mut dyn Write, output: &Output) -> std::io::Result<()> {
-    writeln!(
-        out,
-        "~{:>8}  {}",
-        crate::grouped(output.estimate),
-        output.tool.description
-    )
+    let size = output.estimate.map_or_else(
+        || "        —".to_owned(),
+        |estimate| format!("~{:>8}", crate::grouped(estimate)),
+    );
+    let coverage = match (output.estimate, output.complete) {
+        (None, _) => " · text unavailable",
+        (Some(_), false) => " · partial text",
+        (Some(_), true) => "",
+    };
+    writeln!(out, "{size}  {}{coverage}", output.tool.description)
 }
 
 #[cfg(test)]
