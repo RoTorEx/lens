@@ -6,6 +6,7 @@
   for recorded Codex app-server and Claude Code stream-json sessions.
 - Save approval metadata independently of stream forwarding and report
   incomplete capture.
+- End launch and outstanding approval intervals when the client exits.
 - Show the estimated unattributed part of input growth in Context and
   `lens show`.
 
