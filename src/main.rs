@@ -1,4 +1,5 @@
 mod detail;
+mod evidence;
 mod index;
 mod journal;
 mod startup;
@@ -50,6 +51,9 @@ enum Command {
     Show {
         /// The session ID from the list or the full journal ID.
         id: String,
+        /// Explain one numbered request and its change from the preceding sample.
+        #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(u32).range(1..))]
+        request: Option<u32>,
     },
     /// Browse, capture and compare startup context baselines.
     Startup {
@@ -233,10 +237,14 @@ fn run(cli: Cli) -> Result<u8> {
                 args.limit.map(|n| n as usize),
             )?;
         }
-        Command::Show { id } => {
+        Command::Show { id, request } => {
             ensure!(!id.is_empty(), "a session ID is required");
             let (session, requests, compactions) = index.timeline(&id)?;
-            detail::show(&mut out, &session, &requests, &compactions)?;
+            if let Some(number) = request {
+                evidence::show(&mut out, &session, &requests, &compactions, number as usize)?;
+            } else {
+                detail::show(&mut out, &session, &requests, &compactions)?;
+            }
         }
         Command::Time { id: Some(id), .. } => {
             telemetry::show_session(&mut out, &index, &id)?;

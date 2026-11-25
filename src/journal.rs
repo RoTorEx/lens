@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use chrono::DateTime;
 use memchr::memmem;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_json::value::RawValue;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize, clap::ValueEnum)]
@@ -324,6 +325,23 @@ impl Frame<'_> {
         }
         Ok(event)
     }
+}
+
+/// Return Codex message blocks and their recorded positional provenance.
+pub fn codex_message_blocks(
+    payload: &Value,
+) -> Option<impl Iterator<Item = (&Value, Option<&str>)>> {
+    if payload["type"] != "message" {
+        return None;
+    }
+    let content = payload["content"].as_array()?;
+    let metadata = payload["internal_chat_message_metadata_passthrough"]["content_item_metadata"]
+        .as_array()
+        .filter(|items| items.len() == content.len());
+    Some(content.iter().enumerate().map(move |(index, block)| {
+        let source = metadata.and_then(|items| items[index]["provenance"]["type"].as_str());
+        (block, source)
+    }))
 }
 
 #[derive(Default)]

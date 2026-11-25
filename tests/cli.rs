@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rusqlite::Connection;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
@@ -92,6 +93,123 @@ fn claude_usage(request: &str, input: i64, output: i64) -> Value {
             "content":[{"type":"text","text":"fixture prompt text"}]
         }
     })
+}
+
+#[test]
+fn claude_request_evidence_uses_references_and_exposes_missing_message_bodies() {
+    let fixture = Fixture::new();
+    let sample = |provider_id, snapshot, tokens| {
+        let mut usage = claude_usage(provider_id, tokens, 5);
+        usage["requestRef"] = json!(snapshot);
+        usage
+    };
+    let hash = |value: &Value| format!("{:x}", Sha256::digest(serde_json::to_vec(value).unwrap()));
+    let shape = json!({"system": [], "tools": []});
+    let prompt = json!({"role":"user","content":"original prompt"});
+    let answer = json!({"role":"assistant","content":[
+        {"type":"thinking","thinking":"opaque"},
+        {"type":"text","text":"private result text"}
+    ]});
+    let late = json!({"role":"user","content":"after the selected request"});
+    let damaged = hash(&json!({"role":"user","content":"the recorded body"}));
+    fixture.journal(
+        ".claude/projects/demo/ca11ed.jsonl",
+        &[
+            json!({"type":"api-request-shape","shapeHash":hash(&shape),"shape":shape}),
+            json!({"type":"api-request-blob","hash":hash(&prompt),"message":prompt}),
+            json!({"type":"api-request","id":"snap-1","keep":0,"tail":[hash(&prompt)],
+                "shapeHash":hash(&shape),"querySource":"repl"}),
+            sample("provider-1", "snap-1", 100),
+            json!({"type":"api-request-blob","hash":hash(&answer),"message":answer}),
+            json!({"type":"api-request-blob","hash":damaged,"message":{"role":"user","content":"different body"}}),
+            json!({"type":"api-request","id":"snap-2","base":"snap-1","keep":1,
+                "tail":[hash(&answer),hash(&late),damaged],"shapeHash":hash(&shape),"querySource":"repl"}),
+            json!({"type":"api-request-blob","hash":hash(&late),"sessionId":"another-session","message":late}),
+            sample("provider-2", "snap-2", 120),
+            json!({"type":"api-request-blob","hash":hash(&late),"message":late}),
+            json!({"type":"api-request","id":"snap-3","keep":0,"tail":[hash(&late)],
+                "shapeHash":hash(&shape),"querySource":"background"}),
+            sample("provider-3", "snap-3", 130),
+            json!({"type":"api-request","id":"snap-4","base":"snap-3","keep":2,"tail":[],
+                "shapeHash":hash(&shape),"querySource":"background"}),
+            sample("provider-4", "snap-4", 140),
+        ],
+    );
+    let report = fixture.output(&["show", "ca11ed", "--request", "2"]);
+    assert!(report.contains("Claude request snapshots"));
+    assert!(report.contains("Same recorded shape"));
+    assert!(report.contains("1 → 4"));
+    assert!(report.contains("Assistant text"));
+    assert!(
+        report
+            .lines()
+            .any(|line| line.starts_with("Changed messages missing") && line.ends_with(" 2"))
+    );
+    assert!(
+        report
+            .lines()
+            .any(|line| line.starts_with("Opaque or partial blocks") && line.ends_with(" 1"))
+    );
+    assert!(!report.contains("User-role text"));
+    assert!(!report.contains("private result text"));
+    let source_change = fixture.output(&["show", "ca11ed", "--request", "3"]);
+    assert!(source_change.contains("request source changed"));
+    assert!(!source_change.contains("Remaining change"));
+    assert!(!source_change.contains("After linked tools"));
+    let broken_base = fixture.output(&["show", "ca11ed", "--request", "4"]);
+    assert!(broken_base.contains("incomplete request history"));
+    assert!(!broken_base.contains("Remaining change"));
+}
+
+#[test]
+fn codex_request_evidence_counts_typed_input_within_the_selected_interval() {
+    let fixture = Fixture::new();
+    let native_id = "12345678-9012-3456-7890-123456789034";
+    let typed = |id, provenance| {
+        codex(
+            "response_item",
+            json!({
+                "type":"message","role":"user","id":id,
+                "internal_chat_message_metadata_passthrough":{"content_item_metadata": provenance},
+                "content":[{"type":"input_text","text":"private fixture content"}]
+            }),
+        )
+    };
+    fixture.journal(
+        &format!(".codex/sessions/2026/07/20/rollout-demo-{native_id}.jsonl"),
+        &[
+            codex("turn_context", json!({"model":"codex-fixture"})),
+            typed("before", json!([{"provenance":{"type":"skills"}}])),
+            codex_usage(100, 100),
+            typed("instructions", json!([{"provenance":{"type":"agents_md"}}])),
+            typed("misaligned", json!([{"provenance":{"type":"tool"}}, null])),
+            typed("untyped", json!([null])),
+            codex_usage(220, 120),
+            codex("compacted", json!({})),
+            typed("after", json!([{"provenance":{"type":"user"}}])),
+            codex_usage(280, 60),
+        ],
+    );
+    let report = fixture.output(&["show", native_id, "--request", "2"]);
+    assert!(report.contains("Codex journal provenance"));
+    assert!(
+        report
+            .lines()
+            .any(|line| line.starts_with("Workspace instructions") && line.contains('~'))
+    );
+    assert!(report.contains("Exact request membership is unavailable"));
+    for excluded in [
+        "private fixture content",
+        "User input",
+        "Skill context",
+        "Tool instructions",
+        "Remaining change",
+    ] {
+        assert!(!report.contains(excluded));
+    }
+    let boundary = fixture.output(&["show", native_id, "--request", "3"]);
+    assert!(boundary.contains("context compacted"));
+    assert!(!boundary.contains("User input"));
 }
 
 #[test]

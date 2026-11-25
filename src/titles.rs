@@ -197,17 +197,26 @@ pub fn recorded_prompt(client: Client, frame: &journal::Frame<'_>, line: &[u8]) 
 }
 
 pub fn codex_user_blocks(payload: &Value) -> Option<impl Iterator<Item = &Value>> {
-    if payload["type"] != "message" || payload["role"] != "user" {
+    if payload["role"] != "user" {
         return None;
     }
-    Some(payload["content"].as_array()?.iter().filter(|block| {
-        !block["text"].as_str().is_some_and(|text| {
-            let text = text.trim_start();
-            text.starts_with("<environment_context>")
-                || text.starts_with("<INSTRUCTIONS>")
-                || (text.starts_with("# AGENTS.md instructions") && text.contains("<INSTRUCTIONS>"))
-        })
-    }))
+    Some(
+        journal::codex_message_blocks(payload)?.filter_map(|(block, source)| {
+            let user = source.map_or_else(
+                || {
+                    !block["text"].as_str().is_some_and(|text| {
+                        let text = text.trim_start();
+                        text.starts_with("<environment_context>")
+                            || text.starts_with("<INSTRUCTIONS>")
+                            || (text.starts_with("# AGENTS.md instructions")
+                                && text.contains("<INSTRUCTIONS>"))
+                    })
+                },
+                |source| source == "user",
+            );
+            user.then_some(block)
+        }),
+    )
 }
 
 pub fn codex_transcript_prompt(frame: &journal::Frame<'_>) -> Option<String> {
@@ -351,6 +360,25 @@ mod tests {
         );
         assert_eq!(
             transcript(&["Inspect the failing worker"]).as_deref(),
+            Some("Inspect the failing worker")
+        );
+        let line = serde_json::to_vec(&json!({
+            "type":"response_item",
+            "payload":{
+                "type":"message","role":"user",
+                "content":[
+                    {"type":"input_text","text":"Do not use this workspace instruction as a title"},
+                    {"type":"input_text","text":"Inspect the failing worker"}
+                ],
+                "internal_chat_message_metadata_passthrough":{"content_item_metadata":[
+                    {"provenance":{"type":"agents_md"}},
+                    {"provenance":{"type":"user"}}
+                ]}
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            codex_transcript_prompt(&journal::Frame::read(&line).unwrap()).as_deref(),
             Some("Inspect the failing worker")
         );
     }

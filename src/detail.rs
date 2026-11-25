@@ -725,7 +725,7 @@ fn estimate(raw: Option<&RawValue>) -> (i64, bool) {
     }
 }
 
-fn text_tokens(value: &Value, bpe: &CoreBPE) -> (i64, bool) {
+pub(crate) fn text_tokens(value: &Value, bpe: &CoreBPE) -> (i64, bool) {
     match value {
         Value::String(text) => (estimate_text(text, bpe), true),
         Value::Array(items) => items.iter().fold((0, true), |(sum, complete), item| {
@@ -900,7 +900,7 @@ pub fn show(
     Ok(())
 }
 
-fn write_output(out: &mut dyn Write, output: &Output) -> std::io::Result<()> {
+pub(crate) fn write_output(out: &mut dyn Write, output: &Output) -> std::io::Result<()> {
     let size = output.estimate.map_or_else(
         || "        —".to_owned(),
         |estimate| format!("~{:>8}", crate::grouped(estimate)),

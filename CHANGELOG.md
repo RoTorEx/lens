@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Inspect request evidence in Context with e or `lens show ID --request N`.
+  Compare Claude Code request snapshots and see typed Codex input entries
+  alongside provider counts and journal coverage.
 - Show outstanding approval requests, reply timing, and request resolution
   for recorded Codex app-server and Claude Code stream-json sessions.
 - Save approval metadata independently of stream forwarding and report
