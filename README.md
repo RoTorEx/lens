@@ -83,7 +83,8 @@ unavailable.
   refreshes these recordings while they are active.
 - **Timing** shows the launch wall time, longest observed tool timing, and
   observed failures. Launch wall time includes startup, idle time, and
-  shutdown. A launch can cover multiple session IDs.
+  shutdown. A tool interval can include time spent waiting for permission.
+  A launch can cover multiple session IDs.
 - **Timeline** shows native events, recorded intervals, and journal compactions
   in their respective source timelines. Counts from different sources can
   refer to the same action.
@@ -96,8 +97,10 @@ is enabled. It filters each batch in memory and writes allowlisted metadata,
 timing, native session IDs, and version tags to `index.sqlite3.time` next to the
 journal index. A `--db` override uses the corresponding sibling file. Codex
 may emit tool arguments on the loopback connection, where Lens filters them.
-The approval relay forwards native stream bytes unchanged and stores only
-session IDs, request fingerprints, timestamps, and reply categories.
+The approval relay forwards native stream bytes unchanged and records only
+session IDs, request fingerprints, timestamps, and reply categories. Time
+marks capture as incomplete if a frame exceeds the capture budget or approval
+metadata could not be saved.
 Ordinary interactive clients keep their native terminals and available OTLP
 or journal timing.
 

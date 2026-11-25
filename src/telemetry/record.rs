@@ -157,7 +157,7 @@ pub fn launch(
         let _ = store.reject_batch(id);
         let _ = writeln!(
             io::stderr().lock(),
-            "Lens recording #{id} · approval stream ended before all frames were read"
+            "Lens recording #{id} · some approval events could not be recorded"
         );
     }
     let code = result.as_ref().map_or(1, |(status, _)| exit_code(status));
@@ -585,9 +585,7 @@ fn start_child(
     let mut last_heartbeat = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
-            let drained = output.is_none_or(|output| {
-                matches!(output.recv_timeout(Duration::from_secs(2)), Ok(Ok(())))
-            });
+            let drained = output.is_none_or(approval::Relay::finish);
             return Ok((status, drained));
         }
         for signal in signals.pending() {

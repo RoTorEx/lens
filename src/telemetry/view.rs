@@ -297,7 +297,7 @@ fn report(
             duration(union_ms(execution.map(bounds))),
         ));
     }
-    longest(&mut rows, "Slowest reported tool", events, Kind::Tool);
+    longest(&mut rows, "Longest tool interval", events, Kind::Tool);
     if let Some(journal) = journal {
         longest(&mut rows, "Longest command", journal, Kind::Command);
         longest(&mut rows, "Longest call → result", journal, Kind::Tool);

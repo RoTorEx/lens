@@ -4,6 +4,8 @@
 
 - Show outstanding approval requests, reply timing, and request resolution
   for recorded Codex app-server and Claude Code stream-json sessions.
+- Save approval metadata independently of stream forwarding and report
+  incomplete capture.
 - Show the estimated unattributed part of input growth in Context and
   `lens show`.
 
