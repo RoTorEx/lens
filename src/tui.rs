@@ -1,5 +1,7 @@
+mod context;
 mod list;
 mod reader;
+pub mod startup;
 
 use std::collections::HashMap;
 use std::io;
@@ -24,6 +26,7 @@ use ratatui::{DefaultTerminal, Frame};
 use crate::detail;
 use crate::index::{Index, Overview};
 use crate::label;
+use crate::startup::{Baseline, baseline_link};
 use list::Entry;
 use reader::Reader;
 
@@ -46,6 +49,7 @@ enum Focus {
 struct Loaded {
     key: String,
     rows: Vec<reader::Row>,
+    context: Option<context::Browser>,
 }
 
 struct App {
@@ -55,6 +59,8 @@ struct App {
     list_offset: usize,
     focus: Focus,
     reader: Reader,
+    context: Option<context::Browser>,
+    loading: bool,
     list_area: Rect,
     detail_area: Rect,
     notice: String,
@@ -86,6 +92,8 @@ impl App {
             list_offset: 0,
             focus: Focus::Sessions,
             reader: Reader::default(),
+            context: None,
+            loading: false,
             list_area: Rect::default(),
             detail_area: Rect::default(),
             notice: notices.join(" · "),
@@ -104,8 +112,10 @@ impl App {
             return;
         }
         self.cursor = Some(cursor);
-        self.reader.top = 0;
-        let loading = if jobs.send(entry.session.key.clone()).is_ok() {
+        self.reader.reset();
+        self.context = None;
+        self.loading = jobs.send(entry.session.key.clone()).is_ok();
+        let loading = if self.loading {
             "Loading request details…"
         } else {
             "Request details are unavailable."
@@ -132,11 +142,14 @@ impl App {
     }
 
     fn receive(&mut self, loaded: Loaded) -> bool {
-        if self
-            .selected()
-            .is_some_and(|entry| entry.session.key == loaded.key)
+        if self.loading
+            && self
+                .selected()
+                .is_some_and(|entry| entry.session.key == loaded.key)
         {
             self.set_details(loaded.rows);
+            self.context = loaded.context;
+            self.loading = false;
             return true;
         }
         false
@@ -175,6 +188,10 @@ impl App {
             KeyCode::Right => self.focus = Focus::Details,
             KeyCode::PageUp => self.reader.move_by(-(self.reader.page() as isize)),
             KeyCode::PageDown => self.reader.move_by(self.reader.page() as isize),
+            KeyCode::Char('s' | 'ы') => {
+                self.reader.jump_to("Startup");
+                self.focus = Focus::Details;
+            }
             KeyCode::Up if self.focus == Focus::Details => self.reader.move_by(-1),
             KeyCode::Down if self.focus == Focus::Details => self.reader.move_by(1),
             KeyCode::Home if self.focus == Focus::Details => self.reader.top = 0,
@@ -208,12 +225,23 @@ pub fn run(
     home: PathBuf,
     keys: Vec<String>,
     titles: HashMap<String, String>,
+    codex_instructions: Option<String>,
 ) -> Result<()> {
+    let measurements = index.baselines()?;
+    let mut baselines = startup::Browser::new(measurements.clone());
     let (jobs, work) = mpsc::channel();
     let (ready, results) = mpsc::channel();
     thread::Builder::new()
         .name("lens-details".into())
-        .spawn(move || load_details(index, work, ready))
+        .spawn(move || {
+            load_details(
+                index,
+                work,
+                ready,
+                codex_instructions.as_deref(),
+                &measurements,
+            )
+        })
         .context("start the details worker")?;
     let mut app = App::new(report, unreadable, home, keys, titles);
     app.select(0, &jobs);
@@ -228,28 +256,55 @@ pub fn run(
     let mouse = Mouse;
     let result = execute!(terminal.backend_mut(), EnableMouseCapture)
         .map_err(anyhow::Error::from)
-        .and_then(|()| event_loop(&mut terminal, &mut app, &jobs, &results));
+        .and_then(|()| event_loop(&mut terminal, &mut app, &jobs, &results, &mut baselines));
     drop(mouse);
     let restored = ratatui::try_restore();
     result?;
     Ok(restored?)
 }
 
-fn load_details(index: Index, work: Receiver<String>, ready: Sender<Loaded>) {
+fn load_details(
+    index: Index,
+    work: Receiver<String>,
+    ready: Sender<Loaded>,
+    codex_instructions: Option<&str>,
+    baselines: &[Baseline],
+) {
     while let Ok(first) = work.recv() {
         // Collapse queued selections to the most recent one during rapid navigation.
         let key = work.try_iter().last().unwrap_or(first);
-        let rows = match index.timeline(&key) {
+        let (rows, context) = match index.timeline(&key) {
             Ok((session, requests, compactions)) => {
                 let tools = detail::collect(&session, &requests, &compactions).ok();
                 let mut rows = reader::tool_activity(tools.as_ref());
                 rows.extend(reader::usage(&session));
+                let sample = requests.first().and_then(|first| {
+                    crate::startup::from_session(&session, first, codex_instructions)
+                        .ok()
+                        .flatten()
+                });
+                let link = baseline_link(sample.as_ref(), baselines);
+                if let Some(first) = requests.first() {
+                    rows.extend(startup::session_rows(first, sample.as_ref(), &link));
+                }
                 rows.extend(reader::timeline(&requests, &compactions, tools.as_ref()));
-                rows
+                (
+                    rows,
+                    Some(context::Browser::new(
+                        requests,
+                        compactions,
+                        tools,
+                        sample,
+                        link,
+                    )),
+                )
             }
-            Err(_) => vec![Line::styled("Request details are unavailable.", MUTED).into()],
+            Err(_) => (
+                vec![Line::styled("Request details are unavailable.", MUTED).into()],
+                None,
+            ),
         };
-        if ready.send(Loaded { key, rows }).is_err() {
+        if ready.send(Loaded { key, rows, context }).is_err() {
             break;
         }
     }
@@ -260,9 +315,13 @@ fn event_loop(
     app: &mut App,
     jobs: &Sender<String>,
     results: &Receiver<Loaded>,
+    baselines: &mut startup::Browser,
 ) -> Result<()> {
     let mut draw = true;
     let mut last_second = None;
+    let mut show_startup = false;
+    let mut show_context = false;
+    let mut open_startup_on_load = false;
     loop {
         let now = Utc::now().timestamp_millis();
         let second = now / 1000;
@@ -271,14 +330,102 @@ fn event_loop(
             draw = true;
         }
         for loaded in results.try_iter() {
-            draw |= app.receive(loaded);
+            if !app.receive(loaded) {
+                continue;
+            }
+            if std::mem::take(&mut open_startup_on_load)
+                && let Some(context) = app.context.as_mut()
+            {
+                context.open_startup();
+            }
+            if show_startup {
+                baselines.setup_loaded(app.context.as_ref().map(context::Browser::baseline_link));
+            }
+            draw = true;
         }
         if draw {
-            terminal.draw(|frame| render(frame, app, now))?;
+            terminal.draw(|frame| {
+                if show_startup {
+                    baselines.render(
+                        frame,
+                        Some(if show_context { "Context" } else { "Sessions" }),
+                    );
+                } else if show_context {
+                    render_context(frame, app);
+                } else {
+                    render(frame, app, now);
+                }
+            })?;
             draw = false;
         }
         if event::poll(Duration::from_millis(50))? {
             match event::read()? {
+                Event::Key(key)
+                    if key.kind != KeyEventKind::Release
+                        && matches!(key.code, KeyCode::Char('b' | 'и')) =>
+                {
+                    if !show_startup && let Some(entry) = app.selected() {
+                        baselines.open_for(
+                            entry.session.client,
+                            app.context.as_ref().map(context::Browser::baseline_link),
+                            app.loading,
+                        );
+                    }
+                    show_startup = !show_startup;
+                    draw = true;
+                }
+                Event::Key(key)
+                    if show_startup
+                        && key.kind != KeyEventKind::Release
+                        && key.code == KeyCode::Esc =>
+                {
+                    show_startup = false;
+                    draw = true;
+                }
+                event if show_startup => {
+                    if baselines.event(event) {
+                        return Ok(());
+                    }
+                    draw = true;
+                }
+                Event::Key(key)
+                    if !show_context
+                        && key.kind != KeyEventKind::Release
+                        && key.code == KeyCode::Enter
+                        && app.selected().is_some() =>
+                {
+                    show_context = true;
+                    draw = true;
+                }
+                Event::Key(key)
+                    if show_context
+                        && key.kind != KeyEventKind::Release
+                        && key.code == KeyCode::Esc =>
+                {
+                    show_context = false;
+                    open_startup_on_load = false;
+                    draw = true;
+                }
+                Event::Key(key)
+                    if show_context
+                        && key.kind != KeyEventKind::Release
+                        && (matches!(key.code, KeyCode::Char('q' | 'й'))
+                            || (matches!(key.code, KeyCode::Char('c' | 'с'))
+                                && key.modifiers.contains(KeyModifiers::CONTROL))) =>
+                {
+                    return Ok(());
+                }
+                event if show_context => {
+                    if let Some(context) = app.context.as_mut() {
+                        context.event(event);
+                    } else if app.loading
+                        && matches!(event, Event::Key(key) if key.kind != KeyEventKind::Release
+                            && matches!(key.code, KeyCode::Char('s' | 'ы')))
+                    {
+                        open_startup_on_load = true;
+                    }
+                    draw = true;
+                }
                 Event::Key(key) => {
                     if app.key(key, jobs) {
                         return Ok(());
@@ -291,6 +438,24 @@ fn event_loop(
             }
         }
     }
+}
+
+fn render_context(frame: &mut Frame<'_>, app: &mut App) {
+    let entry = app.cursor.and_then(|cursor| app.entries.get(cursor));
+    if let (Some(context), Some(entry)) = (app.context.as_mut(), entry) {
+        context.render(frame, entry);
+        return;
+    }
+    let status = if app.loading {
+        "Loading context history…"
+    } else {
+        "Context history is unavailable."
+    };
+    frame.render_widget(
+        Paragraph::new(format!("Lens › Context\n{status}\n\nEsc sessions"))
+            .wrap(Wrap { trim: true }),
+        frame.area(),
+    );
 }
 
 fn render(frame: &mut Frame<'_>, app: &mut App, now: i64) {
@@ -306,7 +471,7 @@ fn render(frame: &mut Frame<'_>, app: &mut App, now: i64) {
         return;
     }
 
-    let footer_height = if !app.notice.is_empty() || area.width < 65 {
+    let footer_height = if !app.notice.is_empty() || area.width < 85 {
         2
     } else {
         1
@@ -360,16 +525,16 @@ fn render(frame: &mut Frame<'_>, app: &mut App, now: i64) {
     } else {
         "Sessions"
     };
-    let keys = if area.width >= 65 {
-        format!("{focused} · ↑↓ move · Tab focus · PgUp/PgDn details · q quit")
+    let keys = if area.width >= 85 {
+        format!("{focused} · ↑↓ move · Enter context · Tab focus · s startup · b baselines · q")
     } else {
-        format!("{focused} · ↑↓ move · Tab focus · q quit")
+        format!("{focused} · ↑↓ move · Enter context")
     };
     let mut lines = vec![Line::styled(keys, TEXT)];
     if !app.notice.is_empty() {
         lines.push(Line::styled(app.notice.as_str(), MUTED));
-    } else if area.width < 65 {
-        lines.push(Line::styled("PgUp/PgDn scroll details", MUTED));
+    } else if area.width < 85 {
+        lines.push(Line::styled("Tab focus · s startup · b baselines", MUTED));
     }
     frame.render_widget(Paragraph::new(lines), footer);
 }
@@ -446,6 +611,7 @@ mod tests {
         assert!(!app.receive(Loaded {
             key: "codex:00123456".into(),
             rows: vec![Line::raw("stale timeline").into()],
+            context: None,
         }));
         assert!(
             app.receive(Loaded {
@@ -454,6 +620,7 @@ mod tests {
                     .into_iter()
                     .chain([Line::raw("selected timeline").into()])
                     .collect(),
+                context: None,
             })
         );
 
@@ -472,7 +639,7 @@ mod tests {
         assert!(view.contains("Details · 987654"));
         assert!(view.contains("Selected session name"));
         assert!(view.contains("Client       Codex"));
-        assert!(view.contains("Model        second"));
+        assert!(view.contains("Latest model second"));
         assert!(view.contains("540.91K (540,905)"));
         assert!(view.contains("selected timeline"));
         assert!(!view.contains("stale timeline"));

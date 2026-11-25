@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+- Inspect startup context in session details and browse and compare saved
+  Claude Code and Codex baselines.
+- Open Context from a session to browse snapshots by user prompt, inspect
+  tool activity and compare recorded input across compactions.
+- Verify control prompts and recorded setup before comparing startup baselines.
+  Show matching baselines alongside sessions when the setup is known.
+- Check Claude subscription sign-in before sending the startup control prompt.
+- Jump to the peak or largest rise. Show linked result text and issued calls
+  separately, wrap long tool labels, and return from Baselines to the same view.
+- Distinguish cold-start input from the first recorded input and show the
+  estimated share. Mark missing categories in a comparison and calculate
+  category changes only when both controls include a measurement.
+
 ## [0.1.0] - 2026-11-24
 
 - Add the Lens session list and request timeline for Claude Code and Codex.

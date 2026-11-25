@@ -23,6 +23,33 @@ Page Down to scroll the details. Home and End jump to the start or end of the
 focused pane. The mouse wheel acts on the pane under the pointer. The
 scrollbar in Details shows the visible position. Quit with q, Esc, or Ctrl+C.
 
+## Context history
+
+Press Enter on a session to open Context. Lens folds the session list into a
+gutter. It groups requests under recorded user prompts and selects the largest
+input rise within a model and compaction segment when available. Requests with
+no visible prompt remain selectable.
+
+- Use ↑ and ↓ to select a turn, request or compaction. Enter expands or
+  collapses a turn. On a request or compaction, Enter focuses the snapshot.
+- Press p to jump to the session peak or g to jump to the largest input rise
+  within the same model between compactions.
+- Tab switches between history and the snapshot. Narrow terminals show the
+  focused pane at full width. PgUp and PgDn page the focused pane.
+- Press s to open and focus the first request. Press a to fold Actions to its first
+  linked result or f to fold the first request's startup categories.
+- Press b for baselines. Esc returns to the same snapshot, then to the
+  selected session. Press q to quit.
+
+A snapshot puts the reported input and its change above the actions and
+metadata. Actions distinguishes results linked to the selected input from
+calls issued by the selected request. Its size estimates count visible journal
+text. Entries with missing text or an unavailable result link show their
+recorded status. Select a compaction to compare the nearest recorded inputs
+in the segments on either side.
+
+## Session details
+
 Select a session and start with Tool activity. A row such as
 `#2 → #3  ~9,630  exec ↳ git status` connects the request that issued a
 call to the request that received its result. The result contains about
@@ -30,9 +57,9 @@ call to the request that received its result. The result contains about
 shell commands found in a wrapper script. A script can invoke several
 tools whose journal entry contains one combined result.
 
-Find request #3 in the timeline to compare `Δ Input` with `Tool in~`.
+Find request #3 in the timeline to read `Δ Input` alongside `Tool text~`.
 The former is the change in recorded input since the previous request.
-The latter estimates the tool results received there. `Called` names the
+Tool text estimates visible text from linked tool results. `Called` names the
 tools issued at each row. On wider windows they fit beside the local
 timestamp. Use `lens show <session-id>` for the full labels. Usage shows
 the largest recorded input to one request, cache share and compactions.
@@ -58,11 +85,57 @@ creation from the journal. Cache percentage is weighted by request input over
 requests that contain a cache-read count.
 
 Tool result sizes are local o200k estimates of visible text. A file label or
-short command can identify a result. The remainder is the observed
-input increase minus the tool estimates when that difference is nonnegative and
-the comparison stays within the same model and compaction segment. A dash marks
-an unavailable value or a comparison that does not support a remainder. The
-journal can omit data that the client actually sent to the model.
+short command can identify a result. A dash marks an unavailable value. Input
+change and visible tool text are separate measurements.
+
+## Startup baselines
+
+Press `s` to jump to Startup for the selected session. It labels input as a
+cold start when the journal supports it and otherwise shows the first recorded
+input. The breakdown shows the size of the visible estimate as a share of the
+reported input. Press `b` to browse saved baselines for this client and see the
+session's match status.
+Press `a` in Baselines to switch between this client and all clients. Select the
+earlier sample, press `c` to mark it, then move to the later sample. Tab focuses
+the right pane for scrolling through sources. Reopen Lens after new captures.
+
+    lens startup capture claude
+    lens startup capture codex --session <session-id>
+    lens startup
+    lens startup list
+    lens startup show 1
+    lens startup compare 1 2
+
+Claude capture verifies its subscription sign-in, reads the native context report,
+then sends one `hi` at medium effort in the same process. The default is a temporary
+empty workspace. For a comparison, pass the same existing `--workspace` and
+`--model` before and after changing the instructions.
+
+Start a fresh Codex control with the exact prompt `hi`. The JSON stream contains
+the `thread_id` to pass to `lens startup capture codex --session`.
+
+    codex exec --sandbox read-only --skip-git-repo-check --cd <workspace> --json hi
+
+Use the same test directory, model, effort and launch settings for each control.
+Pass `hi` as an argument so the prompt contains no trailing newline. Ordinary
+sessions expose their available first-request data in Context.
+
+For a Claude category spot check, run its native `/context` in the same workspace
+and measurement settings. The native report rounds category totals for display.
+
+The stored baseline includes the model, client version, recorded launch
+settings fingerprint, harness version when observed, and category and source
+counts.
+`--harness-version` and `--kernel-version` accept explicit labels. Use the
+observed versions when a baseline should link automatically to sessions.
+Compare requires two verified controls with matching client, model, version,
+workspace, observed launch settings, effort and context window. Baselines saved
+without the launch fingerprint remain readable. Capture fresh controls for a
+verified comparison. Compare shows `No data` for an unobserved category and
+calculates a category delta when both controls report that category. A cold-start
+request shows a saved baseline when the recorded setup and harness match, or
+states why the match is unavailable. Deferred items appear in the baseline
+detail. The index stores counts and source metadata without the raw captured text.
 
 ## Development
 

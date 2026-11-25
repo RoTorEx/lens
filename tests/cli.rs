@@ -242,6 +242,221 @@ fn a_codex_script_names_its_tools_and_keeps_one_estimate_for_the_result() {
 }
 
 #[test]
+fn saves_and_compares_startup_baselines_without_prompt_text() {
+    let fixture = Fixture::new();
+    let before = "12345678-9012-3456-7890-123456789011";
+    let after = "12345678-9012-3456-7890-123456789012";
+    let different_sandbox = "12345678-9012-3456-7890-123456789013";
+    let response_text = |role: &str, text: &str| {
+        codex(
+            "response_item",
+            json!({"type":"message","role":role,"content":[{"type":"input_text","text":text}]}),
+        )
+    };
+    for (session, version, detail, input, network_access) in [
+        (before, "1.0", "", 200, false),
+        (after, "1.1", "Additional fixture rule.", 250, false),
+        (different_sandbox, "1.1", "", 200, true),
+    ] {
+        let header = if session == before {
+            "# AGENTS.md instructions"
+        } else {
+            "# AGENTS.md instructions for /fixtures/control"
+        };
+        fixture.journal(
+            &format!(".codex/sessions/rollout-fixture-{session}.jsonl"),
+            &[
+                codex("session_meta", json!({
+                    "cwd":"/fixtures/control", "cli_version":"0.171.0", "originator":"codex_exec",
+                    "model_provider":"fixture-provider",
+                    "base_instructions":"fixture-private-base"
+                })),
+                codex("turn_context", json!({
+                    "cwd":"/fixtures/control", "model":"codex-fixture", "effort":"medium",
+                    "approval_policy":"on-request",
+                    "sandbox_policy":{
+                        "type":"workspace-write", "network_access":network_access,
+                        "writable_roots":["/fixture-private-root"]
+                    }
+                })),
+                codex("event_msg", json!({"type":"task_started","model_context_window":200000})),
+                response_text(
+                    "user",
+                    &format!("{header}\n<INSTRUCTIONS>\n---\nversion: \"{version}\"\n---\nfixture-private-instructions\n{detail}\n</INSTRUCTIONS>"),
+                ),
+                response_text("developer", "## Skills\n### Available skills\n- fixture-skill: fixture-private-catalog (file: /fixture/SKILL.md)"),
+                codex("response_item", json!({
+                    "type":"additional_tools",
+                    "tools":[{"type":"function","name":"mcp__fixture__search","description":"fixture-private-tool"}]
+                })),
+                response_text("user", "hi"),
+                response_text("assistant", "fixture-private-reply"),
+                codex_usage(input, input),
+                response_text("user", "fixture-private-later-context"),
+                codex_usage(input + 300, 300),
+            ],
+        );
+        let summary = fixture.output(&["startup", "capture", "codex", "--session", session]);
+        assert!(summary.contains("Verified hi control"));
+        assert!(summary.contains(&format!("Harness  {version}")));
+        assert!(summary.contains(&format!("First input (reported)  {input} tokens")));
+        assert!(summary.contains("mcp__fixture__search"));
+        assert!(summary.contains("fixture-skill") && summary.contains("/fixture/SKILL.md"));
+        assert!(!summary.contains("fixture-private"));
+    }
+    let listing = fixture.output(&["startup", "list"]);
+    assert!(listing.contains("harness 1.0") && listing.contains("harness 1.1"));
+    let comparison = fixture.output(&["startup", "compare", "1", "2"]);
+    assert!(comparison.contains("First input (reported)  +50"));
+    assert!(
+        comparison
+            .lines()
+            .any(|line| line.starts_with("Instructions") && line.contains('+'))
+    );
+    let compare = fixture.run(&["startup", "compare", "1", "3"]);
+    assert!(!compare.status.success());
+    assert!(String::from_utf8_lossy(&compare.stderr).contains("same client, model"));
+    let conn = fixture.index();
+    let raw: Vec<String> = conn
+        .prepare("SELECT snapshot FROM startup_baselines ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(raw.len(), 3);
+    assert!(raw.iter().all(|row| !row.contains("fixture-private")));
+    let snapshot: Value = serde_json::from_str(&raw[0]).unwrap();
+    let categories = snapshot["categories"].as_array().unwrap();
+    let opening = categories
+        .iter()
+        .find(|row| row["name"] == "Opening messages")
+        .unwrap();
+    assert_eq!(opening["tokens"], 1);
+
+    let mut legacy = snapshot.clone();
+    let legacy_fields = legacy.as_object_mut().unwrap();
+    legacy_fields.remove("launch_fingerprint");
+    legacy_fields.insert("setup_complete".into(), json!(true));
+    conn.execute(
+        "INSERT INTO startup_baselines(snapshot) VALUES (?1)",
+        [legacy.to_string()],
+    )
+    .unwrap();
+    assert!(
+        fixture
+            .output(&["startup", "show", "4"])
+            .contains("Verified hi · setup incomplete")
+    );
+    let compare = fixture.run(&["startup", "compare", "1", "4"]);
+    assert!(!compare.status.success());
+    assert!(String::from_utf8_lossy(&compare.stderr).contains("requires recorded launch settings"));
+
+    legacy.as_object_mut().unwrap().remove("control");
+    conn.execute(
+        "INSERT INTO startup_baselines(snapshot) VALUES (?1)",
+        [legacy.to_string()],
+    )
+    .unwrap();
+    assert!(
+        fixture
+            .output(&["startup", "show", "5"])
+            .contains("Control prompt unverified")
+    );
+    let compare = fixture.run(&["startup", "compare", "1", "5"]);
+    assert!(!compare.status.success());
+    assert!(String::from_utf8_lossy(&compare.stderr).contains("requires two verified hi controls"));
+
+    let mut missing = snapshot.clone();
+    missing["categories"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|category| category["name"] != "MCP tools");
+    conn.execute(
+        "INSERT INTO startup_baselines(snapshot) VALUES (?1)",
+        [missing.to_string()],
+    )
+    .unwrap();
+    for (before, after) in [("1", "6"), ("6", "1")] {
+        let output = fixture.output(&["startup", "compare", before, after]);
+        let mcp = output
+            .lines()
+            .find(|line| line.starts_with("MCP tools"))
+            .unwrap();
+        assert!(mcp.contains("No data") && mcp.ends_with('—'), "{mcp}");
+        assert!(output.contains("First input (reported)  +0"));
+    }
+
+    let mut observed_zero = snapshot;
+    let mcp = observed_zero["categories"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|category| category["name"] == "MCP tools")
+        .unwrap();
+    let original = mcp["tokens"].as_i64().unwrap();
+    mcp["tokens"] = json!(0);
+    conn.execute(
+        "INSERT INTO startup_baselines(snapshot) VALUES (?1)",
+        [observed_zero.to_string()],
+    )
+    .unwrap();
+    let output = fixture.output(&["startup", "compare", "1", "7"]);
+    let mcp = output
+        .lines()
+        .find(|line| line.starts_with("MCP tools"))
+        .unwrap();
+    assert!(
+        !mcp.contains("No data") && mcp.ends_with(&format!("-{original}")),
+        "{mcp}"
+    );
+}
+
+#[test]
+fn a_control_requires_one_plain_hi_at_the_start_of_a_fresh_journal() {
+    let fixture = Fixture::new();
+    for (id, prompt, inherited, turns) in [
+        ("normal", "Inspect the entire test log", false, 1),
+        ("padded", "hi \n  ", false, 1),
+        ("inherited", "hi", true, 1),
+        ("replayed", "hi", false, 2),
+    ] {
+        let mut records = vec![codex(
+            "session_meta",
+            json!({
+                "cwd":"/fixtures/control", "base_instructions":"Fixture setup",
+                "parent_thread_id":inherited.then_some("original")
+            }),
+        )];
+        records.extend((0..turns).map(|turn| codex("turn_context", json!({"turn_id":turn}))));
+        records.extend([
+            codex(
+                "response_item",
+                json!({
+                    "type":"message","role":"user","content":[{"type":"input_text","text":prompt}]
+                }),
+            ),
+            codex_usage(200, 200),
+        ]);
+        fixture.journal(&format!(".codex/sessions/rollout-{id}.jsonl"), &records);
+        let result = fixture.run(&[
+            "startup",
+            "capture",
+            "codex",
+            "--session",
+            &format!("rollout-{id}"),
+        ]);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("single plain hi"));
+    }
+    assert!(
+        fixture
+            .output(&["startup", "list"])
+            .contains("No startup baselines")
+    );
+}
+
+#[test]
 fn pending_line_is_indexed_once_after_the_next_refresh() {
     let fixture = Fixture::new();
     let path = fixture.journal(

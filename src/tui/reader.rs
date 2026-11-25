@@ -27,7 +27,7 @@ impl From<Line<'static>> for Row {
 }
 
 pub struct RequestRow {
-    cells: [String; 8],
+    cells: [String; 7],
     called: String,
 }
 
@@ -39,14 +39,13 @@ impl Row {
             Self::ToolResult {
                 prefix,
                 description,
-            } => {
-                let room = usize::from(width).saturating_sub(Span::raw(prefix).width());
-                let line = Line::from(vec![
+            } => [
+                Some(Line::from(vec![
                     Span::styled(prefix.clone(), LABEL),
-                    Span::raw(fit(description, room)),
-                ]);
-                [Some(line), None]
-            }
+                    Span::raw(description.clone()),
+                ])),
+                None,
+            ],
             Self::RequestHeader => request_lines(None, usize::from(width)),
             Self::Request(row) => request_lines(Some(row), usize::from(width)),
         }
@@ -60,6 +59,7 @@ pub struct Reader {
     width: u16,
     height: usize,
     pub top: usize,
+    pending_section: Option<&'static str>,
 }
 
 impl Reader {
@@ -78,6 +78,15 @@ impl Reader {
 
     pub fn move_by(&mut self, lines: isize) {
         self.top = self.top.saturating_add_signed(lines).min(self.max_top());
+    }
+
+    pub fn reset(&mut self) {
+        self.top = 0;
+        self.pending_section = None;
+    }
+
+    pub fn jump_to(&mut self, section: &'static str) {
+        self.pending_section = Some(section);
     }
 
     fn total(&self) -> usize {
@@ -124,6 +133,15 @@ impl Reader {
         } else {
             self.top.min(self.max_top())
         };
+        if let Some(section) = self.pending_section
+            && let Some(index) = self
+                .rows
+                .iter()
+                .position(|row| matches!(row, Row::Section(name) if *name == section))
+        {
+            self.top = self.starts[index].min(self.max_top());
+            self.pending_section = None;
+        }
     }
 
     pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
@@ -191,11 +209,11 @@ fn separator(name: &str, width: u16) -> Line<'static> {
     Line::styled(format!("{title}{}", "─".repeat(trail)), LABEL)
 }
 
-fn field(name: &'static str, value: String) -> Row {
+pub(super) fn field(name: &'static str, value: String) -> Row {
     Line::from(vec![Span::styled(name, LABEL), Span::raw(value)]).into()
 }
 
-fn fields<const N: usize>(fields: [(&'static str, String); N]) -> Row {
+pub(super) fn fields<const N: usize>(fields: [(&'static str, String); N]) -> Row {
     let mut spans = Vec::with_capacity(N * 3);
     for (index, (name, value)) in fields.into_iter().enumerate() {
         if index > 0 {
@@ -228,7 +246,7 @@ pub fn summary(entry: &Entry, home: &Path) -> Vec<Row> {
         field("Project      ", project),
         field("Client       ", session.client.name().into()),
         field(
-            "Model        ",
+            "Latest model ",
             label(session.model.as_deref().unwrap_or("—"), 100),
         ),
         field("Created      ", local(session.started, TIMESTAMP)),
@@ -272,7 +290,7 @@ fn full_peak(value: Option<i64>) -> String {
     }
 }
 
-fn compact(count: u64) -> String {
+pub(super) fn compact(count: u64) -> String {
     let count = count as u128;
     let units = [
         (1_000_u128, 'K'),
@@ -292,18 +310,24 @@ fn compact(count: u64) -> String {
 }
 
 fn request_lines(request: Option<&RequestRow>, width: usize) -> [Option<Line<'static>>; 2] {
-    const WIDTHS: [usize; 8] = [5, 8, 8, 7, 8, 8, 8, 14];
+    const WIDTHS: [usize; 7] = [5, 8, 8, 7, 8, 10, 14];
     let headings = [
-        "Req", "Input", "Cache", "Out", "Δ Input", "Tool in~", "Rest~", "Time",
+        "Req",
+        "Input",
+        "Cache",
+        "Out",
+        "Δ Input",
+        "Tool text~",
+        "Time",
     ];
     let cells = request.map_or(headings, |row| row.cells.each_ref().map(String::as_str));
     let occupied = |columns: usize| WIDTHS[..columns].iter().sum::<usize>() + (columns - 1) * 2;
-    let columns = [8, 7, 5]
+    let columns = [7, 6, 5]
         .into_iter()
         .find(|&columns| occupied(columns) <= width);
-    let time_column = columns == Some(8);
-    let tool_columns = columns.is_some_and(|columns| columns >= 7);
-    let called_width = width.saturating_sub(occupied(8) + 2);
+    let time_column = columns == Some(7);
+    let tool_columns = columns.is_some_and(|columns| columns >= 6);
+    let called_width = width.saturating_sub(occupied(7) + 2);
     let called_column = called_width >= 18;
     let style = if request.is_none() { LABEL } else { TEXT };
     let line = if let Some(columns) = columns {
@@ -312,7 +336,7 @@ fn request_lines(request: Option<&RequestRow>, width: usize) -> [Option<Line<'st
             .zip(WIDTHS)
             .enumerate()
             .map(|(index, (value, width))| {
-                if index == 0 || index == 7 {
+                if index == 0 || index == 6 {
                     fit(value, width)
                 } else {
                     table_number(value, width)
@@ -339,13 +363,10 @@ fn request_lines(request: Option<&RequestRow>, width: usize) -> [Option<Line<'st
             notes.push(format!("Δ {}", cells[4]));
         }
         if !tool_columns && cells[5] != "—" {
-            notes.push(format!("Tool in ~{}", cells[5]));
+            notes.push(format!("Tool text ~{}", cells[5]));
         }
-        if !tool_columns && cells[6] != "—" {
-            notes.push(format!("Rest ~{}", cells[6]));
-        }
-        if !time_column && cells[7] != "—" {
-            notes.push(cells[7].to_owned());
+        if !time_column && cells[6] != "—" {
+            notes.push(cells[6].to_owned());
         }
         if !called_column && !row.called.is_empty() {
             let called = fit(&row.called, width.saturating_sub(9));
@@ -396,7 +417,7 @@ pub fn tool_activity(tools: Option<&Attribution>) -> Vec<Row> {
             .max()
             .unwrap_or(0);
         for (route, output) in largest {
-            let tokens = format!("~{}", grouped(output.estimate));
+            let tokens = format!("~{}", number(output.estimate));
             rows.push(Row::ToolResult {
                 prefix: format!("{route:>route_width$}  {tokens:>8}  "),
                 description: output.tool.description.clone(),
@@ -467,7 +488,6 @@ pub fn timeline(
                 grouped(request.usage.output),
                 change.delta.map_or_else(|| "—".to_owned(), signed),
                 number(change.tool_tokens),
-                number(change.remainder.filter(|_| tools.is_some())),
                 local(request.at, "%m-%d %H:%M:%S"),
             ],
             called: tools.map_or_else(String::new, |tools| {
@@ -482,6 +502,32 @@ pub fn timeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_section_jump_survives_async_loading_and_resets_when_the_session_changes() {
+        let mut reader = Reader::default();
+        reader.replace(vec![Line::raw("Loading…").into()]);
+        reader.jump_to("Startup");
+        reader.measure(50, 2);
+        assert_eq!(reader.top, 0);
+        let details = || {
+            vec![
+                Row::Section("Metadata"),
+                Row::Section("Startup"),
+                Line::raw("First model").into(),
+                Line::raw("First input").into(),
+            ]
+        };
+        reader.replace(details());
+        reader.measure(50, 2);
+        assert_eq!(reader.top, 1);
+
+        reader.jump_to("Startup");
+        reader.reset();
+        reader.replace(details());
+        reader.measure(50, 2);
+        assert_eq!(reader.top, 0);
+    }
     use crate::journal::Usage;
 
     #[test]
@@ -530,7 +576,6 @@ mod tests {
                 "400",
                 "+1,200",
                 "900",
-                "300",
                 "11-24 13:00:00",
             ]
             .map(str::to_owned),
@@ -539,17 +584,48 @@ mod tests {
         let [main, note] = request_lines(Some(&row), 52);
         assert!(main.unwrap().to_string().contains("+1,200"));
         let note = note.unwrap().to_string();
-        assert!(note.contains("Tool in ~900"));
+        assert!(note.contains("Tool text ~900"));
         assert!(note.contains("Called exec ↳ git status"));
         let [main, note] = request_lines(Some(&row), 110);
         let main = main.unwrap();
         assert!(main.width() <= 110);
         let line = main.to_string();
         assert!(line.contains("900"));
-        assert!(line.contains("300  11-24 13:00:00  exec ↳ git status"));
+        assert!(line.contains("900  11-24 13:00:00  exec ↳ git status"));
         assert!(note.is_none());
         let [header, _] = request_lines(None, 110);
-        assert!(header.unwrap().to_string().contains("Rest~  Time"));
+        assert!(header.unwrap().to_string().contains("Tool text~  Time"));
+    }
+
+    #[test]
+    fn scrolling_reaches_the_end_of_a_wrapped_tool_path() {
+        let mut reader = Reader::default();
+        reader.replace(vec![Row::ToolResult {
+            prefix: "#1 → #2  ~3,000  ".into(),
+            description: format!(
+                "read_file · tests/{}/unique-report.log",
+                "nested/".repeat(18)
+            ),
+        }]);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(43, 3)).unwrap();
+        terminal
+            .draw(|frame| reader.render(frame, frame.area()))
+            .unwrap();
+        assert!(reader.max_top() > 0);
+        reader.top = reader.max_top();
+        terminal
+            .draw(|frame| reader.render(frame, frame.area()))
+            .unwrap();
+        let visible: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .filter(|symbol| !matches!(*symbol, " " | "┃" | "│"))
+            .collect();
+        assert!(visible.contains("unique-report.log"), "{visible}");
     }
 
     #[test]

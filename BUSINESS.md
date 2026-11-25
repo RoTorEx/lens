@@ -29,8 +29,8 @@ from the size of incoming tool results.
   uses the recorded total input and cache-read subset.
 - An incomplete last record is eligible when a later refresh sees its newline.
   A replaced or truncated journal is reindexed transactionally.
-- Local estimates never replace journal counters. Compaction, model changes
-  and missing evidence limit what the remainder can tell the operator.
+- Local tool text estimates and provider-reported input change are separate
+  measurements. The journal can expose only part of a tool result.
 - A Codex script can refer to multiple named tools. Lens labels those references
   and estimates the wrapper result once.
 - The interactive list sorts by the latest recorded model request. Its age
@@ -52,19 +52,92 @@ from the size of incoming tool results.
 | Five sessions | Sample for exact request counter verification across both clients | VPM-52 |
 | Six characters | Typical short session ID length in the TUI, extended when needed for unambiguous lookup | Keep more room for the session name |
 | Two weeks | Check whether the reports have caused a concrete workflow change before investing further | VPM-52 |
+| One `hi` | Minimal first-request probe for a control baseline | VPM-53 |
 
 ## Stage boundary
 
-Stage 0 is local journal analysis for Claude Code and Codex. Startup prompt
-composition, approval timing, launching agents and request interception are
-separate capabilities.
+Lens prioritizes sessions on the operator's existing coding-agent subscriptions.
+Verify each client in its regular subscription mode using the plan's usual
+sign-in or credentials. Separately billed provider API integrations are deferred.
+
+Stage 0 is local journal analysis for Claude Code and Codex. Stage 1 measures
+the first request and compares saved startup baselines across harness versions.
+Stage 1a uses the recorded requests to browse context snapshots and their
+associated actions inside each session.
+Approval timing belongs to a separate stage. The optional local proxy is a
+[Stage 3 investigation](https://linear.app/posaas-labs/issue/VPM-56/stage-3-decide-whether-an-always-on-decomposing-proxy-is-worth-running)
+scoped to Claude Code and Codex. The current CLI reads client journals. For
+the proxy investigation, verify that requests sent through the proxy preserve
+the client's subscription authentication and streaming and count toward the
+same plan. Compare the captured usage totals with the same session's journal.
+
+## Context history
+
+- Each recorded usage sample has a numeric snapshot. A user prompt is a
+  collapsible group of the requests recorded before the next prompt. For
+  Claude Code grouping, Lens filters tool results, meta messages and
+  compaction summaries. Codex prefers user-message events and uses visible
+  user messages between requests when those events are absent. Requests
+  without prompt records stay visible in order.
+- The chart shows input per recorded request, including cache, with a
+  marker for an observed compaction between samples. It follows the
+  selection in long sessions.
+- Context opens on the largest positive change within a model and compaction
+  segment when one exists. The peak is the largest recorded input across the
+  session. Each has a direct jump.
+- A compaction comparison uses recorded requests from the immediately
+  adjacent segments. The change is a difference between requests, which
+  can also include a model or prompt change. Unknown category counts stay
+  unavailable. A tool result estimate measures visible text.
+- Prompt previews and tool labels are constructed in memory from the local
+  journal. Context uses the existing index and persists no new raw content.
+- Actions shows results linked by journal order and calls issued by the
+  selected request. The call's result status can be linked, recorded without
+  a link, or unobserved. An estimate may be unavailable for a linked result.
+
+## Startup context
+
+Use [VPM-53](https://linear.app/posaas-labs/issue/VPM-53/stage-1-record-a-startup-context-baseline-per-client-and-harness)
+for scope and verification. A baseline is one observed startup of a specific
+client and model. Its reported input includes cache reads and cache creation
+where the provider reports those separately.
+
+- A Claude startup capture requires confirmed native subscription sign-in.
+  Claude Code supplies a native category report before the control message.
+  It supplies the reported input in the response to that message. Its source
+  list can name instruction files, skills and MCP entries.
+- Codex category counts estimate visible journal blocks using o200k. Lens
+  separates the recorded instruction envelope, recognized skill catalog,
+  tool schemas and opening messages. Its first usage sample supplies the
+  reported total. The journal can omit built-in tools and system context.
+- The difference is signed, and includes missing data and estimation error.
+  Deferred categories describe availability and are excluded from the total.
+  The estimate is shown as a percentage of the corresponding reported input.
+  When it exceeds the reported input, the summary keeps the ratio and labels
+  the overestimate.
+- Comparisons require verified plain `hi` controls and identical recorded
+  client, model, client version, workspace, launch settings, effort and window.
+  Codex launch identity includes the recorded sandbox and permission
+  settings. The index keeps a fingerprint of those fields. Legacy baselines
+  remain browsable and may have incomplete launch evidence.
+  A category delta requires observations in both controls. An observed zero
+  counts as a measurement.
+- Cold-start evidence comes from the beginning of the Codex journal through
+  the first usage record. A fork, compaction, or evidence of earlier turns
+  limits the label to the first recorded input. Available journal categories
+  estimate the visible blocks. A cold-start session links to a verified
+  baseline when its recorded setup, harness and kernel agree. Historical
+  Claude journals show the first recorded input with setup unverified.
+- The index stores the normalized numbers and source metadata. The Claude
+  control session runs without native session persistence.
 
 ## Code map
 
 - src/journal.rs reads and normalizes the client records.
 - src/index.rs maintains the derived local index.
 - src/detail.rs associates and estimates visible tool results.
+- src/startup owns startup measurements, source attribution and comparison.
 - src/main.rs owns the terminal entry point and session list.
 - src/titles.rs reads client titles and derives display previews in memory.
 - src/tui.rs handles navigation and the layout. Modules under src/tui own the
-  session grid and the sectioned reader.
+  session grid, the sectioned reader and the context history.

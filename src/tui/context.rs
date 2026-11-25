@@ -1,0 +1,940 @@
+use std::collections::HashSet;
+use std::ops::Range;
+
+use crossterm::event::{Event, KeyCode, KeyEventKind, MouseEventKind};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Paragraph, Wrap};
+
+use super::list::{Entry, fit};
+use super::reader::{Reader, Row, compact, field, fields};
+use super::{Focus, LABEL, MIN_HEIGHT, MIN_WIDTH, MUTED, READER, SELECTED, TEXT, pane, startup};
+use crate::detail::{self, Attribution, Prompt, ResultState};
+use crate::index::Request;
+use crate::startup::{BaselineLink, SessionSample};
+use crate::{grouped, label, local, number, signed};
+
+const WIDE: u16 = 86;
+const EMPTY: &str = "No requests recorded for this prompt.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Item {
+    Turn(usize),
+    Request(usize),
+    Compaction(usize),
+}
+
+struct Turn {
+    prompt: Option<String>,
+    requests: Range<usize>,
+    markers: Range<usize>,
+}
+
+struct History {
+    requests: Vec<Request>,
+    markers: Vec<i64>,
+    tools: Option<Attribution>,
+    startup: Option<SessionSample>,
+    baseline: BaselineLink,
+    turns: Vec<Turn>,
+    peak: Option<usize>,
+    rise: Option<(usize, i64)>,
+}
+
+impl History {
+    fn new(
+        requests: Vec<Request>,
+        markers: Vec<i64>,
+        mut tools: Option<Attribution>,
+        startup: Option<SessionSample>,
+        baseline: BaselineLink,
+    ) -> Self {
+        let prompts = tools.as_mut().map(|data| std::mem::take(&mut data.prompts));
+        let turns = turns(&requests, &markers, prompts.unwrap_or_default());
+        let peak = requests
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, request)| request.usage.input)
+            .map(|(index, _)| index);
+        let rise = requests
+            .windows(2)
+            .enumerate()
+            .filter_map(|(index, pair)| {
+                let change = detail::request_change(Some(&pair[0]), &pair[1], &[], &markers);
+                change
+                    .delta
+                    .filter(|&delta| delta > 0 && !change.compacted && !change.model_changed)
+                    .map(|delta| (index + 1, delta))
+            })
+            .max_by_key(|&(_, delta)| delta);
+        Self {
+            requests,
+            markers,
+            tools,
+            startup,
+            baseline,
+            turns,
+            peak,
+            rise,
+        }
+    }
+
+    fn turn_of(&self, index: usize) -> usize {
+        self.turns
+            .partition_point(|turn| turn.requests.end <= index)
+    }
+
+    fn requests_around(&self, marker: usize) -> (Option<usize>, Option<usize>) {
+        let split = self
+            .requests
+            .partition_point(|request| request.offset < self.markers[marker]);
+        // A request across a second compact cannot measure the input next to this one.
+        let before = split.checked_sub(1).filter(|&index| {
+            marker == 0 || self.requests[index].offset >= self.markers[marker - 1]
+        });
+        let after = self.requests.get(split).and_then(|request| {
+            self.markers
+                .get(marker + 1)
+                .is_none_or(|next| request.offset < *next)
+                .then_some(split)
+        });
+        (before, after)
+    }
+
+    fn item_label(&self, item: Item, expanded: bool) -> (String, String) {
+        match item {
+            Item::Turn(index) => {
+                let turn = &self.turns[index];
+                let title = turn.prompt.as_deref().unwrap_or("Recorded requests");
+                let arrow = if expanded { "▾" } else { "▸" };
+                let counts = &self.requests[turn.requests.clone()];
+                let values = match (counts.first(), counts.last()) {
+                    (Some(first), Some(last)) if counts.len() > 1 => {
+                        format!("{}→{}", short(first.usage.input), short(last.usage.input))
+                    }
+                    (Some(first), _) => short(first.usage.input),
+                    _ => "—".into(),
+                };
+                (format!("{arrow} {title}"), values)
+            }
+            Item::Request(index) => {
+                let request = &self.requests[index];
+                let at = local(request.at, "%H:%M:%S");
+                (
+                    format!("  #{}  {at}", index + 1),
+                    short(request.usage.input),
+                )
+            }
+            Item::Compaction(index) => {
+                let (before, after) = self.requests_around(index);
+                let count = |slot: Option<usize>| {
+                    slot.map(|index| short(self.requests[index].usage.input))
+                        .unwrap_or_else(|| "—".into())
+                };
+                (
+                    "  │ Compaction".into(),
+                    format!("{}→{}", count(before), count(after)),
+                )
+            }
+        }
+    }
+
+    fn turn_rows(&self, index: usize) -> Vec<Row> {
+        let turn = &self.turns[index];
+        let requests = &self.requests[turn.requests.clone()];
+        let mut rows = vec![Row::Section("User prompt")];
+        if let Some(prompt) = &turn.prompt {
+            rows.push(Line::raw(prompt.clone()).into());
+        }
+        if let (Some(first), Some(last)) = (requests.first(), requests.last()) {
+            rows.extend([
+                Line::default().into(),
+                Row::Section("Recorded input"),
+                field(
+                    "Requests    ",
+                    format!("#{}–#{}", turn.requests.start + 1, turn.requests.end),
+                ),
+                field("First input ", grouped(first.usage.input)),
+                field("Last input  ", grouped(last.usage.input)),
+                field(
+                    "Peak input  ",
+                    number(requests.iter().map(|r| r.usage.input).max()),
+                ),
+                field("Compactions ", turn.markers.len().to_string()),
+            ]);
+        } else {
+            rows.push(Line::styled(EMPTY, MUTED).into());
+        }
+        rows
+    }
+
+    fn compact_rows(&self, marker: usize) -> Vec<Row> {
+        let (before, after) = self.requests_around(marker);
+        let measure = |index: Option<usize>| {
+            index.map_or_else(
+                || "—".into(),
+                |i| {
+                    format!(
+                        "{}  (#{} · {})",
+                        grouped(self.requests[i].usage.input),
+                        i + 1,
+                        local(self.requests[i].at, "%H:%M:%S")
+                    )
+                },
+            )
+        };
+        let delta = before.zip(after).map(|(before, after)| {
+            self.requests[after].usage.input - self.requests[before].usage.input
+        });
+        let mut rows = vec![
+            Row::Section("Compaction"),
+            field("Last input before ", measure(before)),
+            field("First input after ", measure(after)),
+            field(
+                "Observed change   ",
+                delta.map_or_else(|| "—".into(), signed),
+            ),
+            Line::default().into(),
+            Line::styled("Counts come from adjacent requests.", MUTED).into(),
+            Line::styled("Retained categories are unavailable.", MUTED).into(),
+        ];
+        if before.zip(after).is_some_and(|(before, after)| {
+            self.requests[before].model != self.requests[after].model
+        }) {
+            rows.push(Line::styled("Model also changed across this boundary.", LABEL).into());
+        }
+        rows
+    }
+
+    fn request_rows(&self, index: usize, actions_open: bool, startup_open: bool) -> Vec<Row> {
+        let request = &self.requests[index];
+        let previous = index.checked_sub(1).map(|index| &self.requests[index]);
+        let change = detail::request_change(previous, request, &[], &self.markers);
+        let input_label = if index == 0 {
+            startup::input_label(self.startup.as_ref())
+        } else {
+            "Input "
+        };
+        let mut rows = vec![fields([
+            (input_label, grouped(request.usage.input)),
+            ("Δ Input ", change.delta.map_or_else(|| "—".into(), signed)),
+        ])];
+        if change.compacted {
+            rows.push(Line::styled("Compaction between these requests.", LABEL).into());
+        }
+        if change.model_changed {
+            rows.push(Line::styled("Model changed between these requests.", LABEL).into());
+        }
+        if index == 0 {
+            rows.push(field(
+                "First model ",
+                label(request.model.as_deref().unwrap_or("—"), 100),
+            ));
+            rows.push(Row::Section(if startup_open {
+                "▾ Input breakdown [f]"
+            } else {
+                "▸ Input breakdown [f]"
+            }));
+            if startup_open {
+                rows.extend(startup::category_rows(
+                    self.startup.as_ref(),
+                    &self.baseline,
+                ));
+            }
+        }
+        rows.extend(self.actions(index, actions_open));
+        rows.extend([
+            Line::default().into(),
+            Row::Section("Metadata"),
+            fields([
+                ("Cached ", number(request.usage.cached)),
+                ("Output ", grouped(request.usage.output)),
+            ]),
+        ]);
+        if index > 0 {
+            rows.push(field(
+                "Model    ",
+                label(request.model.as_deref().unwrap_or("—"), 100),
+            ));
+        }
+        rows.push(field("Recorded ", local(request.at, "%Y-%m-%d %H:%M:%S")));
+        if index > 0 {
+            rows.push(
+                Line::styled("Full category counts unavailable for this request.", MUTED).into(),
+            );
+        }
+        rows
+    }
+
+    fn actions(&self, index: usize, open: bool) -> Vec<Row> {
+        let mut rows = vec![Row::Section(if open {
+            "▾ Actions [a]"
+        } else {
+            "▸ Actions [a]"
+        })];
+        let Some(tools) = &self.tools else {
+            if open {
+                rows.push(Line::styled("Journal actions are unavailable.", MUTED).into());
+            }
+            return rows;
+        };
+        let results = &tools.by_request[index];
+        let calls = &tools.calls_by_request[index];
+        if !results.is_empty() {
+            rows.push(Line::styled("Linked results · visible text estimates", LABEL).into());
+            let limit = if open { results.len() } else { 1 };
+            for result in results.iter().take(limit) {
+                let coverage = match (result.estimate, result.complete) {
+                    (None, _) => " · text unavailable",
+                    (Some(_), false) => " · partial text",
+                    (Some(_), true) => "",
+                };
+                let size = result
+                    .estimate
+                    .map_or_else(|| "—".into(), |count| format!("~{}", grouped(count)));
+                rows.push(Row::ToolResult {
+                    prefix: format!("{}  {size}  ", result.route(index + 1)),
+                    description: format!("{}{coverage}", result.tool.description),
+                });
+            }
+        }
+        if open && !calls.is_empty() {
+            rows.push(Line::styled(format!("Calls issued by #{}", index + 1), LABEL).into());
+            for call in calls {
+                let result = match call.result {
+                    ResultState::Unobserved => "No result recorded".to_owned(),
+                    ResultState::Unlinked => "Result recorded · request link unavailable".into(),
+                    ResultState::Linked { request, estimate } => {
+                        let target = request + 1;
+                        let coverage = if estimate.is_some() {
+                            ""
+                        } else {
+                            " · text unavailable"
+                        };
+                        format!("Result linked to #{target}{coverage}")
+                    }
+                };
+                rows.push(
+                    Line::from(vec![
+                        Span::raw(call.tool.description.clone()),
+                        Span::styled(format!(" · {result}"), MUTED),
+                    ])
+                    .into(),
+                );
+            }
+        }
+        if open && results.is_empty() && calls.is_empty() {
+            rows.push(Line::styled("No linked results or calls recorded.", MUTED).into());
+        }
+        rows
+    }
+}
+
+fn turns(requests: &[Request], markers: &[i64], prompts: Vec<Prompt>) -> Vec<Turn> {
+    let mut turns = Vec::new();
+    let mut request_start = 0;
+    let mut marker_start = 0;
+    let mut title = None;
+    for prompt in prompts {
+        let request_end = requests.partition_point(|request| request.offset < prompt.offset);
+        let marker_end = markers.partition_point(|&marker| marker < prompt.offset);
+        if title.is_some() || request_start < request_end || marker_start < marker_end {
+            turns.push(Turn {
+                prompt: title,
+                requests: request_start..request_end,
+                markers: marker_start..marker_end,
+            });
+        }
+        title = Some(prompt.preview);
+        request_start = request_end;
+        marker_start = marker_end;
+    }
+    if title.is_some() || request_start < requests.len() || marker_start < markers.len() {
+        turns.push(Turn {
+            prompt: title,
+            requests: request_start..requests.len(),
+            markers: marker_start..markers.len(),
+        });
+    }
+    turns
+}
+
+fn short(input: i64) -> String {
+    if input >= 1_000 {
+        compact(input as u64)
+    } else {
+        grouped(input)
+    }
+}
+
+pub struct Browser {
+    history: History,
+    expanded: HashSet<usize>,
+    items: Vec<Item>,
+    cursor: usize,
+    offset: usize,
+    focus: Focus,
+    reader: Reader,
+    list_area: Rect,
+    snapshot_area: Rect,
+    actions_open: bool,
+    startup_open: bool,
+}
+
+impl Browser {
+    pub fn new(
+        requests: Vec<Request>,
+        markers: Vec<i64>,
+        tools: Option<Attribution>,
+        startup: Option<SessionSample>,
+        baseline: BaselineLink,
+    ) -> Self {
+        let history = History::new(requests, markers, tools, startup, baseline);
+        let initial = history
+            .rise
+            .map(|(index, _)| index)
+            .or_else(|| history.requests.len().checked_sub(1));
+        let expanded = initial
+            .map(|index| history.turn_of(index))
+            .into_iter()
+            .collect();
+        let mut browser = Self {
+            history,
+            expanded,
+            items: Vec::new(),
+            cursor: 0,
+            offset: 0,
+            focus: Focus::Sessions,
+            reader: Reader::default(),
+            list_area: Rect::default(),
+            snapshot_area: Rect::default(),
+            actions_open: true,
+            startup_open: true,
+        };
+        browser.rebuild(initial.map(Item::Request));
+        browser
+    }
+
+    pub fn baseline_link(&self) -> &BaselineLink {
+        &self.history.baseline
+    }
+
+    pub(super) fn open_startup(&mut self) {
+        if !self.history.requests.is_empty() {
+            self.startup_open = true;
+            self.jump_to(0);
+            self.focus = Focus::Details;
+        }
+    }
+
+    fn rebuild(&mut self, selected: Option<Item>) {
+        self.items.clear();
+        for (index, turn) in self.history.turns.iter().enumerate() {
+            if turn.prompt.is_some() {
+                self.items.push(Item::Turn(index));
+            }
+            let expanded = turn.prompt.is_none() || self.expanded.contains(&index);
+            let mut markers = turn.markers.clone().peekable();
+            for request in turn.requests.clone() {
+                while markers.peek().is_some_and(|&marker| {
+                    self.history.markers[marker] <= self.history.requests[request].offset
+                }) {
+                    if let Some(marker) = markers.next() {
+                        self.items.push(Item::Compaction(marker));
+                    }
+                }
+                if expanded {
+                    self.items.push(Item::Request(request));
+                }
+            }
+            self.items.extend(markers.map(Item::Compaction));
+        }
+        self.cursor = selected
+            .and_then(|item| self.items.iter().position(|&candidate| candidate == item))
+            .unwrap_or(0);
+        self.update_snapshot();
+    }
+
+    fn selected(&self) -> Option<Item> {
+        self.items.get(self.cursor).copied()
+    }
+
+    fn select(&mut self, index: usize) {
+        let cursor = index.min(self.items.len().saturating_sub(1));
+        if cursor != self.cursor {
+            self.cursor = cursor;
+            self.update_snapshot();
+        }
+    }
+
+    fn move_by(&mut self, delta: isize) {
+        self.select(self.cursor.saturating_add_signed(delta));
+    }
+
+    fn jump_to(&mut self, request: usize) {
+        self.expanded.insert(self.history.turn_of(request));
+        self.rebuild(Some(Item::Request(request)));
+        if self.snapshot_area.height == 0 {
+            self.focus = Focus::Details;
+        }
+    }
+
+    fn update_snapshot(&mut self) {
+        let rows = match self.selected() {
+            Some(Item::Turn(index)) => self.history.turn_rows(index),
+            Some(Item::Request(index)) => {
+                self.history
+                    .request_rows(index, self.actions_open, self.startup_open)
+            }
+            Some(Item::Compaction(marker)) => self.history.compact_rows(marker),
+            None => vec![Line::styled("No recorded requests.", MUTED).into()],
+        };
+        self.reader.top = 0;
+        self.reader.replace(rows);
+    }
+
+    fn activate(&mut self) {
+        if self.focus != Focus::Sessions {
+            return;
+        }
+        match self.selected() {
+            Some(Item::Turn(index)) => {
+                if !self.expanded.remove(&index) {
+                    self.expanded.insert(index);
+                }
+                self.rebuild(Some(Item::Turn(index)));
+            }
+            Some(_) => self.focus = Focus::Details,
+            None => {}
+        }
+    }
+
+    pub fn event(&mut self, event: Event) {
+        match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
+                KeyCode::Tab | KeyCode::BackTab => {
+                    self.focus = if self.focus == Focus::Sessions {
+                        Focus::Details
+                    } else {
+                        Focus::Sessions
+                    };
+                }
+                KeyCode::Left => self.focus = Focus::Sessions,
+                KeyCode::Right => self.focus = Focus::Details,
+                KeyCode::Enter | KeyCode::Char(' ') => self.activate(),
+                KeyCode::Char('s' | 'ы') => self.open_startup(),
+                KeyCode::Char('p' | 'з') => {
+                    if let Some(peak) = self.history.peak {
+                        self.jump_to(peak);
+                    }
+                }
+                KeyCode::Char('g' | 'п') => {
+                    if let Some((rise, _)) = self.history.rise {
+                        self.jump_to(rise);
+                    }
+                }
+                KeyCode::Char('a' | 'ф') if matches!(self.selected(), Some(Item::Request(_))) => {
+                    self.actions_open = !self.actions_open;
+                    self.update_snapshot();
+                }
+                KeyCode::Char('f' | 'а') if self.selected() == Some(Item::Request(0)) => {
+                    self.startup_open = !self.startup_open;
+                    self.update_snapshot();
+                }
+                KeyCode::PageUp if self.focus == Focus::Details => {
+                    self.reader.move_by(-(self.reader.page() as isize))
+                }
+                KeyCode::PageDown if self.focus == Focus::Details => {
+                    self.reader.move_by(self.reader.page() as isize)
+                }
+                KeyCode::PageUp => self.move_by(-(self.list_area.height as isize)),
+                KeyCode::PageDown => self.move_by(self.list_area.height as isize),
+                KeyCode::Up if self.focus == Focus::Details => self.reader.move_by(-1),
+                KeyCode::Down if self.focus == Focus::Details => self.reader.move_by(1),
+                KeyCode::Home if self.focus == Focus::Details => self.reader.top = 0,
+                KeyCode::End if self.focus == Focus::Details => {
+                    self.reader.top = self.reader.max_top()
+                }
+                KeyCode::Up => self.move_by(-1),
+                KeyCode::Down => self.move_by(1),
+                KeyCode::Home => self.select(0),
+                KeyCode::End => self.select(self.items.len().saturating_sub(1)),
+                _ => {}
+            },
+            Event::Mouse(mouse) => {
+                let position = Position::new(mouse.column, mouse.row);
+                let distance = match mouse.kind {
+                    MouseEventKind::ScrollUp => -3,
+                    MouseEventKind::ScrollDown => 3,
+                    _ => return,
+                };
+                if self.list_area.contains(position) {
+                    self.move_by(distance);
+                } else if self.snapshot_area.contains(position) {
+                    self.reader.move_by(distance);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn chart(&self, width: u16) -> (String, Line<'static>) {
+        let requests = &self.history.requests;
+        if requests.is_empty() {
+            return (
+                "Input by request".into(),
+                Line::styled("No recorded requests.", MUTED),
+            );
+        }
+        let index = match self.selected() {
+            Some(Item::Request(index)) => index,
+            Some(Item::Turn(turn)) => self.history.turns[turn].requests.start,
+            Some(Item::Compaction(marker)) => {
+                let (before, after) = self.history.requests_around(marker);
+                after.or(before).unwrap_or(0)
+            }
+            None => 0,
+        };
+        let capacity = usize::from(width / 2).max(1).min(requests.len());
+        let start = index
+            .saturating_sub(capacity / 2)
+            .min(requests.len() - capacity);
+        let end = start + capacity;
+        let max = self
+            .history
+            .peak
+            .map_or(1, |index| requests[index].usage.input)
+            .max(1) as u128;
+        let mut spans = Vec::with_capacity(capacity * 2);
+        let mut epoch = start.checked_sub(1).map_or(0, |i| {
+            self.history
+                .markers
+                .partition_point(|&marker| marker <= requests[i].offset)
+        });
+        for (offset, request) in requests[start..end].iter().enumerate() {
+            let next_epoch = self
+                .history
+                .markers
+                .partition_point(|&marker| marker <= request.offset);
+            spans.push(if next_epoch > epoch {
+                Span::styled("│", LABEL)
+            } else {
+                Span::raw(" ")
+            });
+            let bars = ["·", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+            let level = (request.usage.input as u128 * 8).div_ceil(max) as usize;
+            let style = if start + offset == index {
+                LABEL
+            } else {
+                TEXT.fg(READER)
+            };
+            spans.push(Span::styled(bars[level], style));
+            epoch = next_epoch;
+        }
+        (
+            format!(
+                "Input by request · #{}–#{end} / {} · │ compact",
+                start + 1,
+                requests.len()
+            ),
+            Line::from(spans),
+        )
+    }
+
+    pub fn render(&mut self, frame: &mut Frame<'_>, entry: &Entry) {
+        let area = frame.area();
+        if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+            self.list_area = Rect::default();
+            self.snapshot_area = Rect::default();
+            frame.render_widget(
+                Paragraph::new(format!(
+                    "Resize to {MIN_WIDTH} × {MIN_HEIGHT} · Esc sessions"
+                ))
+                .wrap(Wrap { trim: true }),
+                area,
+            );
+            return;
+        }
+        let show_chart = area.height >= 17;
+        let (heading, sparkline) = self.chart(area.width);
+        let rise_scope = "g same model · between compacts";
+        let caption_with_scope = format!("{heading} · {rise_scope}");
+        let scope_in_caption =
+            show_chart && Span::raw(&caption_with_scope).width() <= usize::from(area.width);
+        let [title, totals, caption, graph, scope, content, footer] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(u16::from(show_chart)),
+            Constraint::Length(u16::from(show_chart)),
+            Constraint::Length(u16::from(!scope_in_caption)),
+            Constraint::Min(1),
+            Constraint::Length(2),
+        ])
+        .areas(area);
+        let title_text = format!(
+            "Lens › Context · {} · {} · {}",
+            entry.id,
+            entry.session.client.name(),
+            entry.name,
+        );
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                fit(&title_text, usize::from(area.width)),
+                TEXT,
+            )),
+            title,
+        );
+        let input = |index: usize| short(self.history.requests[index].usage.input);
+        let targets = area.width >= 49;
+        let peak = self.history.peak.map_or_else(
+            || "—".into(),
+            |index| {
+                let id = index + 1;
+                if targets {
+                    format!("#{id} {}", input(index))
+                } else {
+                    format!("#{id}")
+                }
+            },
+        );
+        let rise = self.history.rise.map_or_else(
+            || "—".into(),
+            |(index, delta)| {
+                let id = index + 1;
+                if targets {
+                    format!("#{id} +{}", short(delta))
+                } else {
+                    format!("#{id}")
+                }
+            },
+        );
+        let segment = if area.width >= 57 {
+            "Segment rise"
+        } else {
+            "Rise"
+        };
+        let jumps = format!("Peak [p] {peak} · {segment} [g] {rise}");
+        let metrics = if let Some(last) = self.history.requests.len().checked_sub(1)
+            && area.width >= 95
+        {
+            format!("First {} · Latest {} · {jumps}", input(0), input(last))
+        } else {
+            jumps
+        };
+        frame.render_widget(Paragraph::new(Line::styled(metrics, LABEL)), totals);
+        if show_chart {
+            let caption_text = if scope_in_caption {
+                caption_with_scope
+            } else {
+                heading
+            };
+            frame.render_widget(Paragraph::new(Line::styled(caption_text, MUTED)), caption);
+            frame.render_widget(Paragraph::new(sparkline), graph);
+        }
+        if !scope_in_caption {
+            frame.render_widget(Paragraph::new(Line::styled(rise_scope, MUTED)), scope);
+        }
+
+        self.list_area = Rect::default();
+        self.snapshot_area = Rect::default();
+        if area.width >= WIDE {
+            let [rail, list, snapshot] = Layout::horizontal([
+                Constraint::Length(2),
+                Constraint::Length((area.width / 3).clamp(28, 46)),
+                Constraint::Min(1),
+            ])
+            .areas(content);
+            frame.render_widget(Paragraph::new(Line::styled("‹", MUTED)), rail);
+            self.render_list(frame, list);
+            self.render_snapshot(frame, snapshot);
+        } else if self.focus == Focus::Sessions {
+            self.render_list(frame, content);
+        } else {
+            self.render_snapshot(frame, content);
+        }
+        let (keys, navigation) = if area.width >= WIDE {
+            let keys = match self.focus {
+                Focus::Sessions => "↑↓ / PgUp/PgDn history · Enter expand/open · Tab snapshot",
+                Focus::Details => "↑↓ / PgUp/PgDn snapshot · Tab history",
+            };
+            (
+                keys,
+                "s first request · b baselines · Esc sessions · q quit",
+            )
+        } else {
+            let keys = match self.focus {
+                Focus::Sessions => "↑↓ history · Enter · Tab snapshot",
+                Focus::Details => "↑↓ / PgUp/PgDn · Tab history",
+            };
+            (keys, "s first · b bases · Esc sessions")
+        };
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::styled(keys, TEXT),
+                Line::styled(navigation, MUTED),
+            ]),
+            footer,
+        );
+    }
+
+    fn render_list(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        let block = pane("Turns and requests".into(), Focus::Sessions, self.focus);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        self.list_area = inner;
+        let height = usize::from(inner.height).max(1);
+        self.offset = self
+            .offset
+            .min(self.cursor)
+            .max((self.cursor + 1).saturating_sub(height));
+        let width = usize::from(inner.width);
+        let lines: Vec<_> = self
+            .items
+            .iter()
+            .enumerate()
+            .skip(self.offset)
+            .take(height)
+            .map(|(index, &item)| {
+                let expanded = matches!(item, Item::Turn(turn) if self.expanded.contains(&turn));
+                let (name, value) = self.history.item_label(item, expanded);
+                let selected = index == self.cursor;
+                let gap = width.saturating_sub(Span::raw(&value).width() + 3);
+                let style = if selected {
+                    SELECTED
+                } else if matches!(item, Item::Compaction(_)) {
+                    LABEL
+                } else {
+                    TEXT
+                };
+                let lead = if selected { "› " } else { "  " };
+                Line::styled(format!("{lead}{} {value}", fit(&name, gap)), style)
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
+
+    fn render_snapshot(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        let title = match self.selected() {
+            Some(Item::Request(index)) => format!("Snapshot #{}", index + 1),
+            Some(Item::Turn(_)) => "Turn summary".into(),
+            Some(Item::Compaction(_)) => "Before and after".into(),
+            None => "Snapshot".into(),
+        };
+        let block = pane(title, Focus::Details, self.focus);
+        self.snapshot_area = block.inner(area);
+        frame.render_widget(block, area);
+        self.reader.render(frame, self.snapshot_area);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::Usage;
+
+    fn samples() -> Vec<Request> {
+        [29_000, 31_000, 42_000, 17_000]
+            .into_iter()
+            .enumerate()
+            .map(|(index, input)| Request {
+                offset: (index as i64 + 1) * 10,
+                at: None,
+                model: Some("fixture".into()),
+                usage: Usage {
+                    input,
+                    cached: None,
+                    output: 1,
+                },
+            })
+            .collect()
+    }
+
+    #[test]
+    fn recorded_requests_without_a_prompt_stay_visible_and_empty_turns_remain_selectable() {
+        let attribution = Attribution {
+            prompts: [(15, "First"), (37, "Second"), (50, "Pending")]
+                .into_iter()
+                .map(|(offset, title)| Prompt {
+                    offset,
+                    preview: title.into(),
+                })
+                .collect(),
+            by_request: (0..4).map(|_| Vec::new()).collect(),
+            calls_by_request: (0..4).map(|_| Vec::new()).collect(),
+            ..Attribution::default()
+        };
+        let mut browser = Browser::new(
+            samples(),
+            vec![34],
+            Some(attribution),
+            None,
+            BaselineLink::UnknownSetup,
+        );
+        assert!(browser.selected() == Some(Item::Request(2)));
+        browser.expanded.clear();
+        browser.expanded.insert(2);
+        browser.rebuild(Some(Item::Request(3)));
+        assert!(
+            browser.items
+                == [
+                    Item::Request(0),
+                    Item::Turn(1),
+                    Item::Compaction(0),
+                    Item::Turn(2),
+                    Item::Request(3),
+                    Item::Turn(3),
+                ]
+        );
+        assert_eq!(browser.history.requests_around(0), (Some(2), Some(3)));
+        browser.select(1);
+        browser.activate();
+        assert!(browser.items[2..5] == [Item::Request(1), Item::Request(2), Item::Compaction(0),]);
+        browser.activate();
+        assert!(browser.items[2] == Item::Compaction(0));
+        assert!(browser.items.last() == Some(&Item::Turn(3)));
+    }
+
+    #[test]
+    fn a_compaction_interval_requires_a_request_between_consecutive_markers() {
+        let history = History::new(
+            samples(),
+            vec![34, 36],
+            None,
+            None,
+            BaselineLink::UnknownSetup,
+        );
+        assert_eq!(history.requests_around(0), (Some(2), None));
+        assert_eq!(history.requests_around(1), (None, Some(3)));
+    }
+
+    #[test]
+    fn peak_and_rise_jump_to_different_requests_across_compaction() {
+        let mut requests = samples();
+        requests[3].usage.input = 70_000;
+        let mut browser = Browser::new(requests, vec![34], None, None, BaselineLink::UnknownSetup);
+        assert!(browser.selected() == Some(Item::Request(2)));
+        assert_eq!(browser.history.rise, Some((2, 11_000)));
+        for (key, expected) in [('p', 3), ('g', 2)] {
+            browser.event(Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char(key),
+                crossterm::event::KeyModifiers::NONE,
+            )));
+            assert!(browser.selected() == Some(Item::Request(expected)));
+        }
+    }
+
+    #[test]
+    fn startup_jump_focuses_the_snapshot_and_reopens_its_categories() {
+        let mut browser = Browser::new(samples(), vec![34], None, None, BaselineLink::UnknownSetup);
+        browser.snapshot_area = Rect::new(40, 6, 56, 12);
+        browser.startup_open = false;
+        browser.event(Event::Key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('s'),
+            crossterm::event::KeyModifiers::NONE,
+        )));
+        assert!(browser.selected() == Some(Item::Request(0)));
+        assert!(browser.focus == Focus::Details);
+        assert!(browser.startup_open);
+    }
+}
