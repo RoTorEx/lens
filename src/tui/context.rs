@@ -11,12 +11,14 @@ use super::list::{Entry, fit};
 use super::reader::{Reader, Row, compact, field, fields};
 use super::{Focus, LABEL, MIN_HEIGHT, MIN_WIDTH, MUTED, READER, SELECTED, TEXT, pane, startup};
 use crate::detail::{self, Attribution, Prompt, ResultState};
-use crate::index::Request;
+use crate::evidence;
+use crate::index::{Request, Session};
 use crate::startup::{BaselineLink, SessionSample};
 use crate::{grouped, label, local, number, signed};
 
 const WIDE: u16 = 86;
 const EMPTY: &str = "No requests recorded for this prompt.";
+const EVIDENCE_SECTION: &str = "▾ Request evidence [e]";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Item {
@@ -207,7 +209,14 @@ impl History {
         rows
     }
 
-    fn request_rows(&self, index: usize, actions_open: bool, startup_open: bool) -> Vec<Row> {
+    fn request_rows(
+        &self,
+        index: usize,
+        actions_open: bool,
+        startup_open: bool,
+        evidence_open: bool,
+        evidence: Option<&evidence::Report>,
+    ) -> Vec<Row> {
         let request = &self.requests[index];
         let previous = index.checked_sub(1).map(|index| &self.requests[index]);
         let outputs = self
@@ -230,15 +239,17 @@ impl History {
         if change.model_changed {
             rows.push(Line::styled("Model changed between these requests.", LABEL).into());
         }
-        if let Some(unattributed) = change.unattributed {
+        if evidence.is_none_or(|report| report.show_linked_balance)
+            && let Some(unattributed) = change.unattributed
+        {
             rows.push(fields([
                 (
-                    "Tool text ",
+                    "Linked tool text ",
                     change
                         .tool_tokens
                         .map_or_else(|| "—".into(), |n| format!("~{}", grouped(n))),
                 ),
-                ("Unattributed ", format!("~{}", grouped(unattributed))),
+                ("After linked tools ", format!("~{}", grouped(unattributed))),
             ]));
             if unattributed < 0 {
                 rows.push(
@@ -266,6 +277,28 @@ impl History {
                     &self.baseline,
                 ));
             }
+        } else {
+            rows.push(Row::Section(if evidence_open {
+                EVIDENCE_SECTION
+            } else {
+                "▸ Request evidence [e]"
+            }));
+            if evidence_open {
+                if let Some(report) = evidence {
+                    rows.extend(report.rows.iter().map(|row| {
+                        match row {
+                            evidence::Row::Fact(name, value) => Line::from(vec![
+                                Span::styled(format!("{name}  "), LABEL),
+                                Span::raw(value.clone()),
+                            ])
+                            .into(),
+                            evidence::Row::Note(note) => Line::styled(*note, MUTED).into(),
+                        }
+                    }));
+                } else {
+                    rows.push(Line::styled("Reading request evidence…", MUTED).into());
+                }
+            }
         }
         rows.extend(self.actions(index, actions_open));
         rows.extend([
@@ -283,11 +316,6 @@ impl History {
             ));
         }
         rows.push(field("Recorded ", local(request.at, "%Y-%m-%d %H:%M:%S")));
-        if index > 0 {
-            rows.push(
-                Line::styled("Full category counts unavailable for this request.", MUTED).into(),
-            );
-        }
         rows
     }
 
@@ -393,6 +421,7 @@ fn short(input: i64) -> String {
 }
 
 pub struct Browser {
+    session: Session,
     history: History,
     expanded: HashSet<usize>,
     items: Vec<Item>,
@@ -404,10 +433,13 @@ pub struct Browser {
     snapshot_area: Rect,
     actions_open: bool,
     startup_open: bool,
+    evidence_open: bool,
+    evidence: Option<(evidence::Query, Option<evidence::Report>)>,
 }
 
 impl Browser {
     pub fn new(
+        session: Session,
         requests: Vec<Request>,
         markers: Vec<i64>,
         tools: Option<Attribution>,
@@ -424,6 +456,7 @@ impl Browser {
             .into_iter()
             .collect();
         let mut browser = Self {
+            session,
             history,
             expanded,
             items: Vec::new(),
@@ -435,6 +468,8 @@ impl Browser {
             snapshot_area: Rect::default(),
             actions_open: true,
             startup_open: true,
+            evidence_open: false,
+            evidence: None,
         };
         browser.rebuild(initial.map(Item::Request));
         browser
@@ -505,17 +540,84 @@ impl Browser {
     }
 
     fn update_snapshot(&mut self) {
+        self.reader.reset();
+        self.replace_snapshot();
+        let visible_rows = self.snapshot_area.height.max(self.list_area.height);
+        if self.evidence_open
+            && visible_rows <= 7
+            && matches!(self.selected(), Some(Item::Request(index)) if index > 0)
+        {
+            self.reader.jump_to(EVIDENCE_SECTION);
+        }
+    }
+
+    fn replace_snapshot(&mut self) {
         let rows = match self.selected() {
             Some(Item::Turn(index)) => self.history.turn_rows(index),
             Some(Item::Request(index)) => {
-                self.history
-                    .request_rows(index, self.actions_open, self.startup_open)
+                let evidence = self
+                    .evidence
+                    .as_ref()
+                    .filter(|(query, _)| self.evidence_open && query.index == index)
+                    .and_then(|(_, report)| report.as_ref());
+                self.history.request_rows(
+                    index,
+                    self.actions_open,
+                    self.startup_open,
+                    self.evidence_open,
+                    evidence,
+                )
             }
             Some(Item::Compaction(marker)) => self.history.compact_rows(marker),
             None => vec![Line::styled("No recorded requests.", MUTED).into()],
         };
-        self.reader.top = 0;
         self.reader.replace(rows);
+    }
+
+    pub(super) fn pending_evidence(&mut self) -> Option<evidence::Query> {
+        let Some(Item::Request(index)) = self.selected() else {
+            return None;
+        };
+        if !self.evidence_open
+            || self
+                .evidence
+                .as_ref()
+                .is_some_and(|(query, _)| query.index == index)
+        {
+            return None;
+        }
+        let query = evidence::Query::new(
+            &self.session,
+            &self.history.requests,
+            &self.history.markers,
+            index,
+        )?;
+        self.evidence = Some((query.clone(), None));
+        Some(query)
+    }
+
+    pub(super) fn receive_evidence(
+        &mut self,
+        query: evidence::Query,
+        report: evidence::Report,
+    ) -> bool {
+        let Some((_, current)) = self
+            .evidence
+            .as_mut()
+            .filter(|(pending, _)| *pending == query)
+        else {
+            return false;
+        };
+        *current = Some(report);
+        if self.evidence_open && self.selected() == Some(Item::Request(query.index)) {
+            let position = self.reader.section_position();
+            self.replace_snapshot();
+            if let Some((section, offset)) = position {
+                self.reader.jump_to_offset(section, offset);
+            }
+            return true;
+        }
+        false
     }
 
     fn activate(&mut self) {
@@ -564,6 +666,14 @@ impl Browser {
                 }
                 KeyCode::Char('f' | 'а') if self.selected() == Some(Item::Request(0)) => {
                     self.startup_open = !self.startup_open;
+                    self.update_snapshot();
+                }
+                KeyCode::Char('e' | 'у') if matches!(self.selected(), Some(Item::Request(index)) if index > 0) =>
+                {
+                    self.evidence_open = !self.evidence_open;
+                    if self.evidence_open {
+                        self.focus = Focus::Details;
+                    }
                     self.update_snapshot();
                 }
                 KeyCode::PageUp if self.focus == Focus::Details => {
@@ -784,14 +894,19 @@ impl Browser {
             };
             (
                 keys,
-                "s first request · t time · b baselines · Esc sessions · q quit",
+                "e evidence · s first · t time · b baselines · Esc sessions · q quit",
             )
         } else {
             let keys = match self.focus {
                 Focus::Sessions => "↑↓ history · Enter · Tab snapshot",
                 Focus::Details => "↑↓ / PgUp/PgDn · Tab history",
             };
-            (keys, "s first · t time · b bases · Esc sessions")
+            let controls = if matches!(self.selected(), Some(Item::Request(index)) if index > 0) {
+                "e evidence · t time · Esc sessions"
+            } else {
+                "s first · t time · Esc sessions"
+            };
+            (keys, controls)
         };
         frame.render_widget(
             Paragraph::new(vec![
@@ -855,7 +970,34 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::journal::Usage;
+    use crate::journal::{Client, FileStamp, Usage};
+
+    fn session() -> Session {
+        Session {
+            key: "codex:fixture".into(),
+            client: Client::Codex,
+            path: Default::default(),
+            stamp: FileStamp {
+                dev: 0,
+                ino: 0,
+                size: 0,
+                mtime: 0,
+                mtime_ns: 0,
+            },
+            offset: 50,
+            started: None,
+            ended: None,
+            last_request: None,
+            cwd: None,
+            model: None,
+            bad_records: 0,
+            requests: 4,
+            peak: Some(42_000),
+            cached: 0,
+            input_with_cache_counts: 0,
+            compactions: 1,
+        }
+    }
 
     fn samples() -> Vec<Request> {
         [29_000, 31_000, 42_000, 17_000]
@@ -889,6 +1031,7 @@ mod tests {
             ..Attribution::default()
         };
         let mut browser = Browser::new(
+            session(),
             samples(),
             vec![34],
             Some(attribution),
@@ -936,7 +1079,14 @@ mod tests {
     fn peak_and_rise_jump_to_different_requests_across_compaction() {
         let mut requests = samples();
         requests[3].usage.input = 70_000;
-        let mut browser = Browser::new(requests, vec![34], None, None, BaselineLink::UnknownSetup);
+        let mut browser = Browser::new(
+            session(),
+            requests,
+            vec![34],
+            None,
+            None,
+            BaselineLink::UnknownSetup,
+        );
         assert!(browser.selected() == Some(Item::Request(2)));
         assert_eq!(browser.history.rise, Some((2, 11_000)));
         for (key, expected) in [('p', 3), ('g', 2)] {
@@ -950,7 +1100,14 @@ mod tests {
 
     #[test]
     fn startup_jump_focuses_the_snapshot_and_reopens_its_categories() {
-        let mut browser = Browser::new(samples(), vec![34], None, None, BaselineLink::UnknownSetup);
+        let mut browser = Browser::new(
+            session(),
+            samples(),
+            vec![34],
+            None,
+            None,
+            BaselineLink::UnknownSetup,
+        );
         browser.snapshot_area = Rect::new(40, 6, 56, 12);
         browser.startup_open = false;
         browser.event(Event::Key(crossterm::event::KeyEvent::new(

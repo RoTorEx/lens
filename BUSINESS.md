@@ -71,13 +71,11 @@ Stage 1a uses the recorded requests to browse context snapshots and their
 associated actions inside each session.
 Stage 2 adds opt-in native telemetry and a timing view for the operator's
 subscription sessions ([VPM-54](https://linear.app/posaas-labs/issue/VPM-54/stage-2a-collect-native-opentelemetry-from-coding-agents-into-vibe)).
-The optional local proxy is a
-[Stage 3 investigation](https://linear.app/posaas-labs/issue/VPM-56/stage-3-decide-whether-an-always-on-decomposing-proxy-is-worth-running)
-scoped to Claude Code and Codex. The current CLI reads client journals and
-receives native OTLP for instrumented launches. For
-the proxy investigation, verify that requests sent through the proxy preserve
-the client's subscription authentication and streaming and count toward the
-same plan. Compare the captured usage totals with the same session's journal.
+The [Stage 3 decision](business/stage-3.md) uses native journal evidence and
+opt-in diagnostics for Claude Code and Codex. The normal subscription
+workflow uses the native provider connection. A continuous request proxy
+requires a reproducible gap that changes an operator decision and equivalent
+authentication, streaming, usage accounting, and privacy.
 
 ## Session timing
 
@@ -125,6 +123,13 @@ same plan. Compare the captured usage totals with the same session's journal.
 - Actions shows results linked by journal order and calls issued by the
   selected request. The call's result status can be linked, recorded without
   a link, or unobserved. An estimate may be unavailable for a linked result.
+- Request evidence explains a selected pair inside one model and compaction
+  segment. For Claude Code it joins exact request references to saved
+  snapshots, compares message identities and estimates visible changes.
+  For Codex it estimates typed input entries between the two usage samples.
+  Exact membership of those Codex entries in the selected request is
+  unavailable. Unknown snapshots, missing message records and opaque blocks
+  remain visible as gaps. The existing Actions view remains available.
 
 ## Startup context
 

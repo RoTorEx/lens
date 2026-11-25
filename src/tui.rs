@@ -24,11 +24,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::detail;
 use crate::index::{Index, Overview};
 use crate::label;
 use crate::startup::{Baseline, baseline_link};
 use crate::telemetry;
+use crate::{detail, evidence};
 use list::Entry;
 use reader::Reader;
 
@@ -57,11 +57,13 @@ struct Loaded {
 enum Job {
     Details(String),
     Time(String),
+    Evidence(evidence::Query),
 }
 
 enum LoadedView {
     Details(Box<Loaded>),
     Time(String, Result<telemetry::Report>),
+    Evidence(evidence::Query, evidence::Report),
 }
 
 struct App {
@@ -304,6 +306,13 @@ fn load_details(
                 }
                 continue;
             }
+            Job::Evidence(query) => {
+                let report = query.inspect();
+                if ready.send(LoadedView::Evidence(query, report)).is_err() {
+                    return;
+                }
+                continue;
+            }
         };
         let (rows, context) = match index.timeline(&key) {
             Ok((session, requests, compactions)) => {
@@ -323,6 +332,7 @@ fn load_details(
                 (
                     rows,
                     Some(context::Browser::new(
+                        session,
                         requests,
                         compactions,
                         tools,
@@ -375,6 +385,12 @@ fn event_loop(
                     if let Some(view) = timing.as_mut().filter(|view| view.key == key) {
                         view.update(report);
                         draw = true;
+                    }
+                    continue;
+                }
+                LoadedView::Evidence(query, report) => {
+                    if let Some(context) = app.context.as_mut() {
+                        draw |= context.receive_evidence(query, report);
                     }
                     continue;
                 }
@@ -492,6 +508,14 @@ fn event_loop(
                 event if show_context => {
                     if let Some(context) = app.context.as_mut() {
                         context.event(event);
+                        if let Some(query) = context.pending_evidence()
+                            && jobs.send(Job::Evidence(query.clone())).is_err()
+                        {
+                            context.receive_evidence(
+                                query,
+                                evidence::Report::unavailable("The journal reader stopped."),
+                            );
+                        }
                     } else if app.loading
                         && matches!(event, Event::Key(key) if key.kind != KeyEventKind::Release
                             && matches!(key.code, KeyCode::Char('s' | 'ы')))

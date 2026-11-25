@@ -7,6 +7,7 @@ and Codex sessions.
     lens list --since 30d --client codex
     lens list --all
     lens show <session-id>
+    lens show <session-id> --request <number>
 
 In an interactive terminal, `lens` shows one row per session, newest request
 first. The compact list shows ID, name, creation date and elapsed time since
@@ -38,6 +39,8 @@ no visible prompt remain selectable.
   focused pane at full width. PgUp and PgDn page the focused pane.
 - Press s to open and focus the first request. Press a to fold Actions to its first
   linked result or f to fold the first request's startup categories.
+- Press e on a later request to open Request evidence. Tab returns to the
+  history so you can move between requests with evidence open.
 - Press b for baselines. Esc returns to the same snapshot, then to the
   selected session. Press q to quit.
 
@@ -47,6 +50,22 @@ calls issued by the selected request. Its size estimates count visible journal
 text. Entries with missing text or an unavailable result link show their
 recorded status. Select a compaction to compare the nearest recorded inputs
 in the segments on either side.
+
+Request evidence compares a usage sample with the preceding sample in the same
+model and context segment. Claude Code can save both request snapshots. Lens
+checks their recorded system and tool definitions and estimates the visible
+text and arguments in added or removed messages. A missing message or opaque
+block is flagged. Remaining change is the reported input change minus the net
+visible estimates. It includes content the journal omits and estimation error.
+Codex can label incoming journal entries such as workspace instructions,
+harness context and user input. Lens estimates those typed entries in journal
+order. Exact request membership and removals are unavailable from these entries.
+Actions remains available for linked tool results and issued calls.
+
+Use the same native client launch for ordinary work. Both views analyze
+existing journals locally. Use `lens record` when you also want Lens to collect
+timing and native OpenTelemetry. See the [Stage 3 decision](business/stage-3.md)
+for the evidence and the decision on a continuous request proxy.
 
 ## Session timing
 
