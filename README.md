@@ -229,6 +229,23 @@ request shows a saved baseline when the recorded setup and harness match, or
 states why the match is unavailable. Deferred items appear in the baseline
 detail. The index stores counts and source metadata without the raw captured text.
 
+## Harness review
+
+    lens review
+    lens review --since 7d --until 2026-11-25T21:00:00+01:00 --json
+
+The review shows dated usage, peak input, selected growth examples, saved
+startup measurements and recording coverage. The default period is the
+previous seven days. The start is included and the endpoint is excluded.
+The JSON has the same period and includes per-model counts and evidence
+references. Open a selected example with `lens show ID --request N`.
+
+Invoke `$harness-supervisor` in Codex or `/harness-supervisor` in Claude Code
+to turn the evidence into a weekly report. The skill adds observed local hook
+activity and a current rules check. Its proposals go to the operator for a
+decision. The report includes a repeatable check for each proposal. See the
+[Stage 4 evidence contract](business/stage-4.md).
+
 ## Development
 
 Run `make local` from the checkout to install a development build in

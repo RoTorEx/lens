@@ -13,6 +13,8 @@ Its first milestone implements [VPM-52](https://linear.app/posaas-labs/issue/VPM
 3. Compare a later session after changing the workflow.
 4. Record a normal subscription session and inspect its timing, permission
    activity, slow tools and observed failures.
+5. Collect dated evidence for an on-request harness review. Decide which
+   changes to try and remeasure accepted fixes.
 
 A session ID identifies a whole client journal. A numbered request is a distinct
 usage sample in that journal. The session detail shows the latest logged model,
@@ -76,6 +78,9 @@ opt-in diagnostics for Claude Code and Codex. The normal subscription
 workflow uses the native provider connection. A continuous request proxy
 requires a reproducible gap that changes an operator decision and equivalent
 authentication, streaming, usage accounting, and privacy.
+Stage 4 adds a [weekly review workflow](business/stage-4.md). Lens collects
+observations by date. The shared supervisor skill turns them into a short
+scorecard, proposals and follow-up checks for the operator.
 
 ## Session timing
 
@@ -173,6 +178,7 @@ where the provider reports those separately.
 - src/index.rs maintains the derived local index.
 - src/detail.rs associates and estimates visible tool results.
 - src/startup owns startup measurements, source attribution and comparison.
+- src/review.rs projects dated evidence for the harness supervisor.
 - src/main.rs owns the terminal entry point and session list.
 - src/titles.rs reads client titles and derives display previews in memory.
 - src/tui.rs handles navigation and the layout. Modules under src/tui own the

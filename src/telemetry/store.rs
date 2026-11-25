@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 
 use super::approval::{Approval, Resolution};
 use super::otlp::{Batch, Signal};
@@ -83,12 +83,20 @@ impl Store {
     pub(super) fn open(index_path: &Path) -> Result<Self> {
         // Journal refresh takes a write lock while reading new records. Keep
         // capture on a different database so opening Lens cannot stall OTLP.
-        let mut path = index_path.as_os_str().to_owned();
-        path.push(".time");
-        let db = open_local(&PathBuf::from(path))?;
+        let db = open_local(&timing_path(index_path))?;
         db.busy_timeout(WRITE_TIMEOUT)?;
         db.execute_batch(SCHEMA)?;
         Ok(Self { db })
+    }
+
+    pub(super) fn existing(index_path: &Path) -> Result<Option<Self>> {
+        let path = timing_path(index_path);
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(WRITE_TIMEOUT)?;
+        Ok(Some(Self { db }))
     }
 
     pub(super) fn snapshot(&self) -> Result<rusqlite::Transaction<'_>> {
@@ -243,6 +251,15 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub(super) fn recordings_started_in(&self, start: i64, end: i64) -> Result<Vec<Run>> {
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT {RUN_COLUMNS} FROM time_runs r
+              WHERE r.started >= ?1 AND r.started < ?2 ORDER BY r.started, r.id"
+        ))?;
+        let rows = stmt.query_map(params![start, end], read_run)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(super) fn recording(&self, id: i64) -> Result<Run> {
         self.db
             .query_row(
@@ -317,6 +334,12 @@ impl Store {
         let rows = stmt.query_map(params![client.id(), session], read_approval)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+}
+
+fn timing_path(index_path: &Path) -> PathBuf {
+    let mut path = index_path.as_os_str().to_owned();
+    path.push(".time");
+    path.into()
 }
 
 fn read_approval(row: &Row<'_>) -> rusqlite::Result<Approval> {

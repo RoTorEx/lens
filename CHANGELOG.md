@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Add `lens review` and a versioned JSON evidence export for weekly harness
+  reviews, including dated requests, scoped cache counters, startup
+  measurements and timing coverage.
 - Inspect request evidence in Context with e or `lens show ID --request N`.
   Compare Claude Code request snapshots and see typed Codex input entries
   alongside provider counts and journal coverage.

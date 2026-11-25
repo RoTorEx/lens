@@ -5,6 +5,7 @@ mod store;
 mod view;
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -100,6 +101,90 @@ impl Run {
     fn received(&self) -> bool {
         self.logs || self.spans
     }
+}
+
+#[derive(Serialize)]
+pub(crate) struct ReviewRecording {
+    pub id: i64,
+    pub client: Client,
+    started_ms: i64,
+    elapsed_ms: Option<i64>,
+    harness: Option<String>,
+    client_version: Option<String>,
+    pub logs: bool,
+    pub spans: bool,
+    pub rejected: i64,
+    pub events_in_period: usize,
+    user_decisions_observed: Option<usize>,
+    question_calls_observed: Option<usize>,
+    permission_wait_ms_observed: Option<i64>,
+    host_requests_observed: Option<usize>,
+}
+
+pub(crate) fn review_recordings(
+    path: &Path,
+    start: i64,
+    end: i64,
+) -> anyhow::Result<Option<Vec<ReviewRecording>>> {
+    let Some(store) = store::Store::existing(path)? else {
+        return Ok(None);
+    };
+    let snapshot = store.snapshot()?;
+    let mut summaries = Vec::new();
+    for run in store.recordings_started_in(start, end)? {
+        let mut events = store.recording_events(run.id)?;
+        events.retain(|event| (start..end).contains(&event.at));
+        reconcile_events(&mut events);
+        let count = |kind| events.iter().filter(|event| event.kind == kind).count();
+        let waits = events.iter().filter(|event| {
+            event.kind == Kind::Wait
+                && event.origin == Origin::Span
+                && event.end > event.at
+                && event.end <= end
+        });
+        let elapsed_ms = run.elapsed.filter(|&ms| {
+            ms >= 0
+                && run
+                    .started
+                    .checked_add(ms)
+                    .is_some_and(|finish| finish <= end)
+        });
+        let host_requests_observed = if run.approval_stream {
+            Some(
+                store
+                    .recording_approvals(run.id)?
+                    .iter()
+                    .filter(|approval| (start..end).contains(&approval.start))
+                    .count(),
+            )
+        } else {
+            None
+        };
+        summaries.push(ReviewRecording {
+            id: run.id,
+            client: run.client,
+            started_ms: run.started,
+            elapsed_ms,
+            harness: run.harness,
+            client_version: run.version,
+            logs: run.logs,
+            spans: run.spans,
+            rejected: run.rejected,
+            events_in_period: events.len(),
+            user_decisions_observed: events
+                .iter()
+                .any(|event| event.origin == Origin::Log || event.log_evidence)
+                .then(|| count(Kind::Decision)),
+            question_calls_observed: (!events.is_empty()).then(|| count(Kind::Question)),
+            permission_wait_ms_observed: waits
+                .clone()
+                .next()
+                .map(|_| union_ms(waits.map(|event| (event.at, event.end)))),
+            host_requests_observed,
+        });
+    }
+    snapshot.commit()?;
+    Ok(Some(summaries))
 }
 
 fn now() -> i64 {

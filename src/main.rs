@@ -2,6 +2,7 @@ mod detail;
 mod evidence;
 mod index;
 mod journal;
+mod review;
 mod startup;
 mod telemetry;
 mod titles;
@@ -76,6 +77,8 @@ enum Command {
         #[arg(long, conflicts_with = "id", value_name = "RUN", value_parser = clap::value_parser!(i64).range(1..))]
         run: Option<i64>,
     },
+    /// Summarize dated evidence for a harness review.
+    Review(review::Args),
     /// Print the installed Lens version.
     Version,
     /// Install the latest GitHub release into Toolbelt.
@@ -248,6 +251,9 @@ fn run(cli: Cli) -> Result<u8> {
         }
         Command::Time { id: Some(id), .. } => {
             telemetry::show_session(&mut out, &index, &id)?;
+        }
+        Command::Review(args) => {
+            review::show(&mut out, &index, &db, &sources, &refresh, args)?;
         }
         Command::Version
         | Command::Update { .. }
