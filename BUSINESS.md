@@ -8,8 +8,8 @@ Its first milestone implements [VPM-52](https://linear.app/posaas-labs/issue/VPM
 
 ## Workflows
 
-1. Browse local sessions in the terminal and select one to see its request timeline.
-2. Identify the project, request and tool result associated with a jump.
+1. Find local sessions by recent activity, name, project or peak input.
+2. Open a tool result or a weekly example at its receiving request and refresh that session in place.
 3. Compare a later session after changing the workflow.
 4. Record a normal subscription session and inspect its timing, permission
    activity, slow tools and observed failures.
@@ -32,7 +32,7 @@ from the size of incoming tool results.
   includes uncached input plus cache reads and cache creation. A Codex sample
   uses the recorded total input and cache-read subset.
 - An incomplete last record is eligible when a later refresh sees its newline.
-  A replaced or truncated journal is reindexed transactionally.
+  A replaced, rewritten or truncated journal is reindexed transactionally.
 - Local tool text estimates and provider-reported input change are separate
   measurements. The journal can expose only part of a tool result.
 - Unattributed growth is the signed difference between a reported input rise
@@ -81,6 +81,11 @@ authentication, streaming, usage accounting, and privacy.
 Stage 4 adds a [weekly review workflow](business/stage-4.md). Lens collects
 observations by date. The shared supervisor skill turns them into a short
 scorecard, proposals and follow-up checks for the operator.
+Stage 5 connects these workflows inside the terminal. Sessions leads to
+Context, Baselines, Time, recordings and weekly examples. The text commands
+and versioned review JSON remain available for repeatable inspection.
+
+The [roadmap](ROADMAP.md) tracks the stage outcomes and acceptance checks.
 
 ## Session timing
 
@@ -116,8 +121,9 @@ scorecard, proposals and follow-up checks for the operator.
 - The chart shows input per recorded request, including cache, with a
   marker for an observed compaction between samples. It follows the
   selection in long sessions.
-- Context opens on the largest positive change within a model and compaction
-  segment when one exists. The peak is the largest recorded input across the
+- Context opens on the largest comparable positive change when one exists.
+  It skips known model, compaction and native request-source boundaries.
+  The peak is the largest recorded input across the
   session. Each has a direct jump.
 - A compaction comparison uses recorded requests from the immediately
   adjacent segments. The change is a difference between requests, which

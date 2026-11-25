@@ -6,11 +6,18 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap};
 
-use super::list::{Entry, fit};
-use super::{LABEL, MUTED, READER, TEXT};
-use crate::detail::{self, Attribution};
-use crate::index::{Request, Session};
-use crate::{cache_share, grouped, label, local, number, signed, span};
+use super::list::Entry;
+use super::{LABEL, MUTED, READER, SELECTED, TEXT};
+use crate::detail::Attribution;
+use crate::index::Session;
+use crate::{cache_share, grouped, label, local, number, span};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Link {
+    Request(usize),
+    Session(String, Option<Box<crate::review::ExampleTarget>>),
+    Recording(i64),
+}
 
 pub enum Row {
     TimeActivity(crate::telemetry::Activity),
@@ -18,8 +25,7 @@ pub enum Row {
     Section(&'static str),
     Line(Line<'static>),
     ToolResult { prefix: String, description: String },
-    RequestHeader,
-    Request(RequestRow),
+    Link(Line<'static>, Link),
 }
 
 impl From<Line<'static>> for Row {
@@ -28,32 +34,22 @@ impl From<Line<'static>> for Row {
     }
 }
 
-pub struct RequestRow {
-    cells: [String; 7],
-    called: String,
-}
-
 impl Row {
-    fn lines(&self, width: u16) -> [Option<Line<'static>>; 2] {
+    fn line(&self, width: u16, selected: bool) -> Line<'static> {
         match self {
-            Self::TimeActivity(mark) => [Some(super::time::activity_line(mark, width)), None],
-            Self::TimeFact(label, value) => {
-                [Some(super::time::fact_line(label, value, width)), None]
-            }
-            Self::Section(name) => [Some(separator(name, width)), None],
-            Self::Line(line) => [Some(line.clone()), None],
+            Self::TimeActivity(mark) => super::time::activity_line(mark, width),
+            Self::TimeFact(label, value) => super::time::fact_line(label, value, width),
+            Self::Section(name) => separator(name, width),
+            Self::Line(line) => line.clone(),
+            Self::Link(line, _) if selected => Line::styled(line.to_string(), SELECTED),
+            Self::Link(line, _) => line.clone(),
             Self::ToolResult {
                 prefix,
                 description,
-            } => [
-                Some(Line::from(vec![
-                    Span::styled(prefix.clone(), LABEL),
-                    Span::raw(description.clone()),
-                ])),
-                None,
-            ],
-            Self::RequestHeader => request_lines(None, usize::from(width)),
-            Self::Request(row) => request_lines(Some(row), usize::from(width)),
+            } => Line::from(vec![
+                Span::styled(prefix.clone(), LABEL),
+                Span::raw(description.clone()),
+            ]),
         }
     }
 }
@@ -66,12 +62,95 @@ pub struct Reader {
     height: usize,
     pub top: usize,
     pending_section: Option<(&'static str, usize)>,
+    link: Option<usize>,
+    reveal_selected: bool,
 }
 
 impl Reader {
     pub fn replace(&mut self, rows: Vec<Row>) {
+        let target = self.selected_link().cloned();
         self.rows = rows;
         self.starts.clear();
+        self.link = target.and_then(|target| {
+            self.rows
+                .iter()
+                .position(|row| matches!(row, Row::Link(_, link) if *link == target))
+        });
+    }
+
+    pub fn selected_link(&self) -> Option<&Link> {
+        match self.rows.get(self.link?)? {
+            Row::Link(_, link) => Some(link),
+            _ => None,
+        }
+    }
+
+    pub fn visible_link(&self) -> Option<&Link> {
+        let index = self.link?;
+        let start = *self.starts.get(index)?;
+        let end = *self.starts.get(index + 1)?;
+        (start < self.top + self.height && end > self.top)
+            .then(|| self.selected_link())
+            .flatten()
+    }
+
+    pub fn link_at(&self, line: usize) -> Option<&Link> {
+        if line >= self.height || self.starts.is_empty() {
+            return None;
+        }
+        match self.rows.get(self.locate(self.top + line))? {
+            Row::Link(_, link) => Some(link),
+            _ => None,
+        }
+    }
+
+    pub fn focus_link(&mut self) {
+        if self.link.is_none() {
+            self.link = self
+                .rows
+                .iter()
+                .position(|row| matches!(row, Row::Link(..)));
+        }
+        self.reveal_selected = self.link.is_some();
+        self.reveal_link();
+    }
+
+    pub fn unfocus_link(&mut self) {
+        self.link = None;
+        self.reveal_selected = false;
+    }
+
+    pub fn move_link(&mut self, step: isize) -> bool {
+        let Some(index) = self.link else {
+            self.focus_link();
+            return self.link.is_some();
+        };
+        let next = if step < 0 {
+            self.rows[..index]
+                .iter()
+                .rposition(|row| matches!(row, Row::Link(..)))
+        } else {
+            self.rows[index + 1..]
+                .iter()
+                .position(|row| matches!(row, Row::Link(..)))
+                .map(|next| index + 1 + next)
+        };
+        if let Some(next) = next {
+            self.link = Some(next);
+            self.reveal_selected = true;
+            self.reveal_link();
+        }
+        true
+    }
+
+    fn reveal_link(&mut self) {
+        let Some(start) = self.link.and_then(|index| self.starts.get(index)).copied() else {
+            return;
+        };
+        if start < self.top || start >= self.top + self.height {
+            self.top = start.min(self.max_top());
+        }
+        self.reveal_selected = false;
     }
 
     pub fn max_top(&self) -> usize {
@@ -89,6 +168,8 @@ impl Reader {
     pub fn reset(&mut self) {
         self.top = 0;
         self.pending_section = None;
+        self.link = None;
+        self.reveal_selected = false;
     }
 
     pub fn jump_to(&mut self, section: &'static str) {
@@ -136,12 +217,7 @@ impl Reader {
                 next += match row {
                     Row::Section(_) => 1,
                     Row::Line(line) if line.width() <= usize::from(width) => 1,
-                    _ => row
-                        .lines(width)
-                        .into_iter()
-                        .flatten()
-                        .map(|line| line_height(&line, width))
-                        .sum::<usize>(),
+                    _ => line_height(&row.line(width, false), width),
                 };
                 starts.push(next);
             }
@@ -169,6 +245,9 @@ impl Reader {
                 .min(self.max_top());
             self.pending_section = None;
         }
+        if self.reveal_selected {
+            self.reveal_link();
+        }
     }
 
     pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
@@ -183,22 +262,16 @@ impl Reader {
         // The document position stays usize, independent of terminal cell coordinates.
         let start = self.locate(self.top);
         let mut y = page.y;
-        'page: for index in start..self.rows.len() {
-            let mut inside = self.top.saturating_sub(self.starts[index]);
-            for line in self.rows[index].lines(page.width).into_iter().flatten() {
-                let total = line_height(&line, page.width);
-                if inside >= total {
-                    inside -= total;
-                    continue;
-                }
-                let height = (total - inside).min(usize::from(page.bottom() - y)) as u16;
-                let area = Rect { y, height, ..page };
-                frame.render_widget(paragraph(line).scroll((inside as u16, 0)), area);
-                inside = 0;
-                y += height;
-                if y == page.bottom() {
-                    break 'page;
-                }
+        for index in start..self.rows.len() {
+            let inside = self.top.saturating_sub(self.starts[index]);
+            let line = self.rows[index].line(page.width, self.link == Some(index));
+            let total = self.starts[index + 1] - self.starts[index];
+            let height = (total - inside).min(usize::from(page.bottom() - y)) as u16;
+            let area = Rect { y, height, ..page };
+            frame.render_widget(paragraph(line).scroll((inside as u16, 0)), area);
+            y += height;
+            if y == page.bottom() {
+                break;
             }
         }
 
@@ -336,92 +409,6 @@ pub(super) fn compact(count: u64) -> String {
     unreachable!("all u64 counts fit through E")
 }
 
-fn request_lines(request: Option<&RequestRow>, width: usize) -> [Option<Line<'static>>; 2] {
-    const WIDTHS: [usize; 7] = [5, 8, 8, 7, 8, 10, 14];
-    let headings = [
-        "Req",
-        "Input",
-        "Cache",
-        "Out",
-        "Δ Input",
-        "Tool text~",
-        "Time",
-    ];
-    let cells = request.map_or(headings, |row| row.cells.each_ref().map(String::as_str));
-    let occupied = |columns: usize| WIDTHS[..columns].iter().sum::<usize>() + (columns - 1) * 2;
-    let columns = [7, 6, 5]
-        .into_iter()
-        .find(|&columns| occupied(columns) <= width);
-    let time_column = columns == Some(7);
-    let tool_columns = columns.is_some_and(|columns| columns >= 6);
-    let called_width = width.saturating_sub(occupied(7) + 2);
-    let called_column = called_width >= 18;
-    let style = if request.is_none() { LABEL } else { TEXT };
-    let line = if let Some(columns) = columns {
-        let mut aligned: Vec<_> = cells[..columns]
-            .iter()
-            .zip(WIDTHS)
-            .enumerate()
-            .map(|(index, (value, width))| {
-                if index == 0 || index == 6 {
-                    fit(value, width)
-                } else {
-                    table_number(value, width)
-                }
-            })
-            .collect();
-        if called_column {
-            let called = request.map_or("Called", |row| row.called.as_str());
-            aligned.push(fit(called, called_width));
-        }
-        Line::styled(aligned.join("  ").trim_end().to_owned(), style)
-    } else if request.is_some() {
-        Line::raw(format!(
-            "{}  In {}  Cache {}  Out {}",
-            cells[0], cells[1], cells[2], cells[3]
-        ))
-    } else {
-        Line::styled("Req · Input · Cache · Out", LABEL)
-    };
-
-    let mut notes = Vec::new();
-    if let Some(row) = request {
-        if columns.is_none() && cells[4] != "—" {
-            notes.push(format!("Δ {}", cells[4]));
-        }
-        if !tool_columns && cells[5] != "—" {
-            notes.push(format!("Tool text ~{}", cells[5]));
-        }
-        if !time_column && cells[6] != "—" {
-            notes.push(cells[6].to_owned());
-        }
-        if !called_column && !row.called.is_empty() {
-            let called = fit(&row.called, width.saturating_sub(9));
-            notes.push(format!("Called {}", called.trim_end()));
-        }
-    }
-    let note = (!notes.is_empty()).then(|| Line::raw(format!("  {}", notes.join(" · "))));
-    [Some(line), note]
-}
-
-fn table_number(value: &str, width: usize) -> String {
-    if Span::raw(value).width() <= width {
-        return format!("{value:>width$}");
-    }
-    if let Ok(count) = value.replace(',', "").parse::<i64>() {
-        let sign = if count.is_negative() {
-            "-"
-        } else if value.starts_with('+') {
-            "+"
-        } else {
-            ""
-        };
-        let shortened = format!("{sign}{}", compact(count.unsigned_abs()));
-        return format!("{shortened:>width$}");
-    }
-    fit(value, width)
-}
-
 pub fn tool_activity(tools: Option<&Attribution>) -> Vec<Row> {
     let mut rows = vec![Row::Section("Tool activity")];
     if let Some(tools) = tools {
@@ -429,26 +416,29 @@ pub fn tool_activity(tools: Option<&Attribution>) -> Vec<Row> {
             .largest()
             .into_iter()
             .take(3)
-            .map(|(request, output)| (output.route(request), output))
+            .map(|(request, output)| (request, output.route(request), output))
             .collect();
         let calls = grouped(tools.call_count() as i64);
         let headline = if largest.is_empty() {
             format!("{calls} calls · No measurable results")
         } else {
-            format!("{calls} calls · Called → received · ~tokens")
+            format!("{calls} calls · Open a result to inspect its request")
         };
         rows.push(Line::raw(headline).into());
         let route_width = largest
             .iter()
-            .map(|(route, _)| route.chars().count())
+            .map(|(_, route, _)| route.chars().count())
             .max()
             .unwrap_or(0);
-        for (route, output) in largest {
+        for (request, route, output) in largest {
             let tokens = format!("~{}", number(output.estimate));
-            rows.push(Row::ToolResult {
-                prefix: format!("{route:>route_width$}  {tokens:>8}  "),
-                description: output.tool.description.clone(),
-            });
+            rows.push(Row::Link(
+                Line::from(vec![
+                    Span::styled(format!("{route:>route_width$}  {tokens:>8}  "), LABEL),
+                    Span::raw(output.tool.description.clone()),
+                ]),
+                Link::Request(request - 1),
+            ));
         }
         if tools.has_script_references {
             rows.push(Line::styled("↳ Tool names found in scripts", LABEL).into());
@@ -482,50 +472,6 @@ pub fn tool_activity(tools: Option<&Attribution>) -> Vec<Row> {
     rows
 }
 
-pub fn timeline(
-    requests: &[Request],
-    compactions: &[i64],
-    tools: Option<&Attribution>,
-) -> Vec<Row> {
-    let mut rows = vec![Row::Section("Request timeline")];
-    if let Some(model) = requests
-        .first()
-        .and_then(|request| request.model.as_deref())
-    {
-        rows.push(Line::styled(format!("Model {}", label(model, 80)), LABEL).into());
-    }
-    rows.push(Row::RequestHeader);
-    let mut previous = None;
-    for (i, request) in requests.iter().enumerate() {
-        let outputs = tools.map(|tools| tools.by_request[i].as_slice());
-        let change = detail::request_change(previous, request, outputs, compactions);
-        if change.compacted {
-            rows.push(Line::styled("Context compacted", LABEL).into());
-        }
-        if change.model_changed {
-            let model = label(request.model.as_deref().unwrap_or("—"), 80);
-            rows.push(Line::styled(format!("Model changed to {model}"), LABEL).into());
-        }
-
-        rows.push(Row::Request(RequestRow {
-            cells: [
-                format!("#{}", i + 1),
-                grouped(request.usage.input),
-                number(request.usage.cached),
-                grouped(request.usage.output),
-                change.delta.map_or_else(|| "—".to_owned(), signed),
-                number(change.tool_tokens),
-                local(request.at, "%m-%d %H:%M:%S"),
-            ],
-            called: tools.map_or_else(String::new, |tools| {
-                detail::call_summary(&tools.calls_by_request[i])
-            }),
-        }));
-        previous = Some(request);
-    }
-    rows
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,7 +501,6 @@ mod tests {
         reader.measure(50, 2);
         assert_eq!(reader.top, 0);
     }
-    use crate::journal::Usage;
 
     #[test]
     fn compact_token_counts_round_and_promote_units() {
@@ -566,62 +511,24 @@ mod tests {
     }
 
     #[test]
-    fn a_model_switch_is_shown_at_the_request_boundary() {
-        let requests = ["first", "second"].map(|name| Request {
-            offset: 0,
-            at: None,
-            model: Some(name.into()),
-            usage: Usage {
-                input: 1,
-                cached: None,
-                output: 1,
-            },
-        });
-        let text: Vec<_> = timeline(&requests, &[], None)
-            .into_iter()
-            .flat_map(|row| {
-                row.lines(100)
-                    .into_iter()
-                    .flatten()
-                    .map(|line| line.to_string())
-            })
-            .collect();
-        let model_change = text
-            .iter()
-            .position(|line| line == "Model changed to second")
-            .unwrap();
-        assert!(text[model_change + 1].starts_with("#2 "));
-    }
-
-    #[test]
-    fn request_columns_gain_tools_then_timestamps_as_the_pane_grows() {
-        let row = RequestRow {
-            cells: [
-                "#12",
-                "10,000",
-                "5,000",
-                "400",
-                "+1,200",
-                "900",
-                "11-24 13:00:00",
-            ]
-            .map(str::to_owned),
-            called: "exec ↳ git status".into(),
-        };
-        let [main, note] = request_lines(Some(&row), 52);
-        assert!(main.unwrap().to_string().contains("+1,200"));
-        let note = note.unwrap().to_string();
-        assert!(note.contains("Tool text ~900"));
-        assert!(note.contains("Called exec ↳ git status"));
-        let [main, note] = request_lines(Some(&row), 110);
-        let main = main.unwrap();
-        assert!(main.width() <= 110);
-        let line = main.to_string();
-        assert!(line.contains("900"));
-        assert!(line.contains("900  11-24 13:00:00  exec ↳ git status"));
-        assert!(note.is_none());
-        let [header, _] = request_lines(None, 110);
-        assert!(header.unwrap().to_string().contains("Tool text~  Time"));
+    fn wrapped_links_keep_their_request_when_focused_or_clicked() {
+        let mut reader = Reader::default();
+        reader.replace(vec![
+            Line::raw("Header").into(),
+            Line::raw("About this request").into(),
+            Line::raw("Tools").into(),
+            Row::Link(
+                Line::raw("Read path/with/a/very/long/file/name"),
+                Link::Request(2),
+            ),
+            Row::Link(Line::raw("Another result"), Link::Request(4)),
+        ]);
+        reader.focus_link();
+        reader.measure(19, 3);
+        assert_eq!(reader.visible_link(), Some(&Link::Request(2)));
+        assert_eq!(reader.link_at(1), Some(&Link::Request(2)));
+        assert!(reader.move_link(1));
+        assert_eq!(reader.visible_link(), Some(&Link::Request(4)));
     }
 
     #[test]

@@ -11,7 +11,9 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub(crate) use view::{Activity, Report, Row, session_report};
+pub(crate) use view::{
+    Activity, Recording, Report, Row, recent_recordings, recording_report, session_report_for,
+};
 pub use view::{show_run, show_session};
 
 use crate::journal::Client;

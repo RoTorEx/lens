@@ -1,5 +1,6 @@
-use std::fs::{self, OpenOptions};
+use std::fs::{self, FileTimes, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -37,14 +38,17 @@ impl Fixture {
         path
     }
 
-    fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_lens"))
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_lens"));
+        command
             .env("HOME", &self.0)
             .env_remove("CLAUDE_CONFIG_DIR")
-            .env_remove("CODEX_HOME")
-            .args(args)
-            .output()
-            .unwrap()
+            .env_remove("CODEX_HOME");
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command().args(args).output().unwrap()
     }
 
     fn output(&self, args: &[&str]) -> String {
@@ -318,14 +322,29 @@ fn weekly_review_requires_retained_logs_for_a_decision_count() {
     let fixture = Fixture::new();
     fixture.output(&["time"]);
     let timing = fixture.0.join(".toolbelt/lens/index.sqlite3.time");
+    assert!(!timing.exists());
+    let launcher = fixture.0.join("claude");
+    fs::write(&launcher, "#!/bin/sh\nprintf '%s\\n' '0.0.0 fixture'\n").unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+    let recording = fixture
+        .command()
+        .env("PATH", &fixture.0)
+        .env("CLAUDE_CODE_ENABLE_TELEMETRY", "0")
+        .args(["record", "claude"])
+        .output()
+        .unwrap();
+    assert!(
+        recording.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recording.stderr)
+    );
     let database = Connection::open(timing).unwrap();
     let at = chrono::DateTime::parse_from_rfc3339("2026-07-20T12:00:00Z")
         .unwrap()
         .timestamp_millis();
     database
         .execute(
-            "INSERT INTO time_runs(id,client,started,heartbeat,capture,logs,spans)
-         VALUES(1,'claude',?1,?1,1,1,1)",
+            "UPDATE time_runs SET started=?1,heartbeat=?1,capture=1,logs=1,spans=1 WHERE id=1",
             [at],
         )
         .unwrap();
@@ -734,6 +753,100 @@ fn pending_line_is_indexed_once_after_the_next_refresh() {
     assert_eq!(indexed_count(&fixture), 2);
     fs::write(&path, format!("{}\n", claude_usage("replacement", 30, 3))).unwrap();
     assert_eq!(indexed_count(&fixture), 1);
+}
+
+#[test]
+fn a_rewrite_with_preserved_mtime_replaces_cached_usage() {
+    let fixture = Fixture::new();
+    let relative = ".claude/projects/demo/abcd.jsonl";
+    let path = fixture.journal(relative, &[claude_usage("same", 10, 1)]);
+    assert_eq!(indexed_count(&fixture), 1);
+    let before = fs::metadata(&path).unwrap();
+
+    fixture.journal(relative, &[claude_usage("same", 60, 1)]);
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(before.modified().unwrap()))
+        .unwrap();
+    let after = fs::metadata(&path).unwrap();
+    assert_eq!(before.len(), after.len());
+    assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+    assert_eq!(indexed_count(&fixture), 1);
+
+    let input: i64 = fixture
+        .index()
+        .query_row("SELECT input FROM requests", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(input, 75);
+}
+
+#[test]
+fn a_growing_journal_reuses_no_counters_from_a_rewritten_prefix() {
+    let fixture = Fixture::new();
+    let relative = ".claude/projects/demo/abcd.jsonl";
+    let path = fixture.journal(relative, &[claude_usage("first", 10, 1)]);
+    assert_eq!(indexed_count(&fixture), 1);
+    let before = fs::metadata(&path).unwrap();
+
+    fixture.journal(
+        relative,
+        &[claude_usage("first", 60, 1), claude_usage("second", 100, 1)],
+    );
+    assert!(fs::metadata(path).unwrap().len() > before.len());
+    assert_eq!(indexed_count(&fixture), 2);
+
+    let first: i64 = fixture
+        .index()
+        .query_row(
+            "SELECT input FROM requests ORDER BY offset LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(first, 75);
+}
+
+#[test]
+fn an_existing_index_gains_revision_stamps_and_keeps_saved_controls() {
+    let fixture = Fixture::new();
+    fixture.journal(
+        ".claude/projects/demo/abcd.jsonl",
+        &[claude_usage("same", 10, 1)],
+    );
+    assert_eq!(indexed_count(&fixture), 1);
+    let old = fixture.index();
+    old.execute_batch(
+        "ALTER TABLE sessions DROP COLUMN changed_at_ns;
+         UPDATE requests SET input = 900;
+         INSERT INTO startup_baselines (id, snapshot) VALUES (7, '{\"old_schema\":true}');",
+    )
+    .unwrap();
+    drop(old);
+
+    assert_eq!(indexed_count(&fixture), 1);
+    let db = fixture.index();
+    let version: i64 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    let stamp: i64 = db
+        .query_row("SELECT changed_at_ns FROM sessions", [], |row| row.get(0))
+        .unwrap();
+    let baseline: String = db
+        .query_row(
+            "SELECT snapshot FROM startup_baselines WHERE id = 7",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let input: i64 = db
+        .query_row("SELECT input FROM requests", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 1);
+    assert!(stamp > 0);
+    assert_eq!(input, 25);
+    assert_eq!(baseline, "{\"old_schema\":true}");
 }
 
 fn append(path: &Path, data: &str) {

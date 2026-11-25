@@ -558,6 +558,16 @@ pub fn request_change(
     }
 }
 
+pub fn comparable_rise(previous: &Request, current: &Request, compactions: &[i64]) -> Option<i64> {
+    if previous.usage.input == 0 || previous.model.is_none() || previous.at > current.at {
+        return None;
+    }
+    let change = request_change(Some(previous), current, None, compactions);
+    change
+        .delta
+        .filter(|&delta| delta > 0 && !change.compacted && !change.model_changed)
+}
+
 fn decode_arguments(raw: &RawValue) -> Option<Value> {
     let value: Value = serde_json::from_str(raw.get()).ok()?;
     Some(match value {
@@ -928,6 +938,7 @@ mod tests {
         offsets
             .iter()
             .map(|&offset| Request {
+                sample: offset.to_string(),
                 offset,
                 at: None,
                 model: None,

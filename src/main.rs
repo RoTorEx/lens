@@ -33,10 +33,6 @@ struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     db: Option<PathBuf>,
 
-    // Compatibility flag for earlier Lens invocations.
-    #[arg(long, hide = true)]
-    no_group: bool,
-
     #[command(flatten)]
     list: ListArgs,
 
@@ -89,7 +85,7 @@ enum Command {
     },
 }
 
-#[derive(Args)]
+#[derive(Args, Copy, Clone)]
 struct ListArgs {
     /// Include sessions active during the last N days (e.g. 30d).
     #[arg(long, value_name = "Nd", conflicts_with = "all", value_parser = parse_days)]
@@ -155,8 +151,7 @@ fn main() -> std::process::ExitCode {
 fn run(cli: Cli) -> Result<u8> {
     ensure!(
         cli.command.is_none()
-            || !(cli.no_group
-                || cli.list.all
+            || !(cli.list.all
                 || cli.list.since.is_some()
                 || cli.list.client.is_some()
                 || cli.list.limit.is_some()),
@@ -189,34 +184,19 @@ fn run(cli: Cli) -> Result<u8> {
         telemetry::show_run(io::stdout().lock(), &db, run)?;
         return Ok(0);
     }
-    let mut index = Index::open(&db)?;
     let interactive = io::stdin().is_terminal()
         && io::stdout().is_terminal()
         && env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb"));
+    if cli.command.is_none() && interactive {
+        tui::run(db, home, claude, codex, cli.list)?;
+        return Ok(0);
+    }
+    let mut index = Index::open(&db)?;
     if let Some(Command::Startup { command }) = cli.command {
         return startup::run(command, &mut index, &claude, &codex, interactive).map(|()| 0);
     }
     let sources = Discovery::read(&claude, &codex);
     let refresh = index.refresh(&sources)?;
-    if cli.command.is_none() && interactive {
-        let mut report = cli.list.overview(&index, true)?;
-        if let Some(limit) = cli.list.limit {
-            report.sessions.truncate(limit as usize);
-        }
-        let keys = index.session_keys()?;
-        let titles = titles::read(&codex, &report.sessions);
-        let instructions = startup::core_instructions(&codex, Client::Codex);
-        tui::run(
-            index,
-            report,
-            refresh.unreadable,
-            home,
-            keys,
-            titles,
-            instructions,
-        )?;
-        return Ok(0);
-    }
     if sources.roots_found == 0 {
         writeln!(
             io::stderr().lock(),

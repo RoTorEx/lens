@@ -61,11 +61,12 @@ fn short_id(key: &str, id: &str, known: &[(&str, &str)]) -> String {
 pub fn draw(
     frame: &mut Frame<'_>,
     area: Rect,
-    entries: &[Entry],
+    entries: &[&Entry],
     cursor: Option<usize>,
     offset: &mut usize,
     now: i64,
-) {
+    peak: bool,
+) -> Rect {
     let Some(cursor) = cursor else {
         frame.render_widget(
             Paragraph::new("No sessions in this range.")
@@ -73,13 +74,13 @@ pub fn draw(
                 .wrap(Wrap { trim: true }),
             area,
         );
-        return;
+        return Rect::default();
     };
 
     let width = usize::from(area.width);
     let grid = Grid::new(width, entries);
     let [header, list] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
-    frame.render_widget(Paragraph::new(grid.heading()), header);
+    frame.render_widget(Paragraph::new(grid.heading(peak)), header);
 
     let max_rows = usize::from(list.height).max(1);
     *offset = (*offset)
@@ -91,9 +92,10 @@ pub fn draw(
         .enumerate()
         .skip(*offset)
         .take(max_rows)
-        .map(|(index, entry)| grid.row(entry, index == cursor, now, &year))
+        .map(|(index, entry)| grid.row(entry, index == cursor, now, &year, peak))
         .collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(rows), list);
+    list
 }
 
 struct Grid {
@@ -103,7 +105,7 @@ struct Grid {
 }
 
 impl Grid {
-    fn new(width: usize, entries: &[Entry]) -> Self {
+    fn new(width: usize, entries: &[&Entry]) -> Self {
         let id = entries
             .iter()
             .map(|entry| Span::raw(&entry.id).width())
@@ -113,21 +115,50 @@ impl Grid {
         Self {
             width,
             id,
-            name: width.saturating_sub(id + 20),
+            name: width.saturating_sub(id + 22),
         }
     }
 
-    fn heading(&self) -> Line<'static> {
-        Line::styled(self.line(" ", "ID", "Name", "Created", "Last"), LABEL)
+    fn heading(&self, peak: bool) -> Line<'static> {
+        Line::styled(
+            self.line(
+                " ",
+                "ID",
+                "Name",
+                "Created",
+                if peak { "Peak" } else { "Last" },
+            ),
+            LABEL,
+        )
     }
 
-    fn row(&self, entry: &Entry, selected: bool, now: i64, year: &str) -> Line<'static> {
+    fn row(
+        &self,
+        entry: &Entry,
+        selected: bool,
+        now: i64,
+        year: &str,
+        peak: bool,
+    ) -> Line<'static> {
         let prefix = if selected { "›" } else { " " };
         let created = short_created(entry.session.started, year);
-        let last = age(entry.session.last_request, now);
+        let value = if peak {
+            entry.session.peak.map_or_else(
+                || "—".into(),
+                |n| {
+                    if n >= 1000 {
+                        super::reader::compact(n as u64)
+                    } else {
+                        n.to_string()
+                    }
+                },
+            )
+        } else {
+            age(entry.session.last_request, now)
+        };
         let style = if selected { SELECTED } else { TEXT };
         Line::styled(
-            self.line(prefix, &entry.id, &entry.name, &created, &last),
+            self.line(prefix, &entry.id, &entry.name, &created, &value),
             style,
         )
     }
@@ -135,7 +166,7 @@ impl Grid {
     fn line(&self, prefix: &str, id: &str, name: &str, created: &str, last: &str) -> String {
         let id = fit(id, self.id);
         let name = fit(name, self.name);
-        let line = format!("{prefix} {id}  {name}  {created:>8} {last:>5}");
+        let line = format!("{prefix} {id}  {name}  {created:>8} {last:>7}");
         fit(&line, self.width)
     }
 }
