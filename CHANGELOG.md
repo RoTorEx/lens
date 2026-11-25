@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-11-25
+
 - Inspect startup context in session details and browse and compare saved
   Claude Code and Codex baselines.
 - Open Context from a session to browse snapshots by user prompt, inspect
