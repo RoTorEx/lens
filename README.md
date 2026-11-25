@@ -150,8 +150,11 @@ creation from the journal. Cache percentage is weighted by request input over
 requests that contain a cache-read count.
 
 Tool result sizes are local o200k estimates of visible text. A file label or
-short command can identify a result. A dash marks an unavailable value. Input
-change and visible tool text are separate measurements.
+short command can identify a result. Context and `lens show` also show
+`Unattributed` for an input increase within one model and compaction segment.
+It is the reported increase minus the linked visible tool estimate. A negative
+balance means that estimate is larger than the increase. A dash marks an
+unavailable value.
 
 ## Startup baselines
 

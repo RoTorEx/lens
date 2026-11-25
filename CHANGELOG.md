@@ -4,6 +4,8 @@
 
 - Show outstanding approval requests, reply timing, and request resolution
   for recorded Codex app-server and Claude Code stream-json sessions.
+- Show the estimated unattributed part of input growth in Context and
+  `lens show`.
 
 ## [0.3.0] - 2026-11-25
 

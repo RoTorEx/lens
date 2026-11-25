@@ -181,6 +181,10 @@ fn reports_provider_counts_and_links_outputs_to_later_requests() {
         })
         .collect();
     assert_eq!(requests.len(), 4);
+    assert!(detail.contains("UNATTRIBUTED ~"));
+    assert_eq!(requests[1].split_whitespace().last(), Some("5"));
+    assert_eq!(requests[2].split_whitespace().last(), Some("33"));
+    assert_eq!(requests[3].split_whitespace().last(), Some("—"));
     let matched = detail
         .lines()
         .position(|line| line.starts_with("      ~") && line.contains("exec_command"))

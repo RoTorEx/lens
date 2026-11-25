@@ -33,6 +33,9 @@ from the size of incoming tool results.
   A replaced or truncated journal is reindexed transactionally.
 - Local tool text estimates and provider-reported input change are separate
   measurements. The journal can expose only part of a tool result.
+- Unattributed growth is the signed difference between a reported input rise
+  and linked visible tool text estimates within the same model and compaction
+  segment. It includes sources that the journal cannot attribute.
 - A Codex script can refer to multiple named tools. Lens labels those references
   and estimates the wrapper result once.
 - The interactive list sorts by the latest recorded model request. Its age
