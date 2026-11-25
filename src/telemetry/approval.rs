@@ -366,13 +366,13 @@ pub(super) fn relay(child: &mut Child, observer: Observer) -> Result<Relay> {
     thread::Builder::new()
         .name("lens-approval-input".into())
         .spawn(move || {
-            let _ = forward(&mut io::stdin().lock(), &mut input, from_host);
+            let _ = forward(&mut io::stdin().lock(), &mut input, false, from_host);
         })?;
     let (done, received) = mpsc::channel();
     thread::Builder::new()
         .name("lens-approval-output".into())
         .spawn(move || {
-            let result = forward(&mut output, &mut io::stdout().lock(), from_client);
+            let result = forward(&mut output, &mut io::stdout().lock(), true, from_client);
             let _ = done.send(result);
         })?;
     Ok(Relay {
@@ -387,11 +387,11 @@ fn inspect(
     from_client: bool,
     events: mpsc::SyncSender<Observation>,
     incomplete: Arc<AtomicBool>,
-) -> impl FnMut(Option<&[u8]>) {
+) -> impl FnMut(Option<&[u8]>, i64) {
     let mut decoder = Decoder::new(protocol);
-    move |frame| {
+    move |frame, received| {
         if let Some(frame) = frame {
-            decoder.decode(frame, from_client, now(), |event| {
+            decoder.decode(frame, from_client, received, |event| {
                 if events.try_send(event).is_err() {
                     incomplete.store(true, Ordering::Relaxed);
                 }
@@ -405,7 +405,8 @@ fn inspect(
 fn forward(
     reader: &mut impl Read,
     writer: &mut impl Write,
-    mut inspect: impl FnMut(Option<&[u8]>),
+    from_client: bool,
+    mut inspect: impl FnMut(Option<&[u8]>, i64),
 ) -> io::Result<()> {
     let mut chunk = [0; 8192];
     let mut frame = Some(Vec::new());
@@ -416,6 +417,12 @@ fn forward(
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
+        let received = now();
+        if !from_client {
+            // A reply written to a closed client pipe never reached the client.
+            writer.write_all(&chunk[..size])?;
+            writer.flush()?;
+        }
         for part in chunk[..size].split_inclusive(|b| *b == b'\n') {
             if let Some(line) = frame.as_mut() {
                 if line.len() + part.len() <= MAX_FRAME {
@@ -425,9 +432,9 @@ fn forward(
                 }
             }
             if part.ends_with(b"\n") {
-                // Queue the metadata before forwarding so a prompt reply cannot
-                // outrun its request. Storage never runs on either pipe.
-                inspect(frame.as_deref());
+                // Client requests are queued before forwarding so a prompt
+                // host reply cannot outrun its request.
+                inspect(frame.as_deref(), received);
                 if let Some(line) = frame.as_mut() {
                     line.clear();
                 } else {
@@ -435,11 +442,13 @@ fn forward(
                 }
             }
         }
-        writer.write_all(&chunk[..size])?;
-        writer.flush()?;
+        if from_client {
+            writer.write_all(&chunk[..size])?;
+            writer.flush()?;
+        }
     }
     if frame.is_none() {
-        inspect(None);
+        inspect(None, now());
     }
     Ok(())
 }
@@ -513,17 +522,22 @@ mod tests {
             false,
         );
         assert_eq!(store.recording(run)?.pending_approvals, 1);
-        observe(
-            &mut tap,
-            json!({"id":7,"result":{"decision":"accept"}}),
-            false,
-        );
-        observe(
-            &mut tap,
-            json!({
-                "method":"serverRequest/resolved","params":{"requestId":7,"threadId":SESSION}
-            }),
+        let reply_at = now();
+        let resolved = json!({
+            "method":"serverRequest/resolved","params":{"requestId":7,"threadId":SESSION}
+        });
+        // The child can acknowledge a reply before the input relay queues it.
+        tap.decoder.decode(
+            resolved.to_string().as_bytes(),
             true,
+            reply_at + 1,
+            |event| tap.observer.save(event).unwrap(),
+        );
+        tap.decoder.decode(
+            b"{\"id\":7,\"result\":{\"decision\":\"accept\"}}",
+            false,
+            reply_at,
+            |event| tap.observer.save(event).unwrap(),
         );
         let timings = store.session_approvals(Client::Codex, SESSION)?;
         assert_eq!(store.recording(run)?.pending_approvals, 0);
@@ -531,6 +545,7 @@ mod tests {
         assert_eq!(timings[0].start, start);
         assert!(timings[0].native_start);
         assert_eq!(timings[0].resolution, Some(Resolution::Allowed));
+        assert_eq!(timings[0].end, Some(reply_at));
         assert!(timings[0].end.unwrap() >= start + 2_345);
         assert!(store.session_approvals(Client::Codex, OTHER)?.is_empty());
         let bytes = std::fs::read(path.with_extension("sqlite3.time"))?;
@@ -610,13 +625,18 @@ mod tests {
         bytes.push(b'\n');
         let mut output = Vec::new();
         let mut skipped = 0;
-        forward(&mut Cursor::new(&bytes), &mut output, |frame| {
-            if let Some(frame) = frame {
-                decoder.decode(frame, true, now(), |event| observer.save(event).unwrap());
-            } else {
-                skipped += 1;
-            }
-        })?;
+        forward(
+            &mut Cursor::new(&bytes),
+            &mut output,
+            true,
+            |frame, received| {
+                if let Some(frame) = frame {
+                    decoder.decode(frame, true, received, |event| observer.save(event).unwrap());
+                } else {
+                    skipped += 1;
+                }
+            },
+        )?;
         assert_eq!(output, bytes);
         assert_eq!(skipped, 1);
         assert_eq!(store.recording_approvals(run)?.len(), 1);
