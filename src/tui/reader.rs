@@ -497,7 +497,7 @@ pub fn timeline(
     rows.push(Row::RequestHeader);
     let mut previous = None;
     for (i, request) in requests.iter().enumerate() {
-        let outputs = tools.map_or(&[][..], |tools| tools.by_request[i].as_slice());
+        let outputs = tools.map(|tools| tools.by_request[i].as_slice());
         let change = detail::request_change(previous, request, outputs, compactions);
         if change.compacted {
             rows.push(Line::styled("Context compacted", LABEL).into());

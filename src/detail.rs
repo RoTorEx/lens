@@ -520,12 +520,13 @@ pub struct RequestChange {
     pub model_changed: bool,
     pub delta: Option<i64>,
     pub tool_tokens: Option<i64>,
+    pub unattributed: Option<i64>,
 }
 
 pub fn request_change(
     previous: Option<&Request>,
     request: &Request,
-    outputs: &[Output],
+    outputs: Option<&[Output]>,
     compactions: &[i64],
 ) -> RequestChange {
     let compacted = previous.is_some_and(|previous| {
@@ -533,15 +534,21 @@ pub fn request_change(
     });
     let model_changed = previous.is_some_and(|previous| previous.model != request.model);
     let delta = previous.map(|previous| request.usage.input - previous.usage.input);
-    let tool_tokens = outputs
-        .iter()
-        .filter_map(|output| output.estimate)
-        .reduce(i64::saturating_add);
+    let tool_tokens = outputs.and_then(|outputs| {
+        outputs
+            .iter()
+            .filter_map(|output| output.estimate)
+            .reduce(i64::saturating_add)
+    });
+    let unattributed = delta
+        .filter(|&growth| growth > 0 && !compacted && !model_changed && outputs.is_some())
+        .map(|growth| growth.saturating_sub(tool_tokens.unwrap_or(0)));
     RequestChange {
         compacted,
         model_changed,
         delta,
         tool_tokens,
+        unattributed,
     }
 }
 
@@ -769,20 +776,28 @@ pub fn show(
         return Ok(());
     }
 
-    let data = match collect(session, requests, compactions) {
-        Ok(data) => data,
+    let (data, readable) = match collect(session, requests, compactions) {
+        Ok(data) => (data, true),
         Err(_) => {
             writeln!(
                 out,
                 "Tool output is unavailable because the indexed journal could not be read."
             )?;
-            Attribution::with_requests(requests.len())
+            (Attribution::with_requests(requests.len()), false)
         }
     };
 
     writeln!(
         out,
         "\nRequest counts are from client journals. Tool sizes estimate visible output text."
+    )?;
+    writeln!(
+        out,
+        "Unattributed growth subtracts visible tool text from a positive input change within the same model and context segment."
+    )?;
+    writeln!(
+        out,
+        "A negative balance means the tool estimate exceeds the change."
     )?;
     let largest = data.largest();
     if !largest.is_empty() {
@@ -803,14 +818,21 @@ pub fn show(
     }
     writeln!(
         out,
-        "\n{:>4}  {:<14}  {:>10}  {:>10}  {:>10}  {:>12}  {:>11}",
-        "#", "TIME", "INPUT", "CACHE READ", "OUTPUT", "INPUT CHANGE", "TOOL TEXT ~",
+        "\n{:>4}  {:<14}  {:>10}  {:>10}  {:>10}  {:>12}  {:>11}  {:>14}",
+        "#",
+        "TIME",
+        "INPUT",
+        "CACHE READ",
+        "OUTPUT",
+        "INPUT CHANGE",
+        "TOOL TEXT ~",
+        "UNATTRIBUTED ~",
     )?;
 
     let mut totals = BTreeMap::<&str, i64>::new();
     let mut prev: Option<&Request> = None;
     for (i, (request, outputs)) in requests.iter().zip(&data.by_request).enumerate() {
-        let change = request_change(prev, request, outputs, compactions);
+        let change = request_change(prev, request, readable.then_some(outputs), compactions);
         let time = crate::local(request.at, "%m-%d %H:%M:%S");
         if change.compacted {
             writeln!(out, "      [context compacted]")?;
@@ -821,7 +843,7 @@ pub fn show(
         }
         writeln!(
             out,
-            "{:>4}  {:<14}  {:>10}  {:>10}  {:>10}  {:>12}  {:>11}",
+            "{:>4}  {:<14}  {:>10}  {:>10}  {:>10}  {:>12}  {:>11}  {:>14}",
             i + 1,
             time,
             crate::grouped(request.usage.input),
@@ -829,6 +851,7 @@ pub fn show(
             crate::grouped(request.usage.output),
             change.delta.map_or_else(|| "—".to_owned(), crate::signed),
             crate::number(change.tool_tokens),
+            crate::number(change.unattributed),
         )?;
         for output in outputs.iter().take(3) {
             write!(out, "      ")?;

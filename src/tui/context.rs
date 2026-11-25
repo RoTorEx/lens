@@ -61,7 +61,7 @@ impl History {
             .windows(2)
             .enumerate()
             .filter_map(|(index, pair)| {
-                let change = detail::request_change(Some(&pair[0]), &pair[1], &[], &markers);
+                let change = detail::request_change(Some(&pair[0]), &pair[1], None, &markers);
                 change
                     .delta
                     .filter(|&delta| delta > 0 && !change.compacted && !change.model_changed)
@@ -210,7 +210,11 @@ impl History {
     fn request_rows(&self, index: usize, actions_open: bool, startup_open: bool) -> Vec<Row> {
         let request = &self.requests[index];
         let previous = index.checked_sub(1).map(|index| &self.requests[index]);
-        let change = detail::request_change(previous, request, &[], &self.markers);
+        let outputs = self
+            .tools
+            .as_ref()
+            .map(|tools| tools.by_request[index].as_slice());
+        let change = detail::request_change(previous, request, outputs, &self.markers);
         let input_label = if index == 0 {
             startup::input_label(self.startup.as_ref())
         } else {
@@ -225,6 +229,26 @@ impl History {
         }
         if change.model_changed {
             rows.push(Line::styled("Model changed between these requests.", LABEL).into());
+        }
+        if let Some(unattributed) = change.unattributed {
+            rows.push(fields([
+                (
+                    "Tool text ",
+                    change
+                        .tool_tokens
+                        .map_or_else(|| "—".into(), |n| format!("~{}", grouped(n))),
+                ),
+                ("Unattributed ", format!("~{}", grouped(unattributed))),
+            ]));
+            if unattributed < 0 {
+                rows.push(
+                    Line::styled(
+                        "Visible tool text estimate exceeds the input change.",
+                        MUTED,
+                    )
+                    .into(),
+                );
+            }
         }
         if index == 0 {
             rows.push(field(
