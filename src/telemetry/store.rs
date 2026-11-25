@@ -172,11 +172,12 @@ impl Store {
         run: i64,
         request: &str,
         resolution: Resolution,
+        at: i64,
     ) -> Result<()> {
         self.db.execute(
             "UPDATE time_approvals SET ended = max(started, ?3), resolution = ?4
              WHERE run = ?1 AND request = ?2 AND ended IS NULL",
-            params![run, request, now(), resolution.key()],
+            params![run, request, at, resolution.key()],
         )?;
         Ok(())
     }

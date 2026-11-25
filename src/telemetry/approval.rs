@@ -2,8 +2,10 @@ use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::Child;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -13,7 +15,8 @@ use super::store::Store;
 use super::{native_id, now};
 
 // The relay still forwards frames exceeding this inspection budget unchanged.
-const MAX_FRAME: usize = 256 * 1024;
+const MAX_FRAME: usize = 8 * 1024 * 1024;
+const MAX_PENDING_WRITES: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Protocol {
@@ -86,9 +89,27 @@ pub(super) struct Observer {
     store: Store,
     run: i64,
     protocol: Protocol,
+}
+
+enum Observation {
+    Session(String),
+    Start {
+        request: String,
+        session: String,
+        at: i64,
+        native: bool,
+    },
+    End {
+        request: String,
+        at: i64,
+        resolution: Resolution,
+    },
+}
+
+struct Decoder {
+    protocol: Protocol,
     claude_session: Option<String>,
     sessions: HashSet<String>,
-    failure_reported: bool,
 }
 
 impl Observer {
@@ -99,58 +120,112 @@ impl Observer {
             store,
             run,
             protocol,
-            claude_session: None,
-            sessions: HashSet::new(),
-            failure_reported: false,
         })
     }
 
-    fn observe(&mut self, frame: &[u8], from_client: bool) {
-        let Ok(frame) = serde_json::from_slice::<Value>(frame) else {
-            return;
-        };
-        let result = if from_client {
-            self.observe_client(&frame)
-        } else {
-            self.observe_host(&frame)
-        };
-        if result.is_err() && !self.failure_reported {
-            self.failure_reported = true;
-            let _ = self.store.reject_batch(self.run);
-            let _ = writeln!(
-                io::stderr().lock(),
-                "Lens could not save an approval event."
-            );
+    fn save(&self, event: Observation) -> Result<()> {
+        match event {
+            Observation::Session(session) => self.store.link_stream_session(self.run, &session),
+            Observation::Start {
+                request,
+                session,
+                at,
+                native,
+            } => self
+                .store
+                .start_approval(self.run, &request, &session, at, native),
+            Observation::End {
+                request,
+                at,
+                resolution,
+            } => self
+                .store
+                .resolve_approval(self.run, &request, resolution, at),
         }
     }
 
-    fn observe_client(&mut self, frame: &Value) -> Result<()> {
-        match self.protocol {
+    fn save_queued(
+        &self,
+        events: mpsc::Receiver<Observation>,
+        stop: &AtomicBool,
+        incomplete: &AtomicBool,
+    ) -> bool {
+        let mut reported = false;
+        loop {
+            if incomplete.load(Ordering::Relaxed) && !reported {
+                reported = self.store.reject_batch(self.run).is_ok();
+            }
+            let next = if stop.load(Ordering::Acquire) {
+                events.try_recv().ok()
+            } else {
+                match events.recv_timeout(Duration::from_millis(100)) {
+                    Ok(event) => Some(event),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                }
+            };
+            let Some(event) = next else { break };
+            if self.save(event).is_err() {
+                incomplete.store(true, Ordering::Relaxed);
+            }
+        }
+        !incomplete.load(Ordering::Relaxed) || reported || self.store.reject_batch(self.run).is_ok()
+    }
+}
+
+impl Decoder {
+    fn new(protocol: Protocol) -> Self {
+        Self {
+            protocol,
+            claude_session: None,
+            sessions: HashSet::new(),
+        }
+    }
+
+    fn decode(
+        &mut self,
+        frame: &[u8],
+        from_client: bool,
+        seen: i64,
+        mut emit: impl FnMut(Observation),
+    ) {
+        let Ok(frame) = serde_json::from_slice::<Value>(frame) else {
+            return;
+        };
+        if from_client {
+            self.observe_client(&frame, seen, emit);
+        } else if let Some(observation) = self.observe_host(&frame, seen) {
+            emit(observation);
+        }
+    }
+
+    fn observe_client(&mut self, frame: &Value, seen: i64, mut emit: impl FnMut(Observation)) {
+        let observation = match self.protocol {
             Protocol::Codex => {
                 let params = &frame["params"];
                 let session = params["threadId"].as_str().and_then(native_id);
                 match frame["method"].as_str() {
                     Some("thread/started") => {
-                        self.link_session(params["thread"]["id"].as_str().and_then(native_id))?;
+                        self.link_session(params["thread"]["id"].as_str().and_then(native_id))
                     }
-                    Some("turn/started") => self.link_session(session)?,
+                    Some("turn/started") => self.link_session(session),
                     Some(
                         "item/commandExecution/requestApproval"
                         | "item/fileChange/requestApproval"
                         | "item/permissions/requestApproval",
-                    ) => {
-                        self.start(&frame["id"], session, params["startedAtMs"].as_i64())?;
-                    }
+                    ) => start(&frame["id"], session, params["startedAtMs"].as_i64(), seen),
                     Some("serverRequest/resolved") => {
-                        self.resolve(&params["requestId"], Resolution::Resolved)?;
+                        resolve(&params["requestId"], Resolution::Resolved, seen)
                     }
-                    _ => {}
+                    _ => None,
                 }
             }
             Protocol::Claude => {
                 if let Some(session) = frame["session_id"].as_str().and_then(native_id) {
-                    if self.claude_session.as_deref() != Some(session.as_str()) {
-                        self.link_session(Some(session.clone()))?;
+                    if self.claude_session.as_deref() != Some(session.as_str())
+                        && let Some(link) = self.link_session(Some(session.clone()))
+                    {
+                        emit(link);
                     }
                     self.claude_session = Some(session);
                 }
@@ -158,27 +233,33 @@ impl Observer {
                     Some("control_request")
                         if frame["request"]["subtype"].as_str() == Some("can_use_tool") =>
                     {
-                        self.start(&frame["request_id"], self.claude_session.clone(), None)?;
+                        start(
+                            &frame["request_id"],
+                            self.claude_session.clone(),
+                            None,
+                            seen,
+                        )
                     }
                     Some("control_cancel_request") => {
-                        self.resolve(&frame["request_id"], Resolution::Resolved)?;
+                        resolve(&frame["request_id"], Resolution::Resolved, seen)
                     }
-                    _ => {}
+                    _ => None,
                 }
             }
+        };
+        if let Some(observation) = observation {
+            emit(observation);
         }
-        Ok(())
     }
 
-    fn link_session(&mut self, session: Option<String>) -> Result<()> {
-        if let Some(session) = session.filter(|session| !self.sessions.contains(session)) {
-            self.store.link_stream_session(self.run, &session)?;
-            self.sessions.insert(session);
-        }
-        Ok(())
+    fn link_session(&mut self, session: Option<String>) -> Option<Observation> {
+        let session = session?;
+        self.sessions
+            .insert(session.clone())
+            .then_some(Observation::Session(session))
     }
 
-    fn observe_host(&self, frame: &Value) -> Result<()> {
+    fn observe_host(&self, frame: &Value, seen: i64) -> Option<Observation> {
         match self.protocol {
             Protocol::Codex
                 if frame.get("method").is_none()
@@ -194,7 +275,7 @@ impl Observer {
                     }
                     _ => Resolution::Replied,
                 };
-                self.resolve(&frame["id"], resolution)?;
+                resolve(&frame["id"], resolution, seen)
             }
             Protocol::Claude if frame["type"].as_str() == Some("control_response") => {
                 let response = &frame["response"];
@@ -203,34 +284,34 @@ impl Observer {
                     Some("deny") => Resolution::Denied,
                     _ => Resolution::Replied,
                 };
-                self.resolve(&response["request_id"], resolution)?;
+                resolve(&response["request_id"], resolution, seen)
             }
-            _ => {}
+            _ => None,
         }
-        Ok(())
     }
+}
 
-    fn start(&self, id: &Value, session: Option<String>, native_start: Option<i64>) -> Result<()> {
-        if let (Some(id), Some(session)) = (request_key(id), session) {
-            let seen = now();
-            let native = native_start.filter(|start| *start > 0 && *start <= seen);
-            self.store.start_approval(
-                self.run,
-                &id,
-                &session,
-                native.unwrap_or(seen),
-                native.is_some(),
-            )?;
-        }
-        Ok(())
-    }
+fn start(
+    id: &Value,
+    session: Option<String>,
+    native_start: Option<i64>,
+    seen: i64,
+) -> Option<Observation> {
+    let native = native_start.filter(|start| *start > 0 && *start <= seen);
+    Some(Observation::Start {
+        request: request_key(id)?,
+        session: session?,
+        at: native.unwrap_or(seen),
+        native: native.is_some(),
+    })
+}
 
-    fn resolve(&self, id: &Value, resolution: Resolution) -> Result<()> {
-        if let Some(id) = request_key(id) {
-            self.store.resolve_approval(self.run, &id, resolution)?;
-        }
-        Ok(())
-    }
+fn resolve(id: &Value, resolution: Resolution, at: i64) -> Option<Observation> {
+    Some(Observation::End {
+        request: request_key(id)?,
+        at,
+        resolution,
+    })
 }
 
 fn request_key(id: &Value) -> Option<String> {
@@ -243,34 +324,88 @@ fn request_key(id: &Value) -> Option<String> {
     .then(|| format!("{:x}", Sha256::digest(id.to_string().as_bytes())))
 }
 
-pub(super) fn relay(
-    child: &mut Child,
-    observer: Observer,
-) -> Result<mpsc::Receiver<io::Result<()>>> {
+pub(super) struct Relay {
+    output: mpsc::Receiver<io::Result<()>>,
+    saved: mpsc::Receiver<bool>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Relay {
+    pub(super) fn finish(self) -> bool {
+        let copied = matches!(self.output.recv_timeout(Duration::from_secs(2)), Ok(Ok(())));
+        self.stop.store(true, Ordering::Release);
+        let saved = matches!(self.saved.recv_timeout(Duration::from_secs(2)), Ok(true));
+        copied && saved
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+pub(super) fn relay(child: &mut Child, observer: Observer) -> Result<Relay> {
     let mut input = child.stdin.take().context("open client input pipe")?;
     let mut output = child.stdout.take().context("open client output pipe")?;
-    let observer = Arc::new(Mutex::new(observer));
-    let from_host = Arc::clone(&observer);
+    let protocol = observer.protocol;
+    let (events, queue) = mpsc::sync_channel(MAX_PENDING_WRITES);
+    let incomplete = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop);
+    let worker_coverage = Arc::clone(&incomplete);
+    let (flush, saved) = mpsc::channel();
+    thread::Builder::new()
+        .name("lens-approval-storage".into())
+        .spawn(move || {
+            let ok = observer.save_queued(queue, &stop_worker, &worker_coverage);
+            let _ = flush.send(ok);
+        })?;
+    let from_host = inspect(protocol, false, events.clone(), Arc::clone(&incomplete));
+    let from_client = inspect(protocol, true, events, incomplete);
     thread::Builder::new()
         .name("lens-approval-input".into())
         .spawn(move || {
-            let _ = forward(&mut io::stdin().lock(), &mut input, &from_host, false);
+            let _ = forward(&mut io::stdin().lock(), &mut input, from_host);
         })?;
     let (done, received) = mpsc::channel();
     thread::Builder::new()
         .name("lens-approval-output".into())
         .spawn(move || {
-            let result = forward(&mut output, &mut io::stdout().lock(), &observer, true);
+            let result = forward(&mut output, &mut io::stdout().lock(), from_client);
             let _ = done.send(result);
         })?;
-    Ok(received)
+    Ok(Relay {
+        output: received,
+        saved,
+        stop,
+    })
+}
+
+fn inspect(
+    protocol: Protocol,
+    from_client: bool,
+    events: mpsc::SyncSender<Observation>,
+    incomplete: Arc<AtomicBool>,
+) -> impl FnMut(Option<&[u8]>) {
+    let mut decoder = Decoder::new(protocol);
+    move |frame| {
+        if let Some(frame) = frame {
+            decoder.decode(frame, from_client, now(), |event| {
+                if events.try_send(event).is_err() {
+                    incomplete.store(true, Ordering::Relaxed);
+                }
+            });
+        } else {
+            incomplete.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 fn forward(
     reader: &mut impl Read,
     writer: &mut impl Write,
-    observer: &Mutex<Observer>,
-    from_client: bool,
+    mut inspect: impl FnMut(Option<&[u8]>),
 ) -> io::Result<()> {
     let mut chunk = [0; 8192];
     let mut frame = Some(Vec::new());
@@ -290,12 +425,10 @@ fn forward(
                 }
             }
             if part.ends_with(b"\n") {
+                // Queue the metadata before forwarding so a prompt reply cannot
+                // outrun its request. Storage never runs on either pipe.
+                inspect(frame.as_deref());
                 if let Some(line) = frame.as_mut() {
-                    // Observe before forwarding this line so a fast host reply
-                    // cannot arrive before the request has been recorded.
-                    if let Ok(mut observer) = observer.lock() {
-                        observer.observe(line, from_client);
-                    }
                     line.clear();
                 } else {
                     frame = Some(Vec::new());
@@ -304,6 +437,9 @@ fn forward(
         }
         writer.write_all(&chunk[..size])?;
         writer.flush()?;
+    }
+    if frame.is_none() {
+        inspect(None);
     }
     Ok(())
 }
@@ -318,8 +454,29 @@ mod tests {
     const SESSION: &str = "01a21205-98dd-7ec3-a602-799549906d41";
     const OTHER: &str = "a1b4e7f1-a069-4933-b65c-6326ec150847";
 
-    fn observe(observer: &mut Observer, frame: Value, from_client: bool) {
-        observer.observe(frame.to_string().as_bytes(), from_client);
+    struct Tap {
+        observer: Observer,
+        decoder: Decoder,
+    }
+
+    impl Tap {
+        fn open(path: &Path, run: i64, protocol: Protocol) -> Result<Self> {
+            Ok(Self {
+                observer: Observer::open(path, run, protocol)?,
+                decoder: Decoder::new(protocol),
+            })
+        }
+
+        fn decode(&mut self, frame: &[u8], from_client: bool) {
+            let observer = &self.observer;
+            self.decoder.decode(frame, from_client, now(), |event| {
+                observer.save(event).unwrap();
+            });
+        }
+    }
+
+    fn observe(tap: &mut Tap, frame: Value, from_client: bool) {
+        tap.decode(frame.to_string().as_bytes(), from_client);
     }
 
     #[test]
@@ -328,7 +485,7 @@ mod tests {
         let path = temp.path().join("index.sqlite3");
         let store = Store::open(&path)?;
         let run = store.start_recording(Client::Codex, None, None, None, None, true)?;
-        let mut tap = Observer::open(&path, run, Protocol::Codex)?;
+        let mut tap = Tap::open(&path, run, Protocol::Codex)?;
         observe(
             &mut tap,
             json!({"method":"thread/started", "params":{"thread":{"id": SESSION}}}),
@@ -391,7 +548,7 @@ mod tests {
         let path = temp.path().join("index.sqlite3");
         let store = Store::open(&path)?;
         let run = store.start_recording(Client::Claude, None, None, None, None, false)?;
-        let mut tap = Observer::open(&path, run, Protocol::Claude)?;
+        let mut tap = Tap::open(&path, run, Protocol::Claude)?;
         let request = json!({
             "type":"control_request","request_id":"req-1",
             "request":{"subtype":"can_use_tool","input":{"command":"PRIVATE_CLAUDE_CANARY"}}
@@ -439,13 +596,27 @@ mod tests {
         let path = temp.path().join("index.sqlite3");
         let store = Store::open(&path)?;
         let run = store.start_recording(Client::Claude, None, None, None, None, false)?;
-        let tap = Mutex::new(Observer::open(&path, run, Protocol::Claude)?);
+        let observer = Observer::open(&path, run, Protocol::Claude)?;
+        let mut decoder = Decoder::new(Protocol::Claude);
         let mut bytes = vec![b'x'; MAX_FRAME + 1];
         bytes.extend_from_slice(b"\r\n\xff\n{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"01a21205-98dd-7ec3-a602-799549906d41\"}\n");
-        bytes.extend_from_slice(b"{\"type\":\"control_request\",\"request_id\":\"req\",\"request\":{\"subtype\":\"can_use_tool\"}}\n");
+        bytes.extend_from_slice(json!({
+            "type": "control_request",
+            "request_id": "req",
+            "request": { "subtype": "can_use_tool", "input": { "content": "x".repeat(300_000) } }
+        }).to_string().as_bytes());
+        bytes.push(b'\n');
         let mut output = Vec::new();
-        forward(&mut Cursor::new(&bytes), &mut output, &tap, true)?;
+        let mut skipped = 0;
+        forward(&mut Cursor::new(&bytes), &mut output, |frame| {
+            if let Some(frame) = frame {
+                decoder.decode(frame, true, now(), |event| observer.save(event).unwrap());
+            } else {
+                skipped += 1;
+            }
+        })?;
         assert_eq!(output, bytes);
+        assert_eq!(skipped, 1);
         assert_eq!(store.recording_approvals(run)?.len(), 1);
         Ok(())
     }
