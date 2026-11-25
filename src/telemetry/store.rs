@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS time_approvals (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS time_approval_pending
     ON time_approvals (run, request) WHERE ended IS NULL;
+CREATE INDEX IF NOT EXISTS time_approval_request ON time_approvals (run, request);
 CREATE INDEX IF NOT EXISTS time_approval_session ON time_approvals (session, run);";
 
 const RUN_COLUMNS: &str = "r.id, r.client, r.version, r.harness, r.kernel, r.started,
@@ -137,7 +138,7 @@ impl Store {
         )?;
         tx.execute(
             "UPDATE time_approvals SET ended = max(started, ?2), resolution = ?3
-             WHERE run = ?1 AND ended IS NULL",
+             WHERE run = ?1 AND (ended IS NULL OR ended > ?2)",
             params![id, ended_at, Resolution::Ended.key()],
         )?;
         tx.commit()?;
@@ -186,9 +187,18 @@ impl Store {
         at: i64,
     ) -> Result<()> {
         self.db.execute(
-            "UPDATE time_approvals SET ended = max(started, ?3), resolution = ?4
-             WHERE run = ?1 AND request = ?2 AND ended IS NULL",
-            params![run, request, at, resolution.key()],
+            "UPDATE time_approvals SET ended = ?3, resolution = ?4
+             WHERE id = (
+                 SELECT max(id) FROM time_approvals WHERE run = ?1 AND request = ?2 AND started <= ?3
+             ) AND (ended IS NULL OR (resolution = ?5 AND ?6 AND ?3 <= ended))",
+            params![
+                run,
+                request,
+                at,
+                resolution.key(),
+                Resolution::Resolved.key(),
+                resolution.host_replied()
+            ],
         )?;
         Ok(())
     }
