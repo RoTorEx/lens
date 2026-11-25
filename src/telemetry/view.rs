@@ -314,6 +314,11 @@ fn report(
             measured.then(|| failures(events))
         }),
     );
+    if client == Client::Codex && session.is_none() && native {
+        rows.push(Row::Note(
+            "Open the session's Journal timeline to see shell command exit codes.".into(),
+        ));
+    }
     if session.is_none() {
         if let Some(code) = runs[0].exit_code.filter(|code| *code != 0) {
             rows.push(Row::Fact("Client exit code", code.to_string()));
@@ -474,7 +479,7 @@ fn source_counts(
 ) {
     let value = match (native, journal_count) {
         (true, Some(journal)) => format!("{native_count} OTLP · {journal} journal"),
-        (true, None) => observed(native_count, true),
+        (true, None) => format!("{native_count} OTLP"),
         (false, Some(journal)) => format!("{journal} observed in journal"),
         (false, None) => "Unavailable".to_owned(),
     };
@@ -821,6 +826,15 @@ fn codex_journal_mark(payload: &str, at: i64) -> Option<JournalMark> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_count_identifies_the_observed_source() {
+        let mut rows = Vec::new();
+        source_counts(&mut rows, "Failures", 0, true, None);
+        source_counts(&mut rows, "Failures", 0, true, Some(3));
+        assert!(matches!(&rows[0], Row::Fact("Failures", text) if text == "0 OTLP"));
+        assert!(matches!(&rows[1], Row::Fact("Failures", text) if text == "0 OTLP · 3 journal"));
+    }
 
     #[test]
     fn command_failure_uses_the_client_status_and_exit_code() {
