@@ -84,7 +84,9 @@ unavailable.
 - **Timing** shows the launch wall time, longest observed tool timing, and
   observed failures. Launch wall time includes startup, idle time, and
   shutdown. A tool interval can include time spent waiting for permission.
-  A launch can cover multiple session IDs.
+  A launch can cover multiple session IDs. Codex command exit codes are
+  shown in the session's Journal timeline. The recording-only view
+  (`lens time --run`) labels counts observed in OTLP.
 - **Timeline** shows native events, recorded intervals, and journal compactions
   in their respective source timelines. Counts from different sources can
   refer to the same action.

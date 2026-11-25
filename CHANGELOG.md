@@ -9,6 +9,8 @@
 - End launch and outstanding approval intervals when the client exits.
 - Show the estimated unattributed part of input growth in Context and
   `lens show`.
+- Name the failure count source in recording-only Time and point to the
+  Codex session journal for command exit codes.
 
 ## [0.3.0] - 2026-11-25
 
