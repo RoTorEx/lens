@@ -72,6 +72,7 @@ const RUN_COLUMNS: &str = "r.id, r.client, r.version, r.harness, r.kernel, r.sta
     (SELECT count(*) FROM time_approvals WHERE run = r.id AND ended IS NULL)";
 
 const APPROVAL_COLUMNS: &str = "a.run, a.session, a.started, a.native_start, a.ended, a.resolution";
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) struct Store {
     db: Connection,
@@ -84,7 +85,7 @@ impl Store {
         let mut path = index_path.as_os_str().to_owned();
         path.push(".time");
         let db = open_local(&PathBuf::from(path))?;
-        db.busy_timeout(Duration::from_secs(2))?;
+        db.busy_timeout(WRITE_TIMEOUT)?;
         db.execute_batch(SCHEMA)?;
         Ok(Self { db })
     }
@@ -111,14 +112,24 @@ impl Store {
     }
 
     pub(super) fn recording_heartbeat(&self, id: i64) -> Result<()> {
-        self.db.execute(
+        // The child supervisor must keep polling for exit while storage is busy.
+        self.db.busy_timeout(Duration::ZERO)?;
+        let updated = self.db.execute(
             "UPDATE time_runs SET heartbeat = ?2 WHERE id = ?1 AND elapsed IS NULL",
             params![id, now()],
-        )?;
+        );
+        self.db.busy_timeout(WRITE_TIMEOUT)?;
+        updated?;
         Ok(())
     }
 
-    pub(super) fn finish_recording(&self, id: i64, elapsed: i64, exit_code: i64) -> Result<()> {
+    pub(super) fn finish_recording(
+        &self,
+        id: i64,
+        elapsed: i64,
+        exit_code: i64,
+        ended_at: i64,
+    ) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         tx.execute(
             "UPDATE time_runs SET elapsed = ?2, exit_code = ?3 WHERE id = ?1",
@@ -127,7 +138,7 @@ impl Store {
         tx.execute(
             "UPDATE time_approvals SET ended = max(started, ?2), resolution = ?3
              WHERE run = ?1 AND ended IS NULL",
-            params![id, now(), Resolution::Ended.key()],
+            params![id, ended_at, Resolution::Ended.key()],
         )?;
         tx.commit()?;
         Ok(())

@@ -576,7 +576,8 @@ mod tests {
             true,
         );
         observe(&mut tap, request.clone(), true);
-        store.finish_recording(run, 42, 0)?;
+        let exit_at = now();
+        store.finish_recording(run, 42, 0, exit_at)?;
         observe(&mut tap, request, true);
         let first = store.session_approvals(Client::Claude, SESSION)?;
         let second = store.session_approvals(Client::Claude, OTHER)?;
@@ -585,6 +586,7 @@ mod tests {
         assert!(!first[0].native_start);
         assert_eq!(first[0].resolution, Some(Resolution::Denied));
         assert_eq!(second[0].resolution, Some(Resolution::Ended));
+        assert_eq!(second[0].end, Some(exit_at));
         assert!(!second[0].resolution.unwrap().host_replied());
         assert_eq!(store.recording(run)?.pending_approvals, 0);
         Ok(())

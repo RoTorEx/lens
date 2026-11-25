@@ -21,7 +21,7 @@ use uuid::Uuid;
 use super::approval::{self, Observer, Protocol};
 use super::otlp::{Signal, decode};
 use super::store::Store;
-use super::{identifier, native_id};
+use super::{identifier, native_id, now};
 use crate::journal::Client;
 
 const MAX_BATCH: usize = 8 * 1024 * 1024;
@@ -138,11 +138,14 @@ pub fn launch(
         "Lens recording #{id} · {} · {source} · {hint}",
         client.name()
     );
-    let result = start_child(&mut command, observer, || {
+    let result = start_child(&mut command, observer, start, || {
         let _ = store.recording_heartbeat(id);
     })
     .with_context(|| format!("run {}", client.name()));
-    let elapsed = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
+    let (elapsed, ended_at) = result
+        .as_ref()
+        .map_or_else(|_| (start.elapsed(), now()), |exit| (exit.elapsed, exit.at));
+    let elapsed = i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX);
     stop.store(true, Ordering::Release);
     if status
         .is_some_and(|status| !matches!(status.recv_timeout(Duration::from_secs(3)), Ok(Ok(()))))
@@ -153,16 +156,16 @@ pub fn launch(
             "Lens recording #{id} · receiver stopped before all data could be checked"
         );
     }
-    if matches!(result, Ok((_, false))) {
+    if result.as_ref().is_ok_and(|exit| !exit.drained) {
         let _ = store.reject_batch(id);
         let _ = writeln!(
             io::stderr().lock(),
             "Lens recording #{id} · some approval events could not be recorded"
         );
     }
-    let code = result.as_ref().map_or(1, |(status, _)| exit_code(status));
+    let code = result.as_ref().map_or(1, |exit| exit_code(&exit.status));
     if store
-        .finish_recording(id, elapsed, i64::from(code))
+        .finish_recording(id, elapsed, i64::from(code), ended_at)
         .is_err()
     {
         let _ = writeln!(
@@ -183,7 +186,7 @@ pub fn launch(
             "Lens recording #{id} · {source} · {hint}"
         );
     }
-    result.map(|(status, _)| exit_code(&status))
+    result.map(|_| code)
 }
 
 fn approval_protocol(client: Client, args: &[OsString]) -> Option<Protocol> {
@@ -354,7 +357,7 @@ fn configure(
                 .env("OTEL_LOGS_EXPORT_INTERVAL", EXPORT_INTERVAL)
                 .env("OTEL_TRACES_EXPORT_INTERVAL", EXPORT_INTERVAL)
                 .env("OTEL_LOG_USER_PROMPTS", "0")
-                .env("OTEL_LOG_ASSISTANT_MESSAGES", "0")
+                .env("OTEL_LOG_ASSISTANT_RESPONSES", "0")
                 .env("OTEL_LOG_TOOL_DETAILS", "0")
                 .env("OTEL_LOG_TOOL_CONTENT", "0")
                 .env("OTEL_LOG_RAW_API_BODIES", "0");
@@ -560,11 +563,19 @@ fn kernel_version(cwd: &Path) -> Option<String> {
     None
 }
 
+struct ChildExit {
+    status: ExitStatus,
+    elapsed: Duration,
+    at: i64,
+    drained: bool,
+}
+
 fn start_child(
     command: &mut Command,
     observer: Option<Observer>,
+    started: Instant,
     heartbeat: impl Fn(),
-) -> Result<(ExitStatus, bool)> {
+) -> Result<ChildExit> {
     let terminal = File::open("/dev/tty").is_ok();
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
     if observer.is_some() {
@@ -585,8 +596,15 @@ fn start_child(
     let mut last_heartbeat = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
+            let at = now();
+            let elapsed = started.elapsed();
             let drained = output.is_none_or(approval::Relay::finish);
-            return Ok((status, drained));
+            return Ok(ChildExit {
+                status,
+                elapsed,
+                at,
+                drained,
+            });
         }
         for signal in signals.pending() {
             // A terminal sends SIGINT to the foreground group, including the
