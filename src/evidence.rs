@@ -36,6 +36,7 @@ pub enum Row {
 pub struct Report {
     pub rows: Vec<Row>,
     pub show_linked_balance: bool,
+    pub boundary: bool,
 }
 
 impl Report {
@@ -43,6 +44,7 @@ impl Report {
         Self {
             rows: vec![Row::Note(reason)],
             show_linked_balance: true,
+            boundary: false,
         }
     }
 
@@ -50,6 +52,7 @@ impl Report {
         Self {
             rows: vec![Row::Note(reason)],
             show_linked_balance: false,
+            boundary: true,
         }
     }
 }
@@ -501,6 +504,7 @@ fn claude(query: &Query) -> Result<Report> {
     Ok(Report {
         rows,
         show_linked_balance: !has_visible_delta,
+        boundary: false,
     })
 }
 
@@ -623,5 +627,6 @@ fn codex(query: &Query) -> Result<Report> {
     Ok(Report {
         rows,
         show_linked_balance: true,
+        boundary: false,
     })
 }

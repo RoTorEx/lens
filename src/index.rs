@@ -113,6 +113,15 @@ pub struct Request {
     pub usage: Usage,
 }
 
+pub struct ReviewInput {
+    pub timelines: Vec<(Session, Vec<Request>, Vec<i64>)>,
+    pub compactions: Vec<(String, i64)>,
+    pub undated_requests: i64,
+    pub empty_usage_samples: i64,
+    pub baselines: Vec<Baseline>,
+    pub unreadable_baselines: usize,
+}
+
 struct Checkpoint {
     path: String,
     stamp: FileStamp,
@@ -187,19 +196,32 @@ impl Index {
     }
 
     pub fn baselines(&self) -> Result<Vec<Baseline>> {
+        Ok(self.read_baselines(false)?.0)
+    }
+
+    fn read_baselines(&self, keep_readable: bool) -> Result<(Vec<Baseline>, usize)> {
         let mut statement = self
             .db
             .prepare("SELECT id, snapshot FROM startup_baselines ORDER BY id DESC")?;
         let mut rows = statement.query([])?;
         let mut result = Vec::new();
+        let mut unreadable = 0;
         while let Some(row) = rows.next()? {
-            let json: String = row.get(1)?;
-            result.push(Baseline {
-                id: row.get(0)?,
-                snapshot: serde_json::from_str(&json).context("read a saved startup baseline")?,
-            });
+            let parsed: Result<_> = (|| {
+                let json: String = row.get(1)?;
+                Ok(Baseline {
+                    id: row.get(0)?,
+                    snapshot: serde_json::from_str(&json)
+                        .context("read a saved startup baseline")?,
+                })
+            })();
+            match parsed {
+                Ok(baseline) => result.push(baseline),
+                Err(_) if keep_readable => unreadable += 1,
+                Err(error) => return Err(error),
+            }
         }
-        Ok(result)
+        Ok((result, unreadable))
     }
 
     pub fn refresh(&mut self, discovery: &Discovery) -> Result<Refresh> {
@@ -338,6 +360,58 @@ impl Index {
         let compactions = self.compactions(&session)?;
         snapshot.commit()?;
         Ok((session, requests, compactions))
+    }
+
+    pub fn review_input(&self, start: i64, end: i64) -> Result<ReviewInput> {
+        let snapshot = self.db.unchecked_transaction()?;
+        let sessions = {
+            let mut stmt = self.db.prepare(&format!(
+                "SELECT {SESSION_COLUMNS}
+                   FROM sessions s LEFT JOIN requests r ON r.session = s.key
+                  WHERE EXISTS (
+                      SELECT 1 FROM requests i WHERE i.session = s.key
+                        AND i.at >= ?1 AND i.at < ?2
+                        AND (i.input > 0 OR i.output > 0)
+                  )
+                  GROUP BY s.key ORDER BY s.key"
+            ))?;
+            stmt.query_map(params![start, end], read_session)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut timelines = Vec::with_capacity(sessions.len());
+        for session in sessions {
+            let requests = self.requests(&session)?;
+            let compactions = self.compactions(&session)?;
+            timelines.push((session, requests, compactions));
+        }
+        let compactions = {
+            let mut stmt = self.db.prepare(
+                "SELECT s.client, count(*) FROM compactions c JOIN sessions s ON c.session = s.key
+                  WHERE c.at >= ?1 AND c.at < ?2 GROUP BY s.client",
+            )?;
+            stmt.query_map(params![start, end], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let undated_requests = self.db.query_row(
+            "SELECT count(*) FROM requests WHERE at IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        let empty_usage_samples = self.db.query_row(
+            "SELECT count(*) FROM requests WHERE at >= ?1 AND at < ?2 AND input = 0 AND output = 0",
+            params![start, end],
+            |row| row.get(0),
+        )?;
+        let (baselines, unreadable_baselines) = self.read_baselines(true)?;
+        snapshot.commit()?;
+        Ok(ReviewInput {
+            timelines,
+            compactions,
+            undated_requests,
+            empty_usage_samples,
+            baselines,
+            unreadable_baselines,
+        })
     }
 
     fn session(&self, id: &str) -> Result<Session> {

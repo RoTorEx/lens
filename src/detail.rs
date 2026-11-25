@@ -27,6 +27,12 @@ pub struct Tool {
     pub description: String,
 }
 
+impl Tool {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
 #[derive(Debug)]
 pub struct Output {
     pub tool: Tool,

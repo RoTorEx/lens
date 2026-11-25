@@ -213,6 +213,148 @@ fn codex_request_evidence_counts_typed_input_within_the_selected_interval() {
 }
 
 #[test]
+fn weekly_review_uses_request_dates_and_the_cache_eligible_denominator() {
+    let fixture = Fixture::new();
+    let native_id = "12345678-9012-3456-7890-123456789054";
+    let at = |mut entry: Value, timestamp| {
+        entry["timestamp"] = json!(timestamp);
+        entry
+    };
+    let start = "2026-07-20T12:00:00Z";
+    let end = "2026-07-21T12:00:00Z";
+    let warmup = codex(
+        "event_msg",
+        json!({
+            "type":"token_count","info":{
+                "total_token_usage":{"input_tokens":1,"output_tokens":6},
+                "last_token_usage":{"input_tokens":0,"output_tokens":0}
+            }
+        }),
+    );
+    let mut missing_cache = codex_usage(2_500, 150);
+    missing_cache["payload"]["info"]["last_token_usage"]
+        .as_object_mut()
+        .unwrap()
+        .remove("cached_input_tokens");
+    fixture.journal(
+        &format!(".codex/sessions/2026/07/20/rollout-demo-{native_id}.jsonl"),
+        &[
+            at(
+                codex("turn_context", json!({"model":"fixture"})),
+                "2026-07-20T11:59:58Z",
+            ),
+            at(codex_usage(1, 1), "2026-07-20T11:59:59Z"),
+            at(warmup, start),
+            at(codex_usage(2_350, 100), start),
+            at(missing_cache, "2026-07-20T12:00:01Z"),
+            at(codex("compacted", json!({})), "2026-07-20T12:00:02Z"),
+            at(codex_usage(162_500, 160_000), end),
+            at(codex("compacted", json!({})), "2026-07-21T12:00:01Z"),
+        ],
+    );
+    fixture.output(&["list", "--all"]);
+    fixture
+        .index()
+        .execute(
+            "INSERT INTO startup_baselines(snapshot) VALUES ('{\"old_schema\":true}')",
+            [],
+        )
+        .unwrap();
+    let raw = fixture.output(&["review", "--since", "1d", "--until", end, "--json"]);
+    let report: Value = serde_json::from_str(&raw).unwrap();
+    let stats = &report["clients"]["codex"];
+    assert_eq!(stats["journals"], 1);
+    assert_eq!(stats["usage"]["requests"], 2);
+    assert_eq!(stats["usage"]["input_tokens"], 250);
+    assert_eq!(stats["usage"]["cache_samples"], 1);
+    assert_eq!(stats["usage"]["cache_read_tokens"], 5);
+    assert_eq!(stats["usage"]["cache_eligible_input"], 100);
+    assert_eq!(stats["by_model"]["fixture"]["requests"], 2);
+    assert_eq!(stats["peak"]["request"], 4);
+    assert_eq!(stats["compaction_markers"], 1);
+    assert_eq!(report["growth_examples"][0]["reported_change"], 50);
+    assert_eq!(report["empty_usage_samples_excluded"], 1);
+    assert_eq!(report["unreadable_startup_baselines_in_index"], 1);
+    assert_eq!(
+        report["growth_examples"][0]["visible_tool_tokens"],
+        Value::Null
+    );
+    assert_eq!(report["timing_status"], "missing");
+    assert!(!fixture.0.join(".toolbelt/lens/index.sqlite3.time").exists());
+}
+
+#[test]
+fn weekly_review_picks_an_eligible_rise_after_a_claude_source_change() {
+    let fixture = Fixture::new();
+    let mut entries = Vec::new();
+    for (number, source, input) in [
+        (1, "repl", 10_000),
+        (2, "advisor", 20_000),
+        (3, "advisor", 25_000),
+    ] {
+        let id = format!("r-{number}");
+        entries.push(json!({"type":"api-request","id":id,"querySource":source,"keep":0,"tail":[]}));
+        let mut usage = claude_usage(&id, input, 1);
+        usage["requestRef"] = json!(id);
+        entries.push(usage);
+    }
+    fixture.journal(".claude/projects/demo/55baba.jsonl", &entries);
+    let raw = fixture.output(&[
+        "review",
+        "--since",
+        "1d",
+        "--until",
+        "2026-07-20T13:00:00Z",
+        "--json",
+    ]);
+    let review: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(review["growth_examples_skipped_source_boundary"], 1);
+    assert_eq!(review["growth_examples"][0]["request"], 3);
+    assert_eq!(review["growth_examples"][0]["reported_change"], 5_000);
+}
+
+#[test]
+fn weekly_review_requires_retained_logs_for_a_decision_count() {
+    let fixture = Fixture::new();
+    fixture.output(&["time"]);
+    let timing = fixture.0.join(".toolbelt/lens/index.sqlite3.time");
+    let database = Connection::open(timing).unwrap();
+    let at = chrono::DateTime::parse_from_rfc3339("2026-07-20T12:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    database
+        .execute(
+            "INSERT INTO time_runs(id,client,started,heartbeat,capture,logs,spans)
+         VALUES(1,'claude',?1,?1,1,1,1)",
+            [at],
+        )
+        .unwrap();
+    let event = json!({
+        "session":"fixture","at":at,"end":at + 20,"elapsed":20,
+        "kind":"Turn","label":"turn","origin":"Span"
+    });
+    database
+        .execute(
+            "INSERT INTO time_events(run,session,fingerprint,at,event)
+         VALUES(1,'fixture','event',?1,?2)",
+            rusqlite::params![at, event.to_string()],
+        )
+        .unwrap();
+    let raw = fixture.output(&[
+        "review",
+        "--since",
+        "1d",
+        "--until",
+        "2026-07-20T13:00:00Z",
+        "--json",
+    ]);
+    let review: Value = serde_json::from_str(&raw).unwrap();
+    let run = &review["recordings_started_in_period"][0];
+    assert_eq!(run["events_in_period"], 1);
+    assert_eq!(run["user_decisions_observed"], Value::Null);
+}
+
+#[test]
 fn version_and_update_help_work_without_opening_the_index() {
     let fixture = Fixture::new();
     let version = format!("lens {}\n", env!("CARGO_PKG_VERSION"));
