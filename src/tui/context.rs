@@ -760,14 +760,14 @@ impl Browser {
             };
             (
                 keys,
-                "s first request · b baselines · Esc sessions · q quit",
+                "s first request · t time · b baselines · Esc sessions · q quit",
             )
         } else {
             let keys = match self.focus {
                 Focus::Sessions => "↑↓ history · Enter · Tab snapshot",
                 Focus::Details => "↑↓ / PgUp/PgDn · Tab history",
             };
-            (keys, "s first · b bases · Esc sessions")
+            (keys, "s first · t time · b bases · Esc sessions")
         };
         frame.render_widget(
             Paragraph::new(vec![

@@ -1,0 +1,681 @@
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use flate2::read::GzDecoder;
+use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
+use tiny_http::{Header, Method, Request, Response, Server};
+use uuid::Uuid;
+
+use super::otlp::{Signal, decode};
+use super::store::Store;
+use super::{identifier, native_id};
+use crate::journal::Client;
+
+const MAX_BATCH: usize = 8 * 1024 * 1024;
+const CHECK_INTERVAL: Duration = Duration::from_millis(120);
+const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const EXPORT_INTERVAL: &str = "1000";
+
+#[derive(Clone, Copy, Default)]
+struct ClaudeSignals {
+    logs: bool,
+    traces: bool,
+}
+
+pub fn launch(
+    db: &Path,
+    custom_db: bool,
+    client: Client,
+    args: Vec<OsString>,
+    config_dir: &Path,
+) -> Result<u8> {
+    if client == Client::Codex {
+        ensure!(
+            !overrides_codex_telemetry(&args),
+            "Lens supplies Codex's OTLP settings for this launch; remove the explicit otel config override"
+        );
+    }
+
+    let version = client_version(client);
+    let harness = harness_version(&config_dir.join(if client == Client::Codex {
+        "AGENTS.md"
+    } else {
+        "CLAUDE.md"
+    }));
+    let cwd = env::current_dir()?;
+    let project = if client == Client::Codex {
+        option_value(&args, "--cd", "-C").map_or(cwd.clone(), |path| cwd.join(path))
+    } else {
+        cwd
+    };
+    let kernel = project
+        .canonicalize()
+        .ok()
+        .and_then(|path| kernel_version(&path));
+    let mut command = Command::new(client.id());
+    let session = match client {
+        Client::Claude => prepare_claude_session(&mut command, &args),
+        Client::Codex => codex_resume_id(&args),
+    };
+    let claude = if client == Client::Claude {
+        local_claude_signals()
+    } else {
+        ClaudeSignals::default()
+    };
+    let capture = client == Client::Codex || claude.logs || claude.traces;
+    let receiver = if capture {
+        let listener =
+            TcpListener::bind(("127.0.0.1", 0)).context("open the local telemetry port")?;
+        let address = listener.local_addr()?;
+        let server = Server::from_listener(listener, None).map_err(anyhow::Error::from_boxed)?;
+        let path = format!("/{}/v1/", Uuid::new_v4());
+        configure(
+            &mut command,
+            client,
+            &format!("http://{address}{path}"),
+            [version.as_deref(), harness.as_deref(), kernel.as_deref()],
+            claude,
+        );
+        Some((server, path, Store::open(db)?))
+    } else {
+        None
+    };
+    command.args(args);
+
+    let store = Store::open(db)?;
+    let id = store.start_recording(
+        client,
+        version.as_deref(),
+        harness.as_deref(),
+        kernel.as_deref(),
+        session.as_deref(),
+        capture,
+    )?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let status = if let Some((server, path, mut collector)) = receiver {
+        let worker_stop = Arc::clone(&stop);
+        let (done, status) = mpsc::channel();
+        thread::Builder::new()
+            .name("lens-otlp".into())
+            .spawn(move || {
+                let result = receive(&server, &mut collector, client, id, &path, &worker_stop);
+                let _ = done.send(result);
+            })
+            .context("start the local telemetry receiver")?;
+        Some(status)
+    } else {
+        None
+    };
+
+    let source = if capture {
+        "local OTLP"
+    } else {
+        "journal timing"
+    };
+    let hint = run_hint(db, custom_db, id);
+    let start = Instant::now();
+    let _ = writeln!(
+        io::stderr().lock(),
+        "Lens recording #{id} · {} · {source} · {hint}",
+        client.name()
+    );
+    let result = start_child(&mut command, || {
+        let _ = store.recording_heartbeat(id);
+    })
+    .with_context(|| format!("run {}", client.name()));
+    let elapsed = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
+    stop.store(true, Ordering::Release);
+    if status
+        .is_some_and(|status| !matches!(status.recv_timeout(Duration::from_secs(3)), Ok(Ok(()))))
+    {
+        let _ = store.reject_batch(id);
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Lens recording #{id} · receiver stopped before all data could be checked"
+        );
+    }
+    let code = result.as_ref().map_or(1, exit_code);
+    if store
+        .finish_recording(id, elapsed, i64::from(code))
+        .is_err()
+    {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Lens recording #{id} · could not save the final recording status"
+        );
+    }
+    if let Ok(run) = store.recording(id) {
+        let source = if run.received() {
+            "local OTLP received"
+        } else if capture {
+            "no local telemetry received"
+        } else {
+            "journal timing"
+        };
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Lens recording #{id} · {source} · {hint}"
+        );
+    }
+    result.map(|status| exit_code(&status))
+}
+
+fn run_hint(db: &Path, custom_db: bool, id: i64) -> String {
+    if !custom_db {
+        return format!("lens time --run {id}");
+    }
+    let location = if db.is_absolute() {
+        db.to_path_buf()
+    } else {
+        env::current_dir().map_or_else(|_| db.to_path_buf(), |cwd| cwd.join(db))
+    };
+    if let Some(path) = location
+        .to_str()
+        .filter(|path| !path.chars().any(char::is_control))
+    {
+        let escaped = path.replace('\'', "'\\''");
+        format!("lens --db '{escaped}' time --run {id}")
+    } else {
+        format!("lens time --run {id} with the same --db option")
+    }
+}
+
+fn local_claude_signals() -> ClaudeSignals {
+    // A managed account can replace a developer's endpoint. Reuse only
+    // signals already enabled for an explicitly loopback destination.
+    if !env::var("CLAUDE_CODE_ENABLE_TELEMETRY").is_ok_and(|value| value == "1") {
+        return ClaudeSignals::default();
+    }
+    let local = |exporter, endpoint| {
+        env::var(exporter).is_ok_and(|value| value == "otlp")
+            && env::var(endpoint)
+                .or_else(|_| env::var("OTEL_EXPORTER_OTLP_ENDPOINT"))
+                .is_ok_and(|value| loopback_endpoint(&value))
+    };
+    let tracing = [
+        "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA",
+        "ENABLE_ENHANCED_TELEMETRY_BETA",
+    ]
+    .iter()
+    .any(|key| env::var(key).is_ok_and(|value| value == "1"));
+    ClaudeSignals {
+        logs: local("OTEL_LOGS_EXPORTER", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"),
+        traces: tracing && local("OTEL_TRACES_EXPORTER", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"),
+    }
+}
+
+fn loopback_endpoint(value: &str) -> bool {
+    let Some(authority) = value
+        .strip_prefix("http://")
+        .or_else(|| value.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let host = authority.split('/').next().unwrap_or_default();
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+        || host
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|address| address.ip().is_loopback())
+        || host
+            .strip_prefix("localhost:")
+            .is_some_and(|port| port.parse::<u16>().is_ok())
+}
+
+fn configure(
+    command: &mut Command,
+    client: Client,
+    endpoint: &str,
+    [version, harness, kernel]: [Option<&str>; 3],
+    claude: ClaudeSignals,
+) {
+    for (key, _) in env::vars_os() {
+        if key.to_str().is_some_and(|key| key.starts_with("OTEL_")) {
+            command.env_remove(key);
+        }
+    }
+    let attrs = format!(
+        "lens.client={},lens.client.version={},lens.harness.version={},lens.kernel.version={}",
+        client.id(),
+        version.unwrap_or("unknown"),
+        harness.unwrap_or("unknown"),
+        kernel.unwrap_or("unknown"),
+    );
+    let uppercase = env::var_os("NO_PROXY");
+    let lowercase = env::var_os("no_proxy");
+    command
+        .env("OTEL_RESOURCE_ATTRIBUTES", attrs)
+        .env(
+            "NO_PROXY",
+            with_loopback(uppercase.clone().or_else(|| lowercase.clone())),
+        )
+        .env("no_proxy", with_loopback(lowercase.or(uppercase)));
+    match client {
+        Client::Claude => {
+            command
+                .env("ENABLE_BETA_TRACING_DETAILED", "0")
+                .env_remove("BETA_TRACING_ENDPOINT")
+                .env(
+                    "OTEL_LOGS_EXPORTER",
+                    if claude.logs { "otlp" } else { "none" },
+                )
+                .env(
+                    "OTEL_TRACES_EXPORTER",
+                    if claude.traces { "otlp" } else { "none" },
+                )
+                .env("OTEL_METRICS_EXPORTER", "none")
+                .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")
+                .env(
+                    "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+                    format!("{endpoint}logs"),
+                )
+                .env(
+                    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                    format!("{endpoint}traces"),
+                )
+                .env("OTEL_LOGS_EXPORT_INTERVAL", EXPORT_INTERVAL)
+                .env("OTEL_TRACES_EXPORT_INTERVAL", EXPORT_INTERVAL)
+                .env("OTEL_LOG_USER_PROMPTS", "0")
+                .env("OTEL_LOG_ASSISTANT_MESSAGES", "0")
+                .env("OTEL_LOG_TOOL_DETAILS", "0")
+                .env("OTEL_LOG_TOOL_CONTENT", "0")
+                .env("OTEL_LOG_RAW_API_BODIES", "0");
+        }
+        Client::Codex => {
+            // Codex currently includes raw tool arguments even with max_bytes=0.
+            // The only destination configured here is the in-process filter.
+            command.arg("-c").arg(format!(
+                "otel={{exporter={{otlp-http={{endpoint=\"{endpoint}logs\",protocol=\"json\"}}}},\
+                 metrics_exporter=\"none\",trace_exporter=\"none\",log_user_prompt=false,\
+                 log_agent_responses=false,log_guardian_assessments=false,\
+                 log_sse_deltas=false,tool_result={{max_bytes=0}}}}"
+            ));
+        }
+    }
+}
+
+fn with_loopback(existing: Option<OsString>) -> OsString {
+    let mut value = existing.unwrap_or_default();
+    if value == "*" {
+        return value;
+    }
+    if !value.is_empty() {
+        value.push(",");
+    }
+    value.push("127.0.0.1,localhost");
+    value
+}
+
+fn overrides_codex_telemetry(args: &[OsString]) -> bool {
+    let args = args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .map(|arg| arg.to_string_lossy());
+    let mut config_next = false;
+    for arg in args {
+        let config = if config_next {
+            config_next = false;
+            Some(arg.as_ref())
+        } else if matches!(arg.as_ref(), "-c" | "--config") {
+            config_next = true;
+            None
+        } else {
+            arg.strip_prefix("--config=")
+                .or_else(|| arg.strip_prefix("-c="))
+                .or_else(|| arg.strip_prefix("-c"))
+        };
+        if config
+            .and_then(|raw| raw.split_once('='))
+            .is_some_and(|(key, _)| {
+                let top = key.split('.').next().unwrap_or_default().trim();
+                top.trim_matches(['\'', '"']) == "otel"
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn prepare_claude_session(command: &mut Command, args: &[OsString]) -> Option<String> {
+    if let Some(id) = option_value(args, "--session-id", "").and_then(OsStr::to_str) {
+        return native_id(id);
+    }
+
+    let fork = args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--fork-session");
+    if let Some(resume) = option_value(args, "--resume", "-r") {
+        return (!fork).then(|| native_id(resume.to_str()?)).flatten();
+    }
+    if !fresh_claude_session(args) {
+        return None;
+    }
+    let id = Uuid::new_v4().hyphenated().to_string();
+    command.args(["--session-id", &id]);
+    Some(id)
+}
+
+fn codex_resume_id(args: &[OsString]) -> Option<String> {
+    let id = match args {
+        [resume, id, ..] if resume == "resume" => id,
+        [exec, resume, id, ..] if (exec == "exec" || exec == "e") && resume == "resume" => id,
+        _ => return None,
+    };
+    native_id(id.to_str()?)
+}
+
+fn fresh_claude_session(args: &[OsString]) -> bool {
+    let excluded = [
+        "--resume",
+        "--continue",
+        "--from-pr",
+        "--fork-session",
+        "--no-session-persistence",
+        "--bg",
+        "--help",
+        "--version",
+        "-c",
+        "-r",
+        "-h",
+        "-v",
+    ];
+    if args.iter().take_while(|arg| *arg != "--").any(|arg| {
+        arg.to_str()
+            .is_some_and(|arg| excluded.contains(&arg.split('=').next().unwrap_or(arg)))
+    }) {
+        return false;
+    }
+    let subcommands = [
+        "agents",
+        "attach",
+        "auth",
+        "auto-mode",
+        "doctor",
+        "gateway",
+        "help",
+        "import",
+        "install",
+        "kill",
+        "logs",
+        "mcp",
+        "plugin",
+        "plugins",
+        "purge",
+        "respawn",
+        "rm",
+        "setup-token",
+        "stop",
+        "ultrareview",
+        "update",
+        "upgrade",
+    ];
+    !args
+        .first()
+        .and_then(|arg| arg.to_str())
+        .is_some_and(|arg| subcommands.contains(&arg))
+}
+
+fn option_value<'a>(args: &'a [OsString], long: &str, short: &str) -> Option<&'a OsStr> {
+    let mut args = args.iter().take_while(|arg| *arg != "--");
+    while let Some(arg) = args.next() {
+        if arg == long || (!short.is_empty() && arg == short) {
+            return args.next().map(OsString::as_os_str);
+        }
+        let Some(arg) = arg.to_str() else {
+            continue;
+        };
+        if let Some(value) = arg
+            .strip_prefix(long)
+            .and_then(|tail| tail.strip_prefix('='))
+        {
+            return Some(OsStr::new(value));
+        }
+        if !short.is_empty()
+            && let Some(value) = arg.strip_prefix(short)
+        {
+            return Some(OsStr::new(value.trim_start_matches('=')));
+        }
+    }
+    None
+}
+
+fn client_version(client: Client) -> Option<String> {
+    let output = Command::new(client.id()).arg("--version").output().ok()?;
+    let stdout = std::str::from_utf8(&output.stdout).ok()?;
+    stdout.split_whitespace().find_map(|word| {
+        (word.starts_with(|ch: char| ch.is_ascii_digit()) && word.contains('.'))
+            .then(|| identifier(word, 48))
+            .flatten()
+            .map(str::to_owned)
+    })
+}
+
+fn harness_version(path: &Path) -> Option<String> {
+    let mut lines = BufReader::new(File::open(path).ok()?).lines();
+    if lines.next()?.ok()?.trim() != "---" {
+        return None;
+    }
+    for line in lines.take(15).map_while(|line| line.ok()) {
+        if line.trim() == "---" {
+            break;
+        }
+        if let Some(value) = line.strip_prefix("version:") {
+            return identifier(value.trim().trim_matches(['"', '\'']), 48).map(str::to_owned);
+        }
+    }
+    None
+}
+
+fn kernel_version(cwd: &Path) -> Option<String> {
+    for root in cwd.ancestors() {
+        if let Ok(file) = File::open(root.join(".vibe/kernel/VERSION")) {
+            let mut value = String::new();
+            file.take(100).read_to_string(&mut value).ok()?;
+            return identifier(value.trim(), 48).map(str::to_owned);
+        }
+        if root.join(".git").exists() {
+            break;
+        }
+    }
+    None
+}
+
+fn start_child(command: &mut Command, heartbeat: impl Fn()) -> Result<ExitStatus> {
+    let terminal = File::open("/dev/tty").is_ok();
+    let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
+    let mut child = command.spawn()?;
+    let mut last_heartbeat = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        for signal in signals.pending() {
+            // A terminal sends SIGINT to the foreground group, including the
+            // child. macOS can report identical siginfo for a directed SIGINT.
+            // SIGTERM remains the directed stop signal for terminal launches.
+            if signal != SIGINT || !terminal {
+                forward_signal(&child, signal);
+            }
+        }
+        if last_heartbeat.elapsed() >= Duration::from_secs(2) {
+            heartbeat();
+            last_heartbeat = Instant::now();
+        }
+        thread::sleep(CHILD_POLL_INTERVAL);
+    }
+}
+
+fn forward_signal(child: &Child, signal: libc::c_int) {
+    // This PID belongs to the unreaped child of this launch.
+    unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+}
+
+fn exit_code(status: &ExitStatus) -> u8 {
+    status
+        .code()
+        .or_else(|| status.signal().map(|signal| 128 + signal))
+        .and_then(|code| u8::try_from(code).ok())
+        .unwrap_or(1)
+}
+
+fn receive(
+    server: &Server,
+    index: &mut Store,
+    client: Client,
+    id: i64,
+    path: &str,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let mut stopping = None;
+    let logs = format!("{path}{}", Signal::Logs.path());
+    let traces = format!("{path}{}", Signal::Traces.path());
+    loop {
+        if stop.load(Ordering::Acquire) {
+            let stopping = stopping.get_or_insert_with(Instant::now);
+            if stopping.elapsed() >= Duration::from_millis(450) {
+                return Ok(());
+            }
+        }
+        if let Some(mut request) = server.recv_timeout(CHECK_INTERVAL)? {
+            let signal = match request.url() {
+                url if url == logs => Some(Signal::Logs),
+                url if url == traces && client == Client::Claude => Some(Signal::Traces),
+                _ => None,
+            };
+            let code = match signal {
+                Some(signal) if request.method() == &Method::Post => {
+                    receive_batch(index, client, id, signal, &mut request)
+                }
+                Some(_) => 405,
+                None => 404,
+            };
+            let _ = request.respond(
+                Response::from_string("{}")
+                    .with_status_code(code)
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap()),
+            );
+        }
+    }
+}
+
+fn receive_batch(
+    index: &mut Store,
+    client: Client,
+    id: i64,
+    signal: Signal,
+    request: &mut Request,
+) -> u16 {
+    let batch = read_body(request).and_then(|body| decode(&body, client, signal));
+    match batch {
+        Ok(batch) => match index.save_batch(id, signal, batch) {
+            Ok(()) => 200,
+            Err(_) => {
+                let _ = index.reject_batch(id);
+                503
+            }
+        },
+        Err(_) => {
+            let _ = index.reject_batch(id);
+            400
+        }
+    }
+}
+
+fn read_body(request: &mut Request) -> Result<Vec<u8>> {
+    let compressed = request
+        .headers()
+        .iter()
+        .find(|header| header.field.equiv("Content-Encoding"))
+        .map(|header| header.value.as_str());
+    let compressed = match compressed {
+        None | Some("identity") => false,
+        Some("gzip") => true,
+        _ => anyhow::bail!("unsupported OTLP content encoding"),
+    };
+    ensure!(
+        request.body_length().is_none_or(|len| len <= MAX_BATCH),
+        "OTLP batch exceeds the size limit"
+    );
+    let reader = request.as_reader().take((MAX_BATCH + 1) as u64);
+    let mut bytes = Vec::new();
+    if compressed {
+        GzDecoder::new(reader)
+            .take((MAX_BATCH + 1) as u64)
+            .read_to_end(&mut bytes)?;
+    } else {
+        let mut reader = reader;
+        reader.read_to_end(&mut bytes)?;
+    }
+    ensure!(
+        bytes.len() <= MAX_BATCH,
+        "OTLP batch exceeds the size limit"
+    );
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_resume_targets_skip_forks_and_literals() {
+        let id = "8447e7ae-7ac8-4407-b131-849ec2f883d3";
+        let resolve = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(OsString::from).collect();
+            prepare_claude_session(&mut Command::new("claude"), &args)
+        };
+        assert_eq!(resolve(&["--resume", id]).as_deref(), Some(id));
+        assert_eq!(resolve(&["--resume", id, "--fork-session"]), None);
+        assert_ne!(resolve(&["--", "--resume", id]).as_deref(), Some(id));
+        assert_eq!(resolve(&["--resume"]), None);
+        assert_eq!(resolve(&["auth", "status"]), None);
+        assert!(resolve(&["--model", "opus", "--effort", "low"]).is_some());
+        assert!(resolve(&["-p", "Run a control."]).is_some());
+        let codex =
+            |args: &[&str]| codex_resume_id(&args.iter().map(OsString::from).collect::<Vec<_>>());
+        assert_eq!(codex(&["resume", id]).as_deref(), Some(id));
+        assert_eq!(codex(&["exec", "resume", id]).as_deref(), Some(id));
+        assert_eq!(codex(&["--", "resume", id]), None);
+    }
+
+    #[test]
+    fn recognized_claude_endpoints_are_loopback_addresses() {
+        assert!(loopback_endpoint("http://127.0.0.1:4318/v1/logs"));
+        assert!(loopback_endpoint("http://[::1]:4318"));
+        assert!(!loopback_endpoint("http://localhost.example:4318"));
+        assert!(!loopback_endpoint(
+            "http://localhost:4318@telemetry.example"
+        ));
+    }
+
+    #[test]
+    fn local_routing_preserves_proxy_wildcards_and_rejects_joined_overrides() {
+        assert_eq!(with_loopback(Some("*".into())), "*");
+        assert_eq!(
+            with_loopback(Some(".example".into())),
+            ".example,127.0.0.1,localhost"
+        );
+        assert!(overrides_codex_telemetry(&[
+            "-c=otel.exporter='none'".into()
+        ]));
+        assert!(overrides_codex_telemetry(&[
+            "--config=otel.exporter='none'".into()
+        ]));
+        assert!(!overrides_codex_telemetry(&[
+            "-c=model='gpt-6.2-sol'".into()
+        ]));
+    }
+}

@@ -131,29 +131,34 @@ const SESSION_COLUMNS: &str = "
     coalesce(sum(CASE WHEN r.cached IS NOT NULL THEN r.input END), 0),
     (SELECT count(*) FROM compactions c WHERE c.session = s.key), max(r.at)";
 
+pub(crate) fn open_local(path: &Path) -> Result<Connection> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .with_context(|| format!("create index directory {}", parent.display()))?;
+    }
+    // Seed the file with private permissions before SQLite opens it.
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("open index {}", path.display()))?;
+    let db = Connection::open(path)?;
+    db.busy_timeout(Duration::from_secs(30))?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    Ok(db)
+}
+
 impl Index {
     pub fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)
-                .with_context(|| format!("create index directory {}", parent.display()))?;
-        }
-        // Seed the file with private permissions before SQLite opens it.
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path)
-            .with_context(|| format!("open index {}", path.display()))?;
-        let mut db = Connection::open(path)?;
-        db.busy_timeout(Duration::from_secs(30))?;
-        db.pragma_update(None, "foreign_keys", true)?;
+        let mut db = open_local(path)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         match tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? {
             0 => tx.execute_batch(SCHEMA)?,
@@ -163,6 +168,13 @@ impl Index {
         tx.execute_batch(STARTUP_SCHEMA)?;
         tx.commit()?;
         Ok(Self { db })
+    }
+
+    pub(crate) fn path(&self) -> Result<&Path> {
+        self.db
+            .path()
+            .map(Path::new)
+            .context("index has no backing file")
     }
 
     pub fn save_baseline(&self, snapshot: &Snapshot) -> Result<i64> {
@@ -285,6 +297,38 @@ impl Index {
         let mut stmt = self.db.prepare("SELECT key FROM sessions")?;
         let rows = stmt.query_map([], |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn refresh_session(&mut self, key: &str) -> Result<()> {
+        let Some(prior) = checkpoint(&self.db, key)? else {
+            return Ok(());
+        };
+        let path = PathBuf::from(&prior.path);
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            return Ok(());
+        };
+        let stamp = FileStamp::from_meta(&metadata);
+        if stamp == prior.stamp || !metadata.is_file() || !stamp.same_file(prior.stamp) {
+            return Ok(());
+        }
+        let Some((client, _)) = key.split_once(':') else {
+            return Ok(());
+        };
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = checkpoint(&tx, key)?;
+        if let Some(existing) = existing.filter(|current| current.stamp == prior.stamp) {
+            let journal = Journal {
+                client: Client::from_id(client),
+                path,
+                key: key.to_owned(),
+                stamp,
+            };
+            import(&tx, &journal, Some(existing))?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn timeline(&self, id: &str) -> Result<(Session, Vec<Request>, Vec<i64>)> {

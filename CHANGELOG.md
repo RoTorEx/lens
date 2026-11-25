@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+- Record local native OpenTelemetry from subscription agent launches with
+  `lens record codex` and `lens record claude`.
+- Open Time from Sessions or Context to inspect permission activity, tool
+  latency, failures and capture coverage. Show journal timing when local
+  native events are unavailable.
+- Inspect live and completed recordings with `lens time` and
+  `lens time --run`. Keep exact session links and launch provenance.
+
 ## [0.1.1] - 2026-11-25
 
 - Inspect startup context in session details and browse and compare saved

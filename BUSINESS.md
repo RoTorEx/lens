@@ -11,6 +11,8 @@ Its first milestone implements [VPM-52](https://linear.app/posaas-labs/issue/VPM
 1. Browse local sessions in the terminal and select one to see its request timeline.
 2. Identify the project, request and tool result associated with a jump.
 3. Compare a later session after changing the workflow.
+4. Record a normal subscription session and inspect its timing, permission
+   activity, slow tools and observed failures.
 
 A session ID identifies a whole client journal. A numbered request is a distinct
 usage sample in that journal. The session detail shows the latest logged model,
@@ -64,12 +66,32 @@ Stage 0 is local journal analysis for Claude Code and Codex. Stage 1 measures
 the first request and compares saved startup baselines across harness versions.
 Stage 1a uses the recorded requests to browse context snapshots and their
 associated actions inside each session.
-Approval timing belongs to a separate stage. The optional local proxy is a
+Stage 2 adds opt-in native telemetry and a timing view for the operator's
+subscription sessions ([VPM-54](https://linear.app/posaas-labs/issue/VPM-54/stage-2a-collect-native-opentelemetry-from-coding-agents-into-vibe)).
+The optional local proxy is a
 [Stage 3 investigation](https://linear.app/posaas-labs/issue/VPM-56/stage-3-decide-whether-an-always-on-decomposing-proxy-is-worth-running)
-scoped to Claude Code and Codex. The current CLI reads client journals. For
+scoped to Claude Code and Codex. The current CLI reads client journals and
+receives native OTLP for instrumented launches. For
 the proxy investigation, verify that requests sent through the proxy preserve
 the client's subscription authentication and streaming and count toward the
 same plan. Compare the captured usage totals with the same session's journal.
+
+## Session timing
+
+- An opt-in launch uses the installed client's authentication, permissions and
+  terminal. The ephemeral Lens receiver listens on loopback and persists
+  metadata in a private local SQLite file. Receiver filtering discards prompt
+  and tool text, raw arguments, account identity and raw errors.
+- A launch may include more than one native session. An exact native ID links
+  events to a journal. Resumed sessions keep the provenance of each launch.
+  The index can be refreshed independently of telemetry capture.
+- Sources and gaps are visible. A missing signal leaves the relevant measure
+  unavailable. A journal call-to-result interval can include waiting as well
+  as tool execution. Only verified permission wait spans contribute to
+  measured waiting, and parallel wait spans are merged before totaling.
+- Each launch carries client, installed harness and project kernel versions
+  when available. Managed exporter restrictions remain in effect. Harness
+  enforcement and shared hook changes are owned by VPM-55.
 
 ## Context history
 

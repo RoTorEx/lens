@@ -2,6 +2,7 @@ mod context;
 mod list;
 mod reader;
 pub mod startup;
+mod time;
 
 use std::collections::HashMap;
 use std::io;
@@ -27,6 +28,7 @@ use crate::detail;
 use crate::index::{Index, Overview};
 use crate::label;
 use crate::startup::{Baseline, baseline_link};
+use crate::telemetry;
 use list::Entry;
 use reader::Reader;
 
@@ -50,6 +52,16 @@ struct Loaded {
     key: String,
     rows: Vec<reader::Row>,
     context: Option<context::Browser>,
+}
+
+enum Job {
+    Details(String),
+    Time(String),
+}
+
+enum LoadedView {
+    Details(Box<Loaded>),
+    Time(String, Result<telemetry::Report>),
 }
 
 struct App {
@@ -104,7 +116,7 @@ impl App {
         self.entries.get(self.cursor?)
     }
 
-    fn select(&mut self, cursor: usize, jobs: &Sender<String>) {
+    fn select(&mut self, cursor: usize, jobs: &Sender<Job>) {
         let Some(entry) = self.entries.get(cursor) else {
             return;
         };
@@ -114,7 +126,7 @@ impl App {
         self.cursor = Some(cursor);
         self.reader.reset();
         self.context = None;
-        self.loading = jobs.send(entry.session.key.clone()).is_ok();
+        self.loading = jobs.send(Job::Details(entry.session.key.clone())).is_ok();
         let loading = if self.loading {
             "Loading request details…"
         } else {
@@ -123,7 +135,7 @@ impl App {
         self.set_details(vec![Line::styled(loading, MUTED).into()]);
     }
 
-    fn move_selection(&mut self, distance: isize, jobs: &Sender<String>) {
+    fn move_selection(&mut self, distance: isize, jobs: &Sender<Job>) {
         let last = self.entries.len().saturating_sub(1);
         let cursor = self
             .cursor
@@ -155,7 +167,7 @@ impl App {
         false
     }
 
-    fn mouse(&mut self, mouse: MouseEvent, jobs: &Sender<String>) -> bool {
+    fn mouse(&mut self, mouse: MouseEvent, jobs: &Sender<Job>) -> bool {
         let distance = match mouse.kind {
             MouseEventKind::ScrollUp => -3,
             MouseEventKind::ScrollDown => 3,
@@ -173,7 +185,7 @@ impl App {
         false
     }
 
-    fn key(&mut self, key: KeyEvent, jobs: &Sender<String>) -> bool {
+    fn key(&mut self, key: KeyEvent, jobs: &Sender<Job>) -> bool {
         if key.kind == KeyEventKind::Release {
             return false;
         }
@@ -264,15 +276,35 @@ pub fn run(
 }
 
 fn load_details(
-    index: Index,
-    work: Receiver<String>,
-    ready: Sender<Loaded>,
+    mut index: Index,
+    work: Receiver<Job>,
+    ready: Sender<LoadedView>,
     codex_instructions: Option<&str>,
     baselines: &[Baseline],
 ) {
-    while let Ok(first) = work.recv() {
-        // Collapse queued selections to the most recent one during rapid navigation.
-        let key = work.try_iter().last().unwrap_or(first);
+    let mut pending = None;
+    while let Some(mut next) = pending.take().or_else(|| work.recv().ok()) {
+        // Collapse consecutive moves, but keep a timing request separate from
+        // a selection that is still loading behind the timing overlay.
+        while let Ok(job) = work.try_recv() {
+            if std::mem::discriminant(&job) != std::mem::discriminant(&next) {
+                pending = Some(job);
+                break;
+            }
+            next = job;
+        }
+        let key = match next {
+            Job::Details(key) => key,
+            Job::Time(key) => {
+                let report = index
+                    .refresh_session(&key)
+                    .and_then(|()| telemetry::session_report(&index, &key));
+                if ready.send(LoadedView::Time(key, report)).is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
         let (rows, context) = match index.timeline(&key) {
             Ok((session, requests, compactions)) => {
                 let tools = detail::collect(&session, &requests, &compactions).ok();
@@ -304,7 +336,10 @@ fn load_details(
                 None,
             ),
         };
-        if ready.send(Loaded { key, rows, context }).is_err() {
+        if ready
+            .send(LoadedView::Details(Box::new(Loaded { key, rows, context })))
+            .is_err()
+        {
             break;
         }
     }
@@ -313,14 +348,15 @@ fn load_details(
 fn event_loop(
     terminal: &mut DefaultTerminal,
     app: &mut App,
-    jobs: &Sender<String>,
-    results: &Receiver<Loaded>,
+    jobs: &Sender<Job>,
+    results: &Receiver<LoadedView>,
     baselines: &mut startup::Browser,
 ) -> Result<()> {
     let mut draw = true;
     let mut last_second = None;
     let mut show_startup = false;
     let mut show_context = false;
+    let mut timing: Option<time::View> = None;
     let mut open_startup_on_load = false;
     loop {
         let now = Utc::now().timestamp_millis();
@@ -330,6 +366,16 @@ fn event_loop(
             draw = true;
         }
         for loaded in results.try_iter() {
+            let loaded = match loaded {
+                LoadedView::Details(loaded) => *loaded,
+                LoadedView::Time(key, report) => {
+                    if let Some(view) = timing.as_mut().filter(|view| view.key == key) {
+                        view.update(report);
+                        draw = true;
+                    }
+                    continue;
+                }
+            };
             if !app.receive(loaded) {
                 continue;
             }
@@ -345,7 +391,9 @@ fn event_loop(
         }
         if draw {
             terminal.draw(|frame| {
-                if show_startup {
+                if let Some(view) = timing.as_mut() {
+                    view.render(frame);
+                } else if show_startup {
                     baselines.render(
                         frame,
                         Some(if show_context { "Context" } else { "Sessions" }),
@@ -359,7 +407,30 @@ fn event_loop(
             draw = false;
         }
         if event::poll(Duration::from_millis(50))? {
-            match event::read()? {
+            let event = event::read()?;
+            if let Some(view) = timing.as_mut() {
+                match view.event(event) {
+                    time::Action::Stay => {}
+                    time::Action::Back => timing = None,
+                    time::Action::Quit => return Ok(()),
+                    time::Action::Refresh => request_time(view, jobs),
+                }
+                draw = true;
+                continue;
+            }
+            match event {
+                Event::Key(key)
+                    if !show_startup
+                        && key.kind != KeyEventKind::Release
+                        && matches!(key.code, KeyCode::Char('t' | 'е')) =>
+                {
+                    if let Some(entry) = app.selected() {
+                        let mut view = time::View::new(entry.session.key.clone());
+                        request_time(&mut view, jobs);
+                        timing = Some(view);
+                        draw = true;
+                    }
+                }
                 Event::Key(key)
                     if key.kind != KeyEventKind::Release
                         && matches!(key.code, KeyCode::Char('b' | 'и')) =>
@@ -437,6 +508,13 @@ fn event_loop(
                 _ => {}
             }
         }
+    }
+}
+
+fn request_time(view: &mut time::View, jobs: &Sender<Job>) {
+    view.pending = jobs.send(Job::Time(view.key.clone())).is_ok();
+    if !view.pending {
+        view.update(Err(anyhow::anyhow!("details worker stopped")));
     }
 }
 
@@ -526,9 +604,9 @@ fn render(frame: &mut Frame<'_>, app: &mut App, now: i64) {
         "Sessions"
     };
     let keys = if area.width >= 85 {
-        format!("{focused} · ↑↓ move · Enter context · Tab focus · s startup · b baselines · q")
+        format!("{focused} · ↑↓ · Enter context · t time · Tab focus · s startup · b baselines · q")
     } else {
-        format!("{focused} · ↑↓ move · Enter context")
+        "↑↓ move · Enter context · t time".into()
     };
     let mut lines = vec![Line::styled(keys, TEXT)];
     if !app.notice.is_empty() {
@@ -606,8 +684,8 @@ mod tests {
         let (jobs, work) = mpsc::channel();
         app.select(0, &jobs);
         app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &jobs);
-        assert_eq!(work.try_recv().unwrap(), "codex:00123456");
-        assert_eq!(work.try_recv().unwrap(), "codex:00987654");
+        assert!(matches!(work.try_recv().unwrap(), Job::Details(key) if key == "codex:00123456"));
+        assert!(matches!(work.try_recv().unwrap(), Job::Details(key) if key == "codex:00987654"));
         assert!(!app.receive(Loaded {
             key: "codex:00123456".into(),
             rows: vec![Line::raw("stale timeline").into()],

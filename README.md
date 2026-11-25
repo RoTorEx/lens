@@ -1,7 +1,7 @@
 # Lens
 
-Lens is a local Rust CLI for finding expensive Claude Code and Codex sessions and
-seeing which tool results appeared before their context grew.
+Lens is a local Rust CLI for inspecting context growth and timing in Claude Code
+and Codex sessions.
 
     lens
     lens list --since 30d --client codex
@@ -47,6 +47,62 @@ calls issued by the selected request. Its size estimates count visible journal
 text. Entries with missing text or an unavailable result link show their
 recorded status. Select a compaction to compare the nearest recorded inputs
 in the segments on either side.
+
+## Session timing
+
+Start the installed agent through Lens in the project directory. Use its usual
+subscription sign-in. The client sends model requests directly to its provider
+and retains its terminal, permissions, and exit status.
+
+    lens record codex
+    lens record claude
+    lens record codex -- resume <session-id>
+    lens record codex -- exec --sandbox read-only "Summarize the README"
+    lens time
+    lens time --run <recording-number>
+    lens time <session-id>
+
+In another terminal, run `lens`, select a session, and press `t` from Sessions
+or Context. Use `r` to refresh its timing, `o` for the native timeline, and
+`j` for the journal timeline. Press Esc to return. The run
+number printed by `lens record` works even while the session journal is
+unavailable.
+
+- **Operator** shows decisions the client attributes to a user, measured
+  permission wait when exported, and calls to the client's question tool.
+  Native logs provide decisions. Claude Code wait spans provide duration when
+  the configured exporter reaches Lens. In headless Claude runs, the client
+  can attribute a rule match to an earlier user decision. Question-tool
+  counts cover explicit calls to that tool.
+- **Timing** shows the launch wall time, longest observed tool timing, and
+  observed failures. Launch wall time includes startup, idle time, and
+  shutdown. A launch can cover multiple session IDs.
+- **Timeline** shows native events, recorded intervals, and journal compactions
+  in their respective source timelines. Counts from different sources can
+  refer to the same action.
+  On wide terminals, points mark event timestamps and bars mark recorded pairs
+  of timestamps. Journal fallback shows the gap between a tool call and its
+  result. This gap can include permission, queue, and execution time.
+
+Lens opens an ephemeral OTLP/HTTP receiver on this machine during each measured
+launch. It stores allowlisted event metadata, timing, native session IDs, and
+client, harness, and project kernel versions in `index.sqlite3.time` next to the
+journal index. A `--db` override uses the corresponding sibling file. The
+receiver stores neither raw OTLP batches nor prompt text, arguments, results,
+and error messages. Codex may emit tool arguments on the loopback connection.
+Lens filters them before writing data.
+
+The installed client's managed settings can determine its own export routing.
+Claude recording defaults to launch timing and the native journal. Lens
+accepts Claude OTLP signals already enabled for a loopback endpoint in the
+launch environment. Configure these with the client's supported OTLP settings.
+A fresh Claude session is linked through a generated native session ID.
+An explicit `--session-id` or `--resume` with a full UUID also links the
+launch. Codex's `resume <uuid>` and `exec resume <uuid>` forms with the
+subcommand first also supply an exact link. Forks and interactive resume
+pickers use exact links from native events when available.
+In a terminal, Ctrl+C goes to the native agent. Automation can stop a
+recording process by sending SIGTERM.
 
 ## Session details
 

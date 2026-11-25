@@ -1,0 +1,227 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use super::otlp::{Batch, Signal};
+use super::{Event, Run, now};
+use crate::index::open_local;
+use crate::journal::Client;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS time_runs (
+    id INTEGER PRIMARY KEY,
+    client TEXT NOT NULL CHECK (client IN ('codex', 'claude')),
+    version TEXT,
+    harness TEXT,
+    kernel TEXT,
+    native_session TEXT,
+    started INTEGER NOT NULL,
+    heartbeat INTEGER NOT NULL,
+    elapsed INTEGER,
+    exit_code INTEGER,
+    capture INTEGER NOT NULL,
+    logs INTEGER NOT NULL DEFAULT 0,
+    spans INTEGER NOT NULL DEFAULT 0,
+    rejected INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS time_run_session ON time_runs (client, native_session);
+CREATE TABLE IF NOT EXISTS time_events (
+    run INTEGER NOT NULL REFERENCES time_runs(id) ON DELETE CASCADE,
+    session TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    event TEXT NOT NULL,
+    PRIMARY KEY (run, fingerprint)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS time_event_session ON time_events (session, run, at);";
+
+const RUN_COLUMNS: &str = "r.id, r.client, r.version, r.harness, r.kernel, r.started,
+    r.heartbeat, r.elapsed, r.exit_code, r.capture, r.logs, r.spans, r.rejected,
+    (SELECT count(*) FROM (
+        SELECT session FROM time_events WHERE run = r.id
+        UNION SELECT r.native_session WHERE r.native_session IS NOT NULL
+    )), (SELECT count(*) FROM time_events WHERE run = r.id)";
+
+pub(super) struct Store {
+    db: Connection,
+}
+
+impl Store {
+    pub(super) fn open(index_path: &Path) -> Result<Self> {
+        // Journal refresh takes a write lock while reading new records. Keep
+        // capture on a different database so opening Lens cannot stall OTLP.
+        let mut path = index_path.as_os_str().to_owned();
+        path.push(".time");
+        let db = open_local(&PathBuf::from(path))?;
+        db.busy_timeout(Duration::from_secs(2))?;
+        db.execute_batch(SCHEMA)?;
+        Ok(Self { db })
+    }
+
+    pub(super) fn snapshot(&self) -> Result<rusqlite::Transaction<'_>> {
+        Ok(self.db.unchecked_transaction()?)
+    }
+
+    pub(super) fn start_recording(
+        &self,
+        client: Client,
+        version: Option<&str>,
+        harness: Option<&str>,
+        kernel: Option<&str>,
+        native_session: Option<&str>,
+        capture: bool,
+    ) -> Result<i64> {
+        self.db.execute(
+            "INSERT INTO time_runs (client, version, harness, kernel, native_session, capture, started, heartbeat)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![client.id(), version, harness, kernel, native_session, capture, now()],
+        )?;
+        Ok(self.db.last_insert_rowid())
+    }
+
+    pub(super) fn recording_heartbeat(&self, id: i64) -> Result<()> {
+        self.db.execute(
+            "UPDATE time_runs SET heartbeat = ?2 WHERE id = ?1 AND elapsed IS NULL",
+            params![id, now()],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn finish_recording(&self, id: i64, elapsed: i64, exit_code: i64) -> Result<()> {
+        self.db.execute(
+            "UPDATE time_runs SET elapsed = ?2, exit_code = ?3 WHERE id = ?1",
+            params![id, elapsed, exit_code],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn reject_batch(&self, id: i64) -> Result<()> {
+        self.db.execute(
+            "UPDATE time_runs SET rejected = rejected + 1 WHERE id = ?1",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn save_batch(&mut self, id: i64, signal: Signal, batch: Batch) -> Result<()> {
+        let tx = self.db.transaction()?;
+        {
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO time_events (run, session, fingerprint, at, event)
+                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
+            )?;
+            for (fingerprint, event) in batch.events {
+                let json = serde_json::to_string(&event)?;
+                insert.execute(params![id, event.session, fingerprint, event.at, json])?;
+            }
+        }
+        let field = match signal {
+            Signal::Logs => "logs",
+            Signal::Traces => "spans",
+        };
+        tx.execute(
+            &format!("UPDATE time_runs SET {field} = 1 WHERE id = ?1"),
+            [id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn recent_recordings(&self) -> Result<Vec<Run>> {
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT {RUN_COLUMNS} FROM time_runs r ORDER BY r.id DESC LIMIT 30"
+        ))?;
+        let rows = stmt.query_map([], read_run)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(super) fn recording(&self, id: i64) -> Result<Run> {
+        self.db
+            .query_row(
+                &format!("SELECT {RUN_COLUMNS} FROM time_runs r WHERE r.id = ?1"),
+                [id],
+                read_run,
+            )
+            .optional()?
+            .with_context(|| format!("recording #{id} was not found"))
+    }
+
+    pub(super) fn session_recordings(&self, client: Client, session: &str) -> Result<Vec<Run>> {
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT {RUN_COLUMNS} FROM time_runs r
+             WHERE r.client = ?1 AND (
+                r.native_session = ?2 OR r.id IN (SELECT run FROM time_events WHERE session = ?2)
+             )
+             ORDER BY r.id"
+        ))?;
+        let rows = stmt.query_map(params![client.id(), session], read_run)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(super) fn recording_sessions(&self, id: i64) -> Result<Vec<String>> {
+        let mut stmt = self.db.prepare(
+            "SELECT session FROM time_events WHERE run = ?1
+             UNION SELECT native_session FROM time_runs WHERE id = ?1 AND native_session IS NOT NULL
+             ORDER BY 1",
+        )?;
+        let rows = stmt.query_map([id], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(super) fn session_recording_events(
+        &self,
+        client: Client,
+        session: &str,
+    ) -> Result<Vec<Event>> {
+        let mut stmt = self.db.prepare(
+            "SELECT e.run, e.event FROM time_events e JOIN time_runs r ON r.id = e.run
+             WHERE e.session = ?1 AND r.client = ?2 ORDER BY e.at, e.run, e.fingerprint",
+        )?;
+        let json = stmt.query_map(params![session, client.id()], read_stored)?;
+        read_events(json)
+    }
+
+    pub(super) fn recording_events(&self, id: i64) -> Result<Vec<Event>> {
+        let mut stmt = self.db.prepare(
+            "SELECT run, event FROM time_events WHERE run = ?1 ORDER BY at, fingerprint",
+        )?;
+        let json = stmt.query_map([id], read_stored)?;
+        read_events(json)
+    }
+}
+
+fn read_stored(row: &Row<'_>) -> rusqlite::Result<(i64, String)> {
+    Ok((row.get(0)?, row.get(1)?))
+}
+
+fn read_events(rows: impl Iterator<Item = rusqlite::Result<(i64, String)>>) -> Result<Vec<Event>> {
+    rows.map(|item| {
+        let (run, json) = item?;
+        let mut event: Event = serde_json::from_str(&json)?;
+        event.recording = Some(run);
+        Ok(event)
+    })
+    .collect()
+}
+
+fn read_run(row: &Row<'_>) -> rusqlite::Result<Run> {
+    Ok(Run {
+        id: row.get(0)?,
+        client: Client::from_id(row.get_ref(1)?.as_str()?),
+        version: row.get(2)?,
+        harness: row.get(3)?,
+        kernel: row.get(4)?,
+        started: row.get(5)?,
+        heartbeat: row.get(6)?,
+        elapsed: row.get(7)?,
+        exit_code: row.get(8)?,
+        capture: row.get(9)?,
+        logs: row.get(10)?,
+        spans: row.get(11)?,
+        rejected: row.get(12)?,
+        sessions: row.get(13)?,
+        events: row.get(14)?,
+    })
+}

@@ -132,10 +132,60 @@ struct ClaudeTool<'a> {
     id: Option<&'a str>,
     tool_use_id: Option<&'a str>,
     name: Option<&'a str>,
+    #[serde(rename = "is_error")]
+    failed: Option<bool>,
     #[serde(borrow)]
     input: Option<&'a RawValue>,
     #[serde(borrow)]
     content: Option<&'a RawValue>,
+}
+
+pub(crate) enum ToolMark<'a> {
+    Call(&'a str, &'a str),
+    Result(&'a str, Option<bool>),
+}
+
+pub(crate) fn timing_marks<'a>(client: Client, frame: &Frame<'a>) -> Vec<ToolMark<'a>> {
+    match client {
+        Client::Codex if frame.kind == "response_item" => {
+            let Some(tool) = frame
+                .payload
+                .and_then(|raw| serde_json::from_str::<CodexTool<'_>>(raw.get()).ok())
+            else {
+                return Vec::new();
+            };
+            match tool.kind {
+                "function_call" | "custom_tool_call" | "mcp_tool_call" => tool
+                    .call_id
+                    .or(tool.id)
+                    .zip(tool.name)
+                    .map(|(id, name)| ToolMark::Call(id, name)),
+                "function_call_output" | "custom_tool_call_output" | "mcp_tool_call_output" => {
+                    tool.call_id.map(|id| ToolMark::Result(id, None))
+                }
+                _ => None,
+            }
+            .into_iter()
+            .collect()
+        }
+        Client::Claude if matches!(frame.kind, "user" | "assistant") => {
+            let blocks = frame
+                .message
+                .and_then(|raw| serde_json::from_str::<ClaudeBlocks<'_>>(raw.get()).ok())
+                .and_then(|message| message.content)
+                .and_then(|raw| serde_json::from_str::<Vec<ClaudeTool<'_>>>(raw.get()).ok());
+            blocks
+                .into_iter()
+                .flatten()
+                .filter_map(|tool| match tool.kind {
+                    "tool_use" => Some(ToolMark::Call(tool.id?, tool.name?)),
+                    "tool_result" => Some(ToolMark::Result(tool.tool_use_id?, tool.failed)),
+                    _ => None,
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 struct Collector<'a> {

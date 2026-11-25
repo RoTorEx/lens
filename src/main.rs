@@ -2,11 +2,13 @@ mod detail;
 mod index;
 mod journal;
 mod startup;
+mod telemetry;
 mod titles;
 mod tui;
 mod update;
 
 use std::env;
+use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, BufWriter, ErrorKind, IsTerminal, Write};
 use std::path::PathBuf;
@@ -53,6 +55,22 @@ enum Command {
     Startup {
         #[command(subcommand)]
         command: Option<startup::Command>,
+    },
+    /// Launch a native coding agent with local OpenTelemetry recording.
+    Record {
+        #[arg(value_enum)]
+        client: Client,
+        /// Arguments passed to the native agent after --.
+        #[arg(last = true, value_name = "AGENT_ARG")]
+        args: Vec<OsString>,
+    },
+    /// Inspect timing for a session or list recent Lens recordings.
+    Time {
+        /// Session ID from Lens or the native journal.
+        id: Option<String>,
+        /// Inspect a recording even when no session journal is available.
+        #[arg(long, conflicts_with = "id", value_name = "RUN", value_parser = clap::value_parser!(i64).range(1..))]
+        run: Option<i64>,
     },
     /// Print the installed Lens version.
     Version,
@@ -112,7 +130,7 @@ fn parse_days(value: &str) -> Result<TimeDelta, String> {
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
     match run(cli) {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(code) => std::process::ExitCode::from(code),
         Err(error)
             if error
                 .downcast_ref::<io::Error>()
@@ -127,7 +145,7 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn run(cli: Cli) -> Result<u8> {
     ensure!(
         cli.command.is_none()
             || !(cli.no_group
@@ -140,23 +158,36 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Some(Command::Version) => {
             writeln!(io::stdout().lock(), "lens {}", env!("CARGO_PKG_VERSION"))?;
-            return Ok(());
+            return Ok(0);
         }
-        Some(Command::Update { force }) => return update::run(force),
+        Some(Command::Update { force }) => return update::run(force).map(|()| 0),
         _ => {}
     }
     let home = env_path("HOME").context("HOME is required to locate the journal directories")?;
     let claude = env_path("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude"));
     let codex = env_path("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
+    let custom_db = cli.db.is_some();
     let db = cli
         .db
         .unwrap_or_else(|| home.join(".toolbelt/lens/index.sqlite3"));
+    if let Some(Command::Record { client, args }) = cli.command {
+        let config_dir = if client == Client::Claude {
+            &claude
+        } else {
+            &codex
+        };
+        return telemetry::record::launch(&db, custom_db, client, args, config_dir);
+    }
+    if let Some(Command::Time { id: None, run }) = cli.command {
+        telemetry::show_run(io::stdout().lock(), &db, run)?;
+        return Ok(0);
+    }
     let mut index = Index::open(&db)?;
     let interactive = io::stdin().is_terminal()
         && io::stdout().is_terminal()
         && env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb"));
     if let Some(Command::Startup { command }) = cli.command {
-        return startup::run(command, &mut index, &claude, &codex, interactive);
+        return startup::run(command, &mut index, &claude, &codex, interactive).map(|()| 0);
     }
     let sources = Discovery::read(&claude, &codex);
     let refresh = index.refresh(&sources)?;
@@ -168,7 +199,7 @@ fn run(cli: Cli) -> Result<()> {
         let keys = index.session_keys()?;
         let titles = titles::read(&codex, &report.sessions);
         let instructions = startup::core_instructions(&codex, Client::Codex);
-        return tui::run(
+        tui::run(
             index,
             report,
             refresh.unreadable,
@@ -176,7 +207,8 @@ fn run(cli: Cli) -> Result<()> {
             keys,
             titles,
             instructions,
-        );
+        )?;
+        return Ok(0);
     }
     if sources.roots_found == 0 {
         writeln!(
@@ -206,11 +238,19 @@ fn run(cli: Cli) -> Result<()> {
             let (session, requests, compactions) = index.timeline(&id)?;
             detail::show(&mut out, &session, &requests, &compactions)?;
         }
-        Command::Version | Command::Update { .. } | Command::Startup { .. } => {
+        Command::Time { id: Some(id), .. } => {
+            telemetry::show_session(&mut out, &index, &id)?;
+        }
+        Command::Version
+        | Command::Update { .. }
+        | Command::Startup { .. }
+        | Command::Record { .. }
+        | Command::Time { id: None, .. } => {
             unreachable!("handled before opening the index")
         }
     }
-    Ok(out.flush()?)
+    out.flush()?;
+    Ok(0)
 }
 
 fn env_path(key: &str) -> Option<PathBuf> {

@@ -13,6 +13,8 @@ use crate::index::{Request, Session};
 use crate::{cache_share, grouped, label, local, number, signed, span};
 
 pub enum Row {
+    TimeActivity(crate::telemetry::Activity),
+    TimeFact(&'static str, String),
     Section(&'static str),
     Line(Line<'static>),
     ToolResult { prefix: String, description: String },
@@ -34,6 +36,10 @@ pub struct RequestRow {
 impl Row {
     fn lines(&self, width: u16) -> [Option<Line<'static>>; 2] {
         match self {
+            Self::TimeActivity(mark) => [Some(super::time::activity_line(mark, width)), None],
+            Self::TimeFact(label, value) => {
+                [Some(super::time::fact_line(label, value, width)), None]
+            }
             Self::Section(name) => [Some(separator(name, width)), None],
             Self::Line(line) => [Some(line.clone()), None],
             Self::ToolResult {
@@ -59,7 +65,7 @@ pub struct Reader {
     width: u16,
     height: usize,
     pub top: usize,
-    pending_section: Option<&'static str>,
+    pending_section: Option<(&'static str, usize)>,
 }
 
 impl Reader {
@@ -86,7 +92,26 @@ impl Reader {
     }
 
     pub fn jump_to(&mut self, section: &'static str) {
-        self.pending_section = Some(section);
+        self.jump_to_offset(section, 0);
+    }
+
+    pub fn jump_to_offset(&mut self, section: &'static str, offset: usize) {
+        self.pending_section = Some((section, offset));
+    }
+
+    pub fn section_position(&self) -> Option<(&'static str, usize)> {
+        if self.rows.is_empty() || self.starts.is_empty() {
+            return None;
+        }
+        let index = self.locate(self.top).min(self.rows.len() - 1);
+        self.rows[..=index]
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, row)| match row {
+                Row::Section(name) => Some((*name, self.top.saturating_sub(self.starts[index]))),
+                _ => None,
+            })
     }
 
     fn total(&self) -> usize {
@@ -133,13 +158,15 @@ impl Reader {
         } else {
             self.top.min(self.max_top())
         };
-        if let Some(section) = self.pending_section
+        if let Some((section, offset)) = self.pending_section
             && let Some(index) = self
                 .rows
                 .iter()
                 .position(|row| matches!(row, Row::Section(name) if *name == section))
         {
-            self.top = self.starts[index].min(self.max_top());
+            self.top = self.starts[index]
+                .saturating_add(offset)
+                .min(self.max_top());
             self.pending_section = None;
         }
     }
