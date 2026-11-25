@@ -31,6 +31,7 @@ pub(crate) enum Row {
     Fact(&'static str, String),
     Note(String),
     Activity(Activity),
+    Session(String, String),
 }
 
 pub(crate) struct Activity {
@@ -51,10 +52,15 @@ pub(crate) struct Report {
 }
 
 pub fn show_run(out: impl Write, path: &Path, id: Option<i64>) -> Result<()> {
-    let store = Store::open(path)?;
-    let Some(id) = id else {
-        return show_recent(out, &store);
-    };
+    match id {
+        Some(id) => show(out, recording_report(path, id)?),
+        None => show_recent(out, recent_recordings(path)?),
+    }
+}
+
+pub(crate) fn recording_report(path: &Path, id: i64) -> Result<Report> {
+    let store =
+        Store::existing(path)?.ok_or_else(|| anyhow::anyhow!("recording #{id} was not found"))?;
     let snapshot = store.snapshot()?;
     let run = store.recording(id)?;
     let ids = store.recording_sessions(id)?;
@@ -62,10 +68,22 @@ pub fn show_run(out: impl Write, path: &Path, id: Option<i64>) -> Result<()> {
     let approvals = store.recording_approvals(id)?;
     snapshot.commit()?;
     reconcile_events(&mut events);
-    show(
-        out,
-        report(run.client, None, &[run], &events, None, &ids, &approvals),
-    )
+    let mut report = report(
+        run.client,
+        None,
+        std::slice::from_ref(&run),
+        &events,
+        None,
+        &ids,
+        &approvals,
+    );
+    for id in ids {
+        report.rows.push(Row::Session(
+            format!("{}:{id}", run.client.id()),
+            crate::label(&id, 70),
+        ));
+    }
+    Ok(report)
 }
 
 pub fn show_session(out: impl Write, index: &Index, id: &str) -> Result<()> {
@@ -84,13 +102,42 @@ fn show(mut out: impl Write, report: Report) -> Result<()> {
                 "  {:>9}  {:<12}  {}{}",
                 event.offset, event.lane, event.label, event.measurement
             )?,
+            Row::Session(..) => {}
         }
     }
     Ok(())
 }
 
-fn show_recent(mut out: impl Write, store: &Store) -> Result<()> {
-    let runs = store.recent_recordings()?;
+pub(crate) struct Recording {
+    pub id: i64,
+    pub client: Client,
+    pub started: i64,
+    pub sessions: i64,
+    pub status: &'static str,
+    pub source: &'static str,
+    pub approval_stream: bool,
+}
+
+pub(crate) fn recent_recordings(path: &Path) -> Result<Vec<Recording>> {
+    let Some(store) = Store::existing(path)? else {
+        return Ok(Vec::new());
+    };
+    Ok(store
+        .recent_recordings()?
+        .into_iter()
+        .map(|run| Recording {
+            id: run.id,
+            client: run.client,
+            started: run.started,
+            sessions: run.sessions,
+            status: run_state(&run, run.pending_approvals > 0),
+            source: run_source(&run),
+            approval_stream: run.approval_stream,
+        })
+        .collect())
+}
+
+fn show_recent(mut out: impl Write, runs: Vec<Recording>) -> Result<()> {
     if runs.is_empty() {
         writeln!(
             out,
@@ -111,8 +158,8 @@ fn show_recent(mut out: impl Write, store: &Store) -> Result<()> {
             run.client.name(),
             local(Some(run.started), "%m-%d %H:%M:%S"),
             run.sessions,
-            run_state(&run, run.pending_approvals > 0),
-            run_source(&run),
+            run.status,
+            run.source,
             if run.approval_stream {
                 " · host approval stream"
             } else {
@@ -143,20 +190,35 @@ fn run_source(run: &Run) -> &'static str {
     }
 }
 
-pub(crate) fn session_report(index: &Index, key: &str) -> Result<Report> {
+fn session_report(index: &Index, key: &str) -> Result<Report> {
     let (session, requests, compactions) = index.timeline(key)?;
+    session_report_for(index.path()?, &session, &requests, &compactions)
+}
+
+pub(crate) fn session_report_for(
+    path: &Path,
+    session: &Session,
+    requests: &[Request],
+    compactions: &[i64],
+) -> Result<Report> {
     let id = native_id(session.native_id()).unwrap_or_else(|| session.native_id().to_owned());
-    let store = Store::open(index.path()?)?;
-    let snapshot = store.snapshot()?;
-    let runs = store.session_recordings(session.client, &id)?;
-    let mut events = store.session_recording_events(session.client, &id)?;
-    let approvals = store.session_approvals(session.client, &id)?;
-    snapshot.commit()?;
+    let (runs, mut events, approvals) = if let Some(store) = Store::existing(path)? {
+        let snapshot = store.snapshot()?;
+        let data = (
+            store.session_recordings(session.client, &id)?,
+            store.session_recording_events(session.client, &id)?,
+            store.session_approvals(session.client, &id)?,
+        );
+        snapshot.commit()?;
+        data
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
     reconcile_events(&mut events);
-    let journal = journal_events(&session, &id, &requests, &compactions);
+    let journal = journal_events(session, &id, requests, compactions);
     let mut report = report(
         session.client,
-        Some(&session),
+        Some(session),
         &runs,
         &events,
         journal.as_deref().ok(),
@@ -166,7 +228,7 @@ pub(crate) fn session_report(index: &Index, key: &str) -> Result<Report> {
     if journal.is_err() {
         report.rows.insert(
             1,
-            Row::Note("Journal moved or could not be read. Reopen Lens to refresh it.".into()),
+            Row::Note("Journal moved or could not be read. Refresh the session list.".into()),
         );
     }
     Ok(report)
@@ -375,8 +437,10 @@ fn report(
             "Submit a prompt, then refresh after the client exports an event.".into()
         } else if runs.iter().any(|run| run.capture) {
             "Check whether the client permits a local OTLP destination. Managed settings can route telemetry elsewhere.".into()
+        } else if session.is_none() && ids.is_empty() {
+            "This recording has no linked session journal yet.".into()
         } else if session.is_none() {
-            "Select the matching session in Lens and press t to inspect its journal timing.".into()
+            "Journal timing is available when the linked journal appears in Sessions.".into()
         } else {
             "Claude uses journal timing here. Lens accepts native OTLP when loopback export is already enabled for the launch.".into()
         };

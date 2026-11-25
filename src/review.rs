@@ -7,7 +7,7 @@ use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde::Serialize;
 
 use crate::index::{Index, Refresh, Request, ReviewInput};
-use crate::journal::{Client, Discovery, Usage};
+use crate::journal::{Client, Discovery, FileStamp, Usage};
 use crate::startup::Baseline;
 use crate::{detail, evidence, grouped, label, signed, telemetry};
 
@@ -93,6 +93,10 @@ struct Growth {
     complete_results: Option<usize>,
     visible_tool_tokens: Option<i64>,
     visible_tool_tokens_by_name: BTreeMap<String, i64>,
+    #[serde(skip)]
+    pair: [Request; 2],
+    #[serde(skip)]
+    stamp: FileStamp,
 }
 
 #[derive(Serialize)]
@@ -184,17 +188,10 @@ fn growths_in_period<'a>(
         .windows(2)
         .enumerate()
         .filter_map(move |(index, pair)| {
-            if pair[0].usage.input == 0
-                || pair[0].model.is_none()
-                || pair[0].at > pair[1].at
-                || !pair.iter().all(|request| period.contains(request.at))
-            {
+            if !pair.iter().all(|request| period.contains(request.at)) {
                 return None;
             }
-            let change = detail::request_change(Some(&pair[0]), &pair[1], None, compactions);
-            change
-                .delta
-                .filter(|&tokens| tokens > 0 && !change.compacted && !change.model_changed)
+            detail::comparable_rise(&pair[0], &pair[1], compactions)
                 .map(|tokens| (index + 1, tokens))
         })
 }
@@ -262,7 +259,7 @@ fn packet(
         }
         if session.client == Client::Claude
             && evidence::Query::new(session, requests, compactions, index)
-                .is_some_and(|query| query.inspect().boundary)
+                .is_some_and(|query| query.crosses_boundary())
         {
             growth_examples_skipped_source_boundary += 1;
             continue;
@@ -279,6 +276,8 @@ fn packet(
             complete_results: None,
             visible_tool_tokens: None,
             visible_tool_tokens_by_name: BTreeMap::new(),
+            pair: [requests[index - 1].clone(), requests[index].clone()],
+            stamp: session.stamp,
         };
         if let Ok(actions) = detail::collect(session, requests, compactions) {
             let linked = &actions.by_request[index];
@@ -341,134 +340,197 @@ pub fn show(
     refresh: &Refresh,
     args: Args,
 ) -> Result<()> {
-    let end = args.until.unwrap_or_else(Utc::now);
+    let packet = build(index, path, discovery, refresh, args.since, args.until)?;
+    if args.json {
+        serde_json::to_writer_pretty(&mut *out, &packet)?;
+        writeln!(out)?;
+    } else {
+        writeln!(out, "Lens · Review evidence")?;
+        for row in text_rows(&packet, iso_time) {
+            match row {
+                Row::Text(text) => writeln!(out, "{text}")?,
+                Row::Example {
+                    session,
+                    target,
+                    numbers,
+                } => {
+                    writeln!(
+                        out,
+                        "  {} #{}  ·  {numbers}",
+                        label(&session, 64),
+                        target.index + 1
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build(
+    index: &Index,
+    path: &Path,
+    discovery: &Discovery,
+    refresh: &Refresh,
+    since: TimeDelta,
+    until: Option<DateTime<Utc>>,
+) -> Result<Packet> {
+    let end = until.unwrap_or_else(Utc::now);
     let start = end
-        .checked_sub_signed(args.since)
+        .checked_sub_signed(since)
         .context("the requested review period is too large")?;
     let period = Period {
         start_ms: start.timestamp_millis(),
         end_ms: end.timestamp_millis(),
     };
     let input = index.review_input(period.start_ms, period.end_ms)?;
-    let packet = packet(input, discovery, refresh, path, period);
-    if args.json {
-        serde_json::to_writer_pretty(&mut *out, &packet)?;
-        writeln!(out)?;
-        return Ok(());
-    }
+    Ok(packet(input, discovery, refresh, path, period))
+}
 
-    writeln!(out, "Lens · Review evidence")?;
-    writeln!(
-        out,
-        "{}  →  {}  (end exclusive)",
-        start.to_rfc3339_opts(SecondsFormat::Millis, true),
-        end.to_rfc3339_opts(SecondsFormat::Millis, true)
-    )?;
-    writeln!(out, "\nUsage from dated requests")?;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExampleTarget {
+    pub index: usize,
+    pub pair: [Request; 2],
+    pub stamp: FileStamp,
+}
+
+pub(crate) enum Row {
+    Text(String),
+    Example {
+        session: String,
+        target: Box<ExampleTarget>,
+        numbers: String,
+    },
+}
+
+pub(crate) fn week(index: &Index, discovery: &Discovery, refresh: &Refresh) -> Result<Vec<Row>> {
+    build(
+        index,
+        index.path()?,
+        discovery,
+        refresh,
+        TimeDelta::days(7),
+        None,
+    )
+    .map(|packet| text_rows(&packet, |at| crate::local(Some(at), "%Y-%m-%d %H:%M:%S")))
+}
+
+fn iso_time(at: i64) -> String {
+    DateTime::<Utc>::from_timestamp_millis(at).map_or_else(
+        || "—".to_owned(),
+        |date| date.to_rfc3339_opts(SecondsFormat::Millis, true),
+    )
+}
+
+fn text_rows(packet: &Packet, time: impl Fn(i64) -> String) -> Vec<Row> {
+    let mut rows = vec![
+        Row::Text(format!(
+            "{}  →  {}  (end exclusive)",
+            time(packet.period.start_ms),
+            time(packet.period.end_ms),
+        )),
+        Row::Text(String::new()),
+        Row::Text("Usage from dated requests".into()),
+    ];
     if packet.clients.is_empty() {
-        writeln!(out, "  No usage counters in this period.")?;
+        rows.push(Row::Text("  No usage counters in this period.".into()));
     }
     for (client, facts) in &packet.clients {
         let usage = &facts.usage;
-        writeln!(
-            out,
+        rows.push(Row::Text(format!(
             "  {}  ·  {} journals  ·  {} requests  ·  {} compaction markers",
             Client::from_id(client).name(),
             facts.journals,
             usage.requests,
             facts.compaction_markers
-        )?;
-        writeln!(
-            out,
+        )));
+        rows.push(Row::Text(format!(
             "    Input {}  ·  Output {}",
             grouped(usage.input_tokens),
             grouped(usage.output_tokens)
-        )?;
+        )));
         if let Some(peak) = facts.peak.as_ref() {
-            writeln!(
-                out,
+            rows.push(Row::Text(format!(
                 "    Peak {}  ·  {} journals above 150K",
                 grouped(peak.input_tokens),
                 facts.journals_above_150k
-            )?;
+            )));
         }
         if usage.cache_eligible_input > 0 {
             let share = usage.cache_read_tokens as f64 * 100.0 / usage.cache_eligible_input as f64;
-            writeln!(
-                out,
+            rows.push(Row::Text(format!(
                 "    Cache read {share:.1}%  ·  {} of {} requests covered",
                 usage.cache_samples, usage.requests
-            )?;
+            )));
         } else {
-            writeln!(out, "    Cache read unavailable")?;
+            rows.push(Row::Text("    Cache read unavailable".into()));
         }
     }
     if !packet.growth_examples.is_empty() {
-        writeln!(
-            out,
-            "\nSelected input rises  ·  reported change and linked visible tool text"
-        )?;
-        for row in &packet.growth_examples {
+        rows.push(Row::Text(String::new()));
+        rows.push(Row::Text(
+            "Selected input rises  ·  reported change and linked visible tool text".into(),
+        ));
+        rows.extend(packet.growth_examples.iter().map(|row| {
             let tool = row.visible_tool_tokens.map_or_else(
                 || "unavailable".into(),
                 |tokens| format!("~{}", grouped(tokens)),
             );
-            writeln!(
-                out,
-                "  {} #{}  ·  {}  ·  {tool}",
-                label(&row.session, 64),
-                row.request,
-                signed(row.reported_change)
-            )?;
-        }
+            Row::Example {
+                session: row.session.clone(),
+                target: Box::new(ExampleTarget {
+                    index: row.request - 1,
+                    pair: row.pair.clone(),
+                    stamp: row.stamp,
+                }),
+                numbers: format!("{}  ·  {tool}", signed(row.reported_change)),
+            }
+        }));
     }
-    writeln!(out, "\nCoverage")?;
+    rows.push(Row::Text(String::new()));
+    rows.push(Row::Text("Coverage".into()));
     if packet.empty_usage_samples_excluded > 0 {
-        writeln!(
-            out,
+        rows.push(Row::Text(format!(
             "  {} empty usage samples excluded",
             packet.empty_usage_samples_excluded
-        )?;
+        )));
     }
-    writeln!(
-        out,
+    rows.push(Row::Text(format!(
         "  {} startup baselines measured in this period",
         packet.startup_baselines.len()
-    )?;
+    )));
     if packet.unreadable_startup_baselines_in_index > 0 {
-        writeln!(
-            out,
+        rows.push(Row::Text(format!(
             "  {} unreadable startup baselines in index",
             packet.unreadable_startup_baselines_in_index
-        )?;
+        )));
     }
-    match packet.timing_status {
+    let timing = match packet.timing_status {
         "available" => {
             let runs = &packet.recordings_started_in_period;
             let native = runs.iter().filter(|run| run.events_in_period > 0).count();
-            writeln!(
-                out,
+            format!(
                 "  {} recordings started  ·  {native} with native events",
                 runs.len()
-            )?;
+            )
         }
-        status => writeln!(out, "  Timing database {status}")?,
-    }
+        status => format!("  Timing database {status}"),
+    };
+    rows.push(Row::Text(timing));
     if packet.undated_requests_in_index > 0
         || packet.unreadable_during_refresh > 0
         || packet.bad_records_in_active_journals > 0
     {
-        writeln!(
-            out,
+        rows.push(Row::Text(format!(
             "  {} undated requests in index  ·  {} unreadable sources  ·  {} unreadable records in active journals",
             packet.undated_requests_in_index,
             packet.unreadable_during_refresh,
             packet.bad_records_in_active_journals
-        )?;
+        )));
     }
-    writeln!(
-        out,
-        "\nUse $harness-supervisor for findings, proposals, and follow-up."
-    )?;
-    Ok(())
+    rows.push(Row::Text(String::new()));
+    rows.push(Row::Text(
+        "Use $harness-supervisor for findings, proposals, and follow-up.".into(),
+    ));
+    rows
 }

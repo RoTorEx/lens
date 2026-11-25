@@ -4,13 +4,17 @@ Lens is a local Rust CLI for inspecting context growth and timing in Claude Code
 and Codex sessions.
 
     lens
-    lens list --since 30d --client codex
-    lens list --all
-    lens show <session-id>
-    lens show <session-id> --request <number>
+    lens record codex
 
-In an interactive terminal, `lens` shows one row per session, newest request
-first. The compact list shows ID, name, creation date and elapsed time since
+Run `lens` to inspect existing sessions. Use `lens record codex` or
+`lens record claude` in a project to measure a new launch.
+
+In Sessions, find a journal by name or project with /, switch between recent
+activity and peak input with p, or refresh with r. Click a row or move with
+the arrows. Enter opens Context. Click a linked result in Details to open its
+receiving request, or use Tab, the arrows, and Enter.
+
+The compact list shows ID, name, creation date and elapsed time since
 the last recorded model request. An age such as `~5m` is approximate.
 Creation dates use MM-DD in the current local calendar year and YY-MM-DD for
 older years. Longer names end in an ellipsis. Details shows the full display
@@ -28,7 +32,8 @@ scrollbar in Details shows the visible position. Quit with q, Esc, or Ctrl+C.
 
 Press Enter on a session to open Context. Lens folds the session list into a
 gutter. It groups requests under recorded user prompts and selects the largest
-input rise within a model and compaction segment when available. Requests with
+comparable input rise when available. A model change, compaction, or known
+request-source boundary ends a comparable interval. Requests with
 no visible prompt remain selectable.
 
 - Use ↑ and ↓ to select a turn, request or compaction. Enter expands or
@@ -41,8 +46,8 @@ no visible prompt remain selectable.
   linked result or f to fold the first request's startup categories.
 - Press e on a later request to open Request evidence. Tab returns to the
   history so you can move between requests with evidence open.
-- Press b for baselines. Esc returns to the same snapshot, then to the
-  selected session. Press q to quit.
+- Press b for baselines and r to refresh the session in place. Esc returns
+  to the previous view. Press q to quit.
 
 A snapshot puts the reported input and its change above the actions and
 metadata. Actions distinguishes results linked to the selected input from
@@ -84,9 +89,9 @@ and retains its terminal, permissions, and exit status.
 In another terminal, run `lens`, select a session, and press `t` from Sessions
 or Context. Use `r` to refresh its timing, `o` for the native timeline,
 `j` for the journal timeline, and `a` for recorded approval requests.
-Press Esc to return. The run
-number printed by `lens record` works even while the session journal is
-unavailable.
+Press l to open recent recordings, including launches without session
+journals. Select a recording with Enter or a click. Esc returns to the
+previous view. The printed run number also works for text inspection.
 
 - **Operator** shows decisions the client attributes to a user, measured
   permission wait when exported, and calls to the client's question tool.
@@ -146,14 +151,13 @@ call to the request that received its result. The result contains about
 shell commands found in a wrapper script. A script can invoke several
 tools whose journal entry contains one combined result.
 
-Find request #3 in the timeline to read `Δ Input` alongside `Tool text~`.
+Open the result to inspect request #3 in Context and read `Δ Input` alongside `Tool text~`.
 The former is the change in recorded input since the previous request.
-Tool text estimates visible text from linked tool results. `Called` names the
-tools issued at each row. On wider windows they fit beside the local
-timestamp. Use `lens show <session-id>` for the full labels. Usage shows
+Actions lists results received by the request and calls issued by it. Tool
+text estimates visible text from linked results. Usage shows
 the largest recorded input to one request, cache share and compactions.
 
-Sessions cover the last seven days by default. Reopen Lens to import newly
+Sessions cover the last seven days by default. Press r to import newly
 recorded requests. Use `lens list` for the text table ranked by peak input.
 Noninteractive output also defaults to that table. `lens show` accepts an
 unambiguous short ID or the full session ID. Lens displays dates and times
@@ -161,12 +165,13 @@ in the system's local time without a zone suffix.
 The reported span is first to last recorded activity, including idle time
 between events.
 
-Lens refreshes its SQLite index on demand. It reads Claude Code project journals,
-Codex session journals and Codex archives. It respects CLAUDE_CONFIG_DIR and
-CODEX_HOME. The default index is ~/.toolbelt/lens/index.sqlite3. Use --db PATH
-for another index. Only metadata, token counters and source positions are kept
-in SQLite. Tool result text is read from the original journals when showing a
-session.
+Lens refreshes its SQLite index on demand. The first open after an index
+upgrade reads the journals again and displays a loading state. Sources include
+Claude Code project journals, Codex session journals and Codex archives. Lens
+respects CLAUDE_CONFIG_DIR and CODEX_HOME. The default index is
+~/.toolbelt/lens/index.sqlite3. Use --db PATH for another index. SQLite stores
+metadata, token counters and source positions. Lens reads tool result text
+from the original journals when showing a session.
 
 Request input, cache read and output are provider-reported counts. Input includes
 cached context. For Claude Code, Lens adds uncached input, cache reads and cache
@@ -189,7 +194,8 @@ reported input. Press `b` to browse saved baselines for this client and see the
 session's match status.
 Press `a` in Baselines to switch between this client and all clients. Select the
 earlier sample, press `c` to mark it, then move to the later sample. Tab focuses
-the right pane for scrolling through sources. Reopen Lens after new captures.
+the right pane for scrolling through sources. When the selected session is
+an eligible existing Codex control, v saves it from Baselines.
 
     lens startup capture claude
     lens startup capture codex --session <session-id>
@@ -231,6 +237,11 @@ detail. The index stores counts and source metadata without the raw captured tex
 
 ## Harness review
 
+Press w from Sessions for the seven-day summary. Click an input-rise example
+or press Tab and Enter to open its request evidence. Esc returns to the same
+example in the review. If its journal has changed, press r in the review
+before reopening the example.
+
     lens review
     lens review --since 7d --until 2026-11-25T21:00:00+01:00 --json
 
@@ -245,6 +256,13 @@ to turn the evidence into a weekly report. The skill adds observed local hook
 activity and a current rules check. Its proposals go to the operator for a
 decision. The report includes a repeatable check for each proposal. See the
 [Stage 4 evidence contract](business/stage-4.md).
+
+## Text commands
+
+Use `lens list` for ranked output in scripts. Use `lens show ID` for a flat
+request timeline or `lens show ID --request N` for one evidence lookup.
+Timing, startup and weekly review have text entry points for repeatable
+analysis. Run `lens help COMMAND` for their options.
 
 ## Development
 

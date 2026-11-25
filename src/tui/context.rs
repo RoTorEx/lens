@@ -27,6 +27,23 @@ enum Item {
     Compaction(usize),
 }
 
+#[derive(Clone)]
+enum SelectedItem {
+    Request(Request),
+    Compaction(i64),
+    Turn(usize, Option<String>),
+}
+
+#[derive(Clone)]
+pub(super) struct Selection {
+    item: SelectedItem,
+    stamp: crate::journal::FileStamp,
+    focus: Focus,
+    evidence_open: bool,
+    actions_open: bool,
+    startup_open: bool,
+}
+
 struct Turn {
     prompt: Option<String>,
     requests: Range<usize>,
@@ -46,6 +63,7 @@ struct History {
 
 impl History {
     fn new(
+        session: &Session,
         requests: Vec<Request>,
         markers: Vec<i64>,
         mut tools: Option<Attribution>,
@@ -59,17 +77,19 @@ impl History {
             .enumerate()
             .max_by_key(|(_, request)| request.usage.input)
             .map(|(index, _)| index);
-        let rise = requests
+        let mut candidates: Vec<_> = requests
             .windows(2)
             .enumerate()
             .filter_map(|(index, pair)| {
-                let change = detail::request_change(Some(&pair[0]), &pair[1], None, &markers);
-                change
-                    .delta
-                    .filter(|&delta| delta > 0 && !change.compacted && !change.model_changed)
+                detail::comparable_rise(&pair[0], &pair[1], &markers)
                     .map(|delta| (index + 1, delta))
             })
-            .max_by_key(|&(_, delta)| delta);
+            .collect();
+        candidates.sort_unstable_by_key(|&(index, delta)| (std::cmp::Reverse(delta), index));
+        let rise = candidates.into_iter().find(|&(index, _)| {
+            !evidence::Query::new(session, &requests, &markers, index)
+                .is_some_and(|query| query.crosses_boundary())
+        });
         Self {
             requests,
             markers,
@@ -446,7 +466,7 @@ impl Browser {
         startup: Option<SessionSample>,
         baseline: BaselineLink,
     ) -> Self {
-        let history = History::new(requests, markers, tools, startup, baseline);
+        let history = History::new(&session, requests, markers, tools, startup, baseline);
         let initial = history
             .rise
             .map(|(index, _)| index)
@@ -477,6 +497,113 @@ impl Browser {
 
     pub fn baseline_link(&self) -> &BaselineLink {
         &self.history.baseline
+    }
+
+    pub(super) fn update_baselines(&mut self, baselines: &[crate::startup::Baseline]) {
+        self.history.baseline =
+            crate::startup::baseline_link(self.history.startup.as_ref(), baselines);
+        self.replace_snapshot();
+    }
+
+    pub(super) fn can_save_baseline(&self) -> bool {
+        self.history
+            .startup
+            .as_ref()
+            .is_some_and(|sample| sample.snapshot.control)
+    }
+
+    pub(super) fn selection(&self) -> Option<Selection> {
+        let item = match self.selected()? {
+            Item::Request(index) => SelectedItem::Request(self.history.requests[index].clone()),
+            Item::Compaction(index) => SelectedItem::Compaction(self.history.markers[index]),
+            Item::Turn(index) => {
+                let turn = &self.history.turns[index];
+                SelectedItem::Turn(turn.requests.start, turn.prompt.clone())
+            }
+        };
+        Some(Selection {
+            item,
+            stamp: self.session.stamp,
+            focus: self.focus,
+            evidence_open: self.evidence_open,
+            actions_open: self.actions_open,
+            startup_open: self.startup_open,
+        })
+    }
+
+    pub(super) fn matches_example(&self, target: &crate::review::ExampleTarget) -> bool {
+        // The review's estimates describe the journal revision it inspected.
+        // Even equal counters cannot identify rewritten tool output.
+        self.session.stamp == target.stamp
+            && std::fs::symlink_metadata(&self.session.path).is_ok_and(|metadata| {
+                metadata.is_file()
+                    && crate::journal::FileStamp::from_meta(&metadata) == target.stamp
+            })
+            && self
+                .history
+                .requests
+                .get(target.index - 1..=target.index)
+                .is_some_and(|pair| pair == target.pair)
+    }
+
+    pub(super) fn open_request(&mut self, request: usize, expand_evidence: bool) -> bool {
+        if request >= self.history.requests.len() {
+            return false;
+        }
+        self.focus = Focus::Details;
+        self.evidence_open = expand_evidence && request > 0;
+        self.jump_to(request);
+        true
+    }
+
+    pub(super) fn preserve_selection(&mut self, previous: &Self) {
+        if let Some(selection) = previous.selection() {
+            self.restore_selection(&selection);
+        }
+    }
+
+    pub(super) fn restore_selection(&mut self, state: &Selection) {
+        if !self.session.stamp.same_file(state.stamp) {
+            return;
+        }
+        let item = match &state.item {
+            SelectedItem::Request(old) => self
+                .history
+                .requests
+                .iter()
+                .position(|request| request == old)
+                .map(Item::Request),
+            SelectedItem::Compaction(old) => self
+                .history
+                .markers
+                .iter()
+                .position(|offset| offset == old)
+                .map(Item::Compaction),
+            SelectedItem::Turn(start, prompt) => self
+                .history
+                .turns
+                .iter()
+                .position(|turn| turn.requests.start == *start && turn.prompt == *prompt)
+                .map(Item::Turn),
+        };
+        if let Some(item) = item {
+            if self.selected() == Some(item)
+                && self.focus == state.focus
+                && self.evidence_open == state.evidence_open
+                && self.actions_open == state.actions_open
+                && self.startup_open == state.startup_open
+            {
+                return;
+            }
+            self.focus = state.focus;
+            self.evidence_open = state.evidence_open;
+            self.actions_open = state.actions_open;
+            self.startup_open = state.startup_open;
+            if let Item::Request(index) = item {
+                self.expanded.insert(self.history.turn_of(index));
+            }
+            self.rebuild(Some(item));
+        }
     }
 
     pub(super) fn open_startup(&mut self) {
@@ -698,6 +825,17 @@ impl Browser {
             },
             Event::Mouse(mouse) => {
                 let position = Position::new(mouse.column, mouse.row);
+                if mouse.kind == MouseEventKind::Down(crossterm::event::MouseButton::Left)
+                    && self.list_area.contains(position)
+                {
+                    let index = self.offset + usize::from(mouse.row - self.list_area.y);
+                    if index < self.items.len() {
+                        self.focus = Focus::Sessions;
+                        self.select(index);
+                        self.activate();
+                    }
+                    return;
+                }
                 let distance = match mouse.kind {
                     MouseEventKind::ScrollUp => -3,
                     MouseEventKind::ScrollDown => 3,
@@ -776,7 +914,7 @@ impl Browser {
         )
     }
 
-    pub fn render(&mut self, frame: &mut Frame<'_>, entry: &Entry) {
+    pub fn render(&mut self, frame: &mut Frame<'_>, entry: Option<&Entry>) {
         let area = frame.area();
         if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
             self.list_area = Rect::default();
@@ -792,7 +930,7 @@ impl Browser {
         }
         let show_chart = area.height >= 17;
         let (heading, sparkline) = self.chart(area.width);
-        let rise_scope = "g same model · between compacts";
+        let rise_scope = "g comparable · same model and segment";
         let caption_with_scope = format!("{heading} · {rise_scope}");
         let scope_in_caption =
             show_chart && Span::raw(&caption_with_scope).width() <= usize::from(area.width);
@@ -806,11 +944,20 @@ impl Browser {
             Constraint::Length(2),
         ])
         .areas(area);
+        let name = entry
+            .map(|entry| entry.name.as_str())
+            .or_else(|| {
+                self.history
+                    .turns
+                    .iter()
+                    .find_map(|turn| turn.prompt.as_deref())
+            })
+            .unwrap_or("Untitled session");
         let title_text = format!(
             "Lens › Context · {} · {} · {}",
-            entry.id,
-            entry.session.client.name(),
-            entry.name,
+            entry.map_or_else(|| self.session.short_id(), |entry| entry.id.as_str()),
+            self.session.client.name(),
+            name,
         );
         frame.render_widget(
             Paragraph::new(Line::styled(
@@ -894,17 +1041,17 @@ impl Browser {
             };
             (
                 keys,
-                "e evidence · s first · t time · b baselines · Esc sessions · q quit",
+                "e evidence · s first · t time · b baselines · r refresh · Esc back",
             )
         } else {
             let keys = match self.focus {
                 Focus::Sessions => "↑↓ history · Enter · Tab snapshot",
                 Focus::Details => "↑↓ / PgUp/PgDn · Tab history",
             };
-            let controls = if matches!(self.selected(), Some(Item::Request(index)) if index > 0) {
-                "e evidence · t time · Esc sessions"
+            let controls = if area.width >= 52 {
+                "e evidence · b baselines · t time · r reload · Esc back"
             } else {
-                "s first · t time · Esc sessions"
+                "e Evidence b Base t Time r Esc Back"
             };
             (keys, controls)
         };
@@ -983,6 +1130,7 @@ mod tests {
                 size: 0,
                 mtime: 0,
                 mtime_ns: 0,
+                changed_at_ns: 0,
             },
             offset: 50,
             started: None,
@@ -1004,6 +1152,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(index, input)| Request {
+                sample: index.to_string(),
                 offset: (index as i64 + 1) * 10,
                 at: None,
                 model: Some("fixture".into()),
@@ -1065,6 +1214,7 @@ mod tests {
     #[test]
     fn a_compaction_interval_requires_a_request_between_consecutive_markers() {
         let history = History::new(
+            &session(),
             samples(),
             vec![34, 36],
             None,

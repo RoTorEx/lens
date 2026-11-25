@@ -58,6 +58,7 @@ pub struct FileStamp {
     pub size: i64,
     pub mtime: i64,
     pub mtime_ns: i64,
+    pub changed_at_ns: i64,
 }
 
 impl FileStamp {
@@ -68,11 +69,21 @@ impl FileStamp {
             size: meta.len() as i64,
             mtime: meta.mtime(),
             mtime_ns: meta.mtime_nsec(),
+            changed_at_ns: meta
+                .ctime()
+                .saturating_mul(1_000_000_000)
+                .saturating_add(meta.ctime_nsec()),
         }
     }
 
     pub fn same_file(self, other: Self) -> bool {
         self.dev == other.dev && self.ino == other.ino
+    }
+
+    pub fn appended_since(self, earlier: Self) -> bool {
+        self.same_file(earlier)
+            && self.size > earlier.size
+            && (self.mtime, self.mtime_ns) > (earlier.mtime, earlier.mtime_ns)
     }
 }
 
@@ -198,10 +209,10 @@ pub fn scan(
 ) -> Result<i64> {
     let file = File::open(path).context("open journal")?;
     let opened = FileStamp::from_meta(&file.metadata()?);
-    if !stamp.same_file(opened) || opened.size < end {
+    if opened.size < end || (opened != stamp && !opened.appended_since(stamp)) {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
-            "journal moved or was truncated during the read",
+            "journal was replaced or rewritten during the read",
         )
         .into());
     }

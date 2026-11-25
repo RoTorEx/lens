@@ -20,6 +20,7 @@ CREATE TABLE sessions (
     size INTEGER NOT NULL,
     mtime INTEGER NOT NULL,
     mtime_ns INTEGER NOT NULL,
+    changed_at_ns INTEGER NOT NULL DEFAULT 0,
     offset INTEGER NOT NULL DEFAULT 0,
     started INTEGER,
     ended INTEGER,
@@ -68,6 +69,7 @@ pub struct Overview {
     pub bad_records: i64,
 }
 
+#[derive(Clone)]
 pub struct Session {
     pub key: String,
     pub client: Client,
@@ -106,7 +108,9 @@ impl Session {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
+    pub sample: String,
     pub offset: i64,
     pub at: Option<i64>,
     pub model: Option<String>,
@@ -125,12 +129,6 @@ pub struct ReviewInput {
 struct Checkpoint {
     path: String,
     stamp: FileStamp,
-    offset: i64,
-    started: Option<i64>,
-    ended: Option<i64>,
-    cwd: Option<String>,
-    model: Option<String>,
-    bad_records: i64,
 }
 
 const SESSION_COLUMNS: &str = "
@@ -138,7 +136,7 @@ const SESSION_COLUMNS: &str = "
     s.started, s.ended, s.cwd, s.model, s.bad_records,
     count(r.sample), max(r.input), coalesce(sum(r.cached), 0),
     coalesce(sum(CASE WHEN r.cached IS NOT NULL THEN r.input END), 0),
-    (SELECT count(*) FROM compactions c WHERE c.session = s.key), max(r.at)";
+    (SELECT count(*) FROM compactions c WHERE c.session = s.key), max(r.at), s.changed_at_ns";
 
 pub(crate) fn open_local(path: &Path) -> Result<Connection> {
     if let Some(parent) = path
@@ -171,7 +169,20 @@ impl Index {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         match tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? {
             0 => tx.execute_batch(SCHEMA)?,
-            1 => {}
+            1 => {
+                // Keep index v1 readable by existing binaries. Missing revision stamps
+                // are repopulated from the journals on the next refresh.
+                let has_change_time: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'changed_at_ns')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if !has_change_time {
+                    tx.execute_batch(
+                        "ALTER TABLE sessions ADD COLUMN changed_at_ns INTEGER NOT NULL DEFAULT 0;",
+                    )?;
+                }
+            }
             version => bail!("unsupported Lens index version {version}"),
         }
         tx.execute_batch(STARTUP_SCHEMA)?;
@@ -195,11 +206,32 @@ impl Index {
         Ok(self.db.last_insert_rowid())
     }
 
-    pub fn baselines(&self) -> Result<Vec<Baseline>> {
-        Ok(self.read_baselines(false)?.0)
+    pub(crate) fn save_baseline_once(&mut self, snapshot: &Snapshot) -> Result<i64> {
+        let json = serde_json::to_string(snapshot)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM startup_baselines WHERE snapshot = ?1 ORDER BY id DESC LIMIT 1",
+                [&json],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let id = if let Some(id) = existing {
+            id
+        } else {
+            tx.execute(
+                "INSERT INTO startup_baselines (snapshot) VALUES (?1)",
+                [json],
+            )?;
+            tx.last_insert_rowid()
+        };
+        tx.commit()?;
+        Ok(id)
     }
 
-    fn read_baselines(&self, keep_readable: bool) -> Result<(Vec<Baseline>, usize)> {
+    pub(crate) fn read_baselines(&self) -> Result<(Vec<Baseline>, usize)> {
         let mut statement = self
             .db
             .prepare("SELECT id, snapshot FROM startup_baselines ORDER BY id DESC")?;
@@ -217,8 +249,7 @@ impl Index {
             })();
             match parsed {
                 Ok(baseline) => result.push(baseline),
-                Err(_) if keep_readable => unreadable += 1,
-                Err(error) => return Err(error),
+                Err(_) => unreadable += 1,
             }
         }
         Ok((result, unreadable))
@@ -247,7 +278,7 @@ impl Index {
             }
 
             let mut savepoint = tx.savepoint()?;
-            match import(&savepoint, journal, existing) {
+            match import(&savepoint, journal) {
                 Ok(()) => savepoint.commit()?,
                 Err(error) if error.downcast_ref::<std::io::Error>().is_some() => {
                     unreadable += 1;
@@ -330,7 +361,7 @@ impl Index {
             return Ok(());
         };
         let stamp = FileStamp::from_meta(&metadata);
-        if stamp == prior.stamp || !metadata.is_file() || !stamp.same_file(prior.stamp) {
+        if stamp == prior.stamp || !metadata.is_file() {
             return Ok(());
         }
         let Some((client, _)) = key.split_once(':') else {
@@ -340,14 +371,14 @@ impl Index {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = checkpoint(&tx, key)?;
-        if let Some(existing) = existing.filter(|current| current.stamp == prior.stamp) {
+        if existing.is_some_and(|current| current.stamp == prior.stamp) {
             let journal = Journal {
                 client: Client::from_id(client),
                 path,
                 key: key.to_owned(),
                 stamp,
             };
-            import(&tx, &journal, Some(existing))?;
+            import(&tx, &journal)?;
         }
         tx.commit()?;
         Ok(())
@@ -402,7 +433,7 @@ impl Index {
             params![start, end],
             |row| row.get(0),
         )?;
-        let (baselines, unreadable_baselines) = self.read_baselines(true)?;
+        let (baselines, unreadable_baselines) = self.read_baselines()?;
         snapshot.commit()?;
         Ok(ReviewInput {
             timelines,
@@ -414,7 +445,7 @@ impl Index {
         })
     }
 
-    fn session(&self, id: &str) -> Result<Session> {
+    pub(crate) fn session(&self, id: &str) -> Result<Session> {
         let mut stmt = self.db.prepare(&format!(
             "SELECT {SESSION_COLUMNS}
                FROM sessions s LEFT JOIN requests r ON r.session = s.key
@@ -447,11 +478,12 @@ impl Index {
 
     fn requests(&self, session: &Session) -> Result<Vec<Request>> {
         let mut stmt = self.db.prepare(
-            "SELECT offset, at, model, input, cached, output FROM requests
+            "SELECT offset, at, model, input, cached, output, sample FROM requests
              WHERE session = ?1 ORDER BY offset, sample",
         )?;
         let rows = stmt.query_map([&session.key], |row| {
             Ok(Request {
+                sample: row.get(6)?,
                 offset: row.get(0)?,
                 at: row.get(1)?,
                 model: row.get(2)?,
@@ -485,6 +517,7 @@ fn read_session(row: &Row<'_>) -> rusqlite::Result<Session> {
             size: row.get(5)?,
             mtime: row.get(6)?,
             mtime_ns: row.get(7)?,
+            changed_at_ns: row.get(20)?,
         },
         offset: row.get(8)?,
         started: row.get(9)?,
@@ -503,8 +536,7 @@ fn read_session(row: &Row<'_>) -> rusqlite::Result<Session> {
 
 fn checkpoint(db: &Connection, key: &str) -> rusqlite::Result<Option<Checkpoint>> {
     db.prepare_cached(
-        "SELECT path, dev, ino, size, mtime, mtime_ns, offset, started, ended, cwd, model,
-                bad_records FROM sessions WHERE key = ?1",
+        "SELECT path, dev, ino, size, mtime, mtime_ns, changed_at_ns FROM sessions WHERE key = ?1",
     )?
     .query_row([key], |row| {
         Ok(Checkpoint {
@@ -515,53 +547,40 @@ fn checkpoint(db: &Connection, key: &str) -> rusqlite::Result<Option<Checkpoint>
                 size: row.get(3)?,
                 mtime: row.get(4)?,
                 mtime_ns: row.get(5)?,
+                changed_at_ns: row.get(6)?,
             },
-            offset: row.get(6)?,
-            started: row.get(7)?,
-            ended: row.get(8)?,
-            cwd: row.get(9)?,
-            model: row.get(10)?,
-            bad_records: row.get(11)?,
         })
     })
     .optional()
 }
 
-fn import(db: &Connection, journal: &Journal, existing: Option<Checkpoint>) -> Result<()> {
+fn import(db: &Connection, journal: &Journal) -> Result<()> {
     let path = utf8_path(&journal.path)?;
     let stamp = journal.stamp;
+    // A journal can grow during an in-place rewrite. Rebuild the changed
+    // journal so the indexed counters describe the same bytes as its evidence.
+    db.execute("DELETE FROM sessions WHERE key = ?1", [&journal.key])?;
+    db.execute(
+        "INSERT INTO sessions (key, client, path, dev, ino, size, mtime, mtime_ns, changed_at_ns)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            journal.key,
+            journal.client.id(),
+            path,
+            stamp.dev,
+            stamp.ino,
+            stamp.size,
+            stamp.mtime,
+            stamp.mtime_ns,
+            stamp.changed_at_ns,
+        ],
+    )?;
 
-    let mut state = match existing {
-        Some(old) if stamp.same_file(old.stamp) && stamp.size > old.stamp.size => old,
-        _ => {
-            db.execute("DELETE FROM sessions WHERE key = ?1", [&journal.key])?;
-            db.execute(
-                "INSERT INTO sessions (key, client, path, dev, ino, size, mtime, mtime_ns)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    journal.key,
-                    journal.client.id(),
-                    path,
-                    stamp.dev,
-                    stamp.ino,
-                    stamp.size,
-                    stamp.mtime,
-                    stamp.mtime_ns,
-                ],
-            )?;
-            Checkpoint {
-                path: path.to_owned(),
-                stamp,
-                offset: 0,
-                started: None,
-                ended: None,
-                cwd: None,
-                model: None,
-                bad_records: 0,
-            }
-        }
-    };
-
+    let mut started: Option<i64> = None;
+    let mut ended: Option<i64> = None;
+    let mut cwd = None;
+    let mut model: Option<String> = None;
+    let mut bad_records = 0;
     let mut put_request = db.prepare_cached(
         "INSERT INTO requests (session, sample, offset, at, model, input, cached, output)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -584,73 +603,60 @@ fn import(db: &Connection, journal: &Journal, existing: Option<Checkpoint>) -> R
                 WHERE r.session = ?1 AND r.offset > c.offset)
          )",
     )?;
-    let new_offset = journal::scan(
-        &journal.path,
-        stamp,
-        state.offset,
-        stamp.size,
-        |offset, line| {
-            let Ok(frame) = Frame::read(line) else {
-                state.bad_records += 1;
-                return Ok(());
-            };
-            if frame.sidechain {
-                return Ok(());
-            }
-            let at = frame.time();
-            if let Some(at) = at {
-                state.started = Some(state.started.map_or(at, |start| start.min(at)));
-                state.ended = Some(state.ended.map_or(at, |end| end.max(at)));
-            }
-            let Ok(event) = frame.indexing(journal.client, offset) else {
-                state.bad_records += 1;
-                return Ok(());
-            };
-            if state.cwd.is_none() {
-                state.cwd = event.cwd.map(std::borrow::Cow::into_owned);
-            }
-            if let Some(model) = event.model
-                && state.model.as_deref() != Some(model)
-            {
-                state.model = Some(model.to_owned());
-            }
-            if let Some((key, usage)) = event.request {
-                put_request.execute(params![
-                    journal.key,
-                    key,
-                    offset,
-                    at,
-                    state.model,
-                    usage.input,
-                    usage.cached,
-                    usage.output,
-                ])?;
-            }
-            if let Some(kind) = event.compaction {
-                put_compaction.execute(params![journal.key, offset, kind, at])?;
-            }
-            Ok(())
-        },
-    );
+    let new_offset = journal::scan(&journal.path, stamp, 0, stamp.size, |offset, line| {
+        let Ok(frame) = Frame::read(line) else {
+            bad_records += 1;
+            return Ok(());
+        };
+        if frame.sidechain {
+            return Ok(());
+        }
+        let at = frame.time();
+        if let Some(at) = at {
+            started = Some(started.map_or(at, |start| start.min(at)));
+            ended = Some(ended.map_or(at, |end| end.max(at)));
+        }
+        let Ok(event) = frame.indexing(journal.client, offset) else {
+            bad_records += 1;
+            return Ok(());
+        };
+        if cwd.is_none() {
+            cwd = event.cwd.map(std::borrow::Cow::into_owned);
+        }
+        if let Some(observed) = event.model
+            && model.as_deref() != Some(observed)
+        {
+            model = Some(observed.to_owned());
+        }
+        if let Some((key, usage)) = event.request {
+            put_request.execute(params![
+                journal.key,
+                key,
+                offset,
+                at,
+                model,
+                usage.input,
+                usage.cached,
+                usage.output,
+            ])?;
+        }
+        if let Some(kind) = event.compaction {
+            put_compaction.execute(params![journal.key, offset, kind, at])?;
+        }
+        Ok(())
+    });
     let new_offset = new_offset.context("index a local journal")?;
     db.execute(
-        "UPDATE sessions SET path = ?2, dev = ?3, ino = ?4, size = ?5, mtime = ?6, mtime_ns = ?7,
-                offset = ?8, started = ?9, ended = ?10, cwd = ?11, model = ?12, bad_records = ?13
-         WHERE key = ?1",
+        "UPDATE sessions SET offset = ?2, started = ?3, ended = ?4, cwd = ?5, model = ?6,
+                bad_records = ?7 WHERE key = ?1",
         params![
             journal.key,
-            path,
-            stamp.dev,
-            stamp.ino,
-            stamp.size,
-            stamp.mtime,
-            stamp.mtime_ns,
             new_offset,
-            state.started,
-            state.ended,
-            state.cwd,
-            state.model,
-            state.bad_records,
+            started,
+            ended,
+            cwd,
+            model,
+            bad_records
         ],
     )?;
     Ok(())

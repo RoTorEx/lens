@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+- Find and refresh sessions in place, sort by peak input, and open exact
+  receiving requests from linked tool results.
+- Browse recent recordings and weekly examples in the terminal, including
+  recordings that precede their session journal.
+- Compare and save existing startup controls in Lens. Report unreadable
+  baselines alongside readable ones.
+- Keep Context and Time on the same refreshed journal and skip known
+  request-source boundaries when choosing a comparable rise.
 - Add `lens review` and a versioned JSON evidence export for weekly harness
   reviews, including dated requests, scoped cache counters, startup
   measurements and timing coverage.

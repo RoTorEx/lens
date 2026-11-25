@@ -96,10 +96,15 @@ impl Query {
             return Report::boundary(reason);
         }
         match self.client {
-            Client::Claude => claude(self),
+            Client::Claude => claude(self, true),
             Client::Codex => codex(self),
         }
         .unwrap_or_else(|_| Report::unavailable("The selected journal range could not be read."))
+    }
+
+    pub fn crosses_boundary(&self) -> bool {
+        self.boundary.is_some()
+            || (self.client == Client::Claude && claude(self, false).is_ok_and(|row| row.boundary))
     }
 }
 
@@ -333,12 +338,16 @@ fn snapshot<'a>(
     })
 }
 
-fn claude(query: &Query) -> Result<Report> {
+fn claude(query: &Query, include_details: bool) -> Result<Report> {
     let mut anchors = [None, None];
     let mut requests = HashMap::new();
     let mut blobs = HashMap::new();
     let mut shapes = HashMap::new();
-    let saved_request = memmem::Finder::new(b"\"api-request");
+    let saved_request = memmem::Finder::new(if include_details {
+        b"\"api-request".as_slice()
+    } else {
+        b"\"api-request\""
+    });
     journal::scan(&query.path, query.stamp, 0, query.end, |offset, line| {
         let anchor = [query.previous, query.current]
             .iter()
@@ -380,7 +389,7 @@ fn claude(query: &Query) -> Result<Report> {
                     );
                 }
             }
-            "api-request-blob" => {
+            "api-request-blob" if include_details => {
                 if let (Some(hash), Some(body)) = (record.hash, record.message)
                     && body.get().starts_with('{')
                 {
@@ -388,7 +397,7 @@ fn claude(query: &Query) -> Result<Report> {
                     remember(&mut blobs, hash, offset, line.len(), digest);
                 }
             }
-            "api-request-shape" => {
+            "api-request-shape" if include_details => {
                 if let (Some(hash), Some(body)) = (record.shape_hash, record.shape)
                     && body.get().starts_with('{')
                 {
@@ -429,6 +438,13 @@ fn claude(query: &Query) -> Result<Report> {
         return Ok(Report::boundary(
             "Claude request source changed between these samples.",
         ));
+    }
+    if !include_details {
+        return Ok(Report {
+            rows: Vec::new(),
+            show_linked_balance: true,
+            boundary: false,
+        });
     }
     let shape = match before.shape.zip(after.shape) {
         Some((old, new)) if checked_body(query, &shapes, old, before.offset)?.is_some() => {

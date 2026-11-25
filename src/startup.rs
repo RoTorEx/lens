@@ -296,7 +296,8 @@ pub fn run(
     interactive: bool,
 ) -> Result<()> {
     if command.is_none() && interactive {
-        return crate::tui::startup::run(index.baselines()?);
+        let (baselines, unreadable) = index.read_baselines()?;
+        return crate::tui::startup::run(baselines, unreadable);
     }
     let mut out = BufWriter::new(std::io::stdout().lock());
     match command.unwrap_or(Command::List) {
@@ -326,20 +327,7 @@ pub fn run(
                         .as_deref()
                         .context("pass --session with a Codex session ID")?;
                     index.refresh(&Discovery::read(claude_root, codex_root))?;
-                    let (session, requests, _) = index.timeline(id)?;
-                    ensure!(session.client == client, "select a Codex session");
-                    let first = requests
-                        .first()
-                        .context("the session has no request counters")?;
-                    let instructions = core_instructions(codex_root, client);
-                    let snapshot = from_session(&session, first, instructions.as_deref())?
-                        .context("the journal has no visible startup blocks")?
-                        .snapshot;
-                    ensure!(
-                        snapshot.control,
-                        "choose a fresh Codex session with a single plain hi as its first prompt"
-                    );
-                    snapshot
+                    codex_control(index, id, codex_root)?
                 }
             };
             if let Some(version) = metadata(harness_version.as_deref()) {
@@ -353,7 +341,7 @@ pub fn run(
             write_snapshot(&mut out, &snapshot)?;
         }
         Command::List => {
-            let baselines = index.baselines()?;
+            let baselines = readable_baselines(index)?;
             if baselines.is_empty() {
                 writeln!(
                     out,
@@ -375,11 +363,11 @@ pub fn run(
             }
         }
         Command::Show { id } => {
-            let baselines = index.baselines()?;
+            let baselines = readable_baselines(index)?;
             write_snapshot(&mut out, &baseline(&baselines, id)?.snapshot)?;
         }
         Command::Compare { before, after } => {
-            let baselines = index.baselines()?;
+            let baselines = readable_baselines(index)?;
             let before = &baseline(&baselines, before)?.snapshot;
             let after = &baseline(&baselines, after)?.snapshot;
             let delta = before.compare(after)?;
@@ -404,6 +392,34 @@ pub fn run(
         }
     }
     Ok(out.flush()?)
+}
+
+fn readable_baselines(index: &Index) -> Result<Vec<Baseline>> {
+    let (baselines, unreadable) = index.read_baselines()?;
+    if unreadable > 0 {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "lens: {unreadable} unreadable saved baselines"
+        );
+    }
+    Ok(baselines)
+}
+
+pub(crate) fn codex_control(index: &Index, id: &str, codex_root: &Path) -> Result<Snapshot> {
+    let (session, requests, _) = index.timeline(id)?;
+    ensure!(session.client == Client::Codex, "select a Codex session");
+    let first = requests
+        .first()
+        .context("the session has no request counters")?;
+    let instructions = core_instructions(codex_root, Client::Codex);
+    let snapshot = from_session(&session, first, instructions.as_deref())?
+        .context("the journal has no visible startup blocks")?
+        .snapshot;
+    ensure!(
+        snapshot.control,
+        "choose a fresh Codex session with a single plain hi as its first prompt"
+    );
+    Ok(snapshot)
 }
 
 fn baseline(baselines: &[Baseline], id: i64) -> Result<&Baseline> {

@@ -16,10 +16,9 @@ use super::reader::{Reader, Row};
 use super::{
     Focus, LABEL, MIN_HEIGHT, MIN_WIDTH, MUTED, Mouse, SELECTED, TEXT, pane, session_width,
 };
-use crate::index::Request;
 use crate::journal::Client;
 use crate::startup::{Baseline, BaselineLink, SessionSample, Snapshot, comparison_values};
-use crate::{grouped, label, local, number, signed};
+use crate::{grouped, local, number, signed};
 
 pub(super) fn input_label(sample: Option<&SessionSample>) -> &'static str {
     if sample.is_some_and(|sample| sample.cold_start) {
@@ -27,24 +26,6 @@ pub(super) fn input_label(sample: Option<&SessionSample>) -> &'static str {
     } else {
         "First recorded input "
     }
-}
-
-pub fn session_rows(
-    first: &Request,
-    sample: Option<&SessionSample>,
-    link: &BaselineLink,
-) -> Vec<Row> {
-    let mut rows = vec![
-        Row::Section("Startup"),
-        field(input_label(sample), grouped(first.usage.input)),
-        field(
-            "First model ",
-            label(first.model.as_deref().unwrap_or("—"), 100),
-        ),
-    ];
-    rows.extend(category_rows(sample, link));
-    rows.push(Line::default().into());
-    rows
 }
 
 fn field(name: &str, value: String) -> Row {
@@ -246,6 +227,8 @@ pub struct Browser {
     list_area: Rect,
     detail_area: Rect,
     reader: Reader,
+    pub status: String,
+    pub can_save: bool,
 }
 
 struct SessionScope {
@@ -280,6 +263,8 @@ impl Browser {
             list_area: Rect::default(),
             detail_area: Rect::default(),
             reader: Reader::default(),
+            status: String::new(),
+            can_save: false,
         };
         browser.filter(None);
         browser
@@ -431,12 +416,22 @@ impl Browser {
                 _ => {}
             },
             Event::Mouse(mouse) => {
+                let pointer = Position::new(mouse.column, mouse.row);
+                if mouse.kind == MouseEventKind::Down(crossterm::event::MouseButton::Left)
+                    && self.list_area.contains(pointer)
+                {
+                    let index = self.offset + usize::from(mouse.row - self.list_area.y);
+                    if index < self.visible.len() {
+                        self.focus = Focus::Sessions;
+                        self.select(index);
+                    }
+                    return false;
+                }
                 let distance = match mouse.kind {
                     MouseEventKind::ScrollUp => -3,
                     MouseEventKind::ScrollDown => 3,
                     _ => return false,
                 };
-                let pointer = Position::new(mouse.column, mouse.row);
                 if self.detail_area.contains(pointer) {
                     self.reader.move_by(distance);
                 } else if self.list_area.contains(pointer) {
@@ -459,19 +454,38 @@ impl Browser {
             );
             return;
         }
-        let wide_footer = area.width >= 90;
+        let actions = if self.can_save {
+            "v save control · "
+        } else {
+            ""
+        };
+        let scope = if self.scope.is_some() {
+            "a clients · "
+        } else {
+            ""
+        };
+        let back = return_to.map_or_else(String::new, |name| format!("Esc {name} · "));
+        let keys = Paragraph::new(format!(
+            "↑↓ move · Tab focus · c reference · {actions}{scope}{back}q quit"
+        ))
+        .style(TEXT)
+        .wrap(Wrap { trim: true });
+        let footer_rows = keys.line_count(area.width) as u16;
+        let notice_rows = u16::from(self.scope.is_some()) + u16::from(!self.status.is_empty());
         let [notice, body, footer] = Layout::vertical([
-            Constraint::Length(u16::from(self.scope.is_some())),
+            Constraint::Length(notice_rows),
             Constraint::Min(1),
-            Constraint::Length(if wide_footer { 1 } else { 2 }),
+            Constraint::Length(footer_rows),
         ])
         .areas(area);
+        let mut notices = Vec::new();
         if let Some(scope) = &self.scope {
-            frame.render_widget(
-                Paragraph::new(Line::styled(scope.notice.as_str(), MUTED)),
-                notice,
-            );
+            notices.push(Line::styled(scope.notice.as_str(), MUTED));
         }
+        if !self.status.is_empty() {
+            notices.push(Line::styled(self.status.as_str(), LABEL));
+        }
+        frame.render_widget(Paragraph::new(notices), notice);
         let [left, right] = if area.width >= 74 {
             Layout::horizontal([
                 Constraint::Length(session_width(area.width)),
@@ -485,7 +499,6 @@ impl Browser {
             ])
             .areas(body)
         };
-        self.list_area = left;
         self.detail_area = right;
         let title = match (self.filtered_client(), self.scope.is_some()) {
             (Some(client), _) => format!("{} baselines", client.name()),
@@ -494,6 +507,7 @@ impl Browser {
         };
         let block = pane(title, Focus::Sessions, self.focus);
         let inner = block.inner(left);
+        self.list_area = inner;
         frame.render_widget(block, left);
         let height = usize::from(inner.height).max(1);
         self.offset = self
@@ -538,28 +552,11 @@ impl Browser {
         let inner = block.inner(right);
         frame.render_widget(block, right);
         self.reader.render(frame, inner);
-        let back = return_to.map_or_else(String::new, |name| format!("Esc {name} · "));
-        let scope = if self.scope.is_some() {
-            "a clients · "
-        } else {
-            ""
-        };
-        let lines = if wide_footer {
-            vec![Line::styled(
-                format!("↑↓ move · Tab focus · c reference · {scope}{back}q quit"),
-                TEXT,
-            )]
-        } else {
-            vec![
-                Line::styled("↑↓ move · Tab focus · c reference", TEXT),
-                Line::styled(format!("{scope}{back}q quit"), MUTED),
-            ]
-        };
-        frame.render_widget(Paragraph::new(lines), footer);
+        frame.render_widget(keys, footer);
     }
 }
 
-pub fn run(baselines: Vec<Baseline>) -> Result<()> {
+pub fn run(baselines: Vec<Baseline>, unreadable: usize) -> Result<()> {
     let mut terminal = match ratatui::try_init() {
         Ok(terminal) => terminal,
         Err(error) => {
@@ -568,6 +565,9 @@ pub fn run(baselines: Vec<Baseline>) -> Result<()> {
         }
     };
     let mut browser = Browser::new(baselines);
+    if unreadable > 0 {
+        browser.status = format!("{unreadable} unreadable saved baselines");
+    }
     let mouse = Mouse;
     let result = (|| -> Result<()> {
         execute!(io::stdout(), EnableMouseCapture)?;

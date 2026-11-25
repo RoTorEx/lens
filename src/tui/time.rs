@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
@@ -11,7 +11,7 @@ use super::{LABEL, MUTED, READER, TEXT, reader};
 use crate::telemetry::{Activity, Report, Row};
 
 pub struct View {
-    pub key: String,
+    pub target: Target,
     pub pending: bool,
     heading: String,
     reader: reader::Reader,
@@ -19,6 +19,14 @@ pub struct View {
     otlp: bool,
     approvals: bool,
     next_refresh: Option<Instant>,
+    contents: Rect,
+    linked_sessions: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    Session(String),
+    Recording(i64),
 }
 
 pub enum Action {
@@ -26,12 +34,14 @@ pub enum Action {
     Back,
     Refresh,
     Quit,
+    Recordings,
+    Open(reader::Link),
 }
 
 impl View {
-    pub fn new(key: String) -> Self {
+    pub fn new(target: Target) -> Self {
         let mut view = Self {
-            key,
+            target,
             pending: true,
             heading: "Time".into(),
             reader: reader::Reader::default(),
@@ -39,6 +49,8 @@ impl View {
             otlp: false,
             approvals: false,
             next_refresh: None,
+            contents: Rect::default(),
+            linked_sessions: false,
         };
         view.reader
             .replace(vec![Line::styled("Loading timing…", MUTED).into()]);
@@ -56,6 +68,7 @@ impl View {
                 self.next_refresh = report
                     .live_approvals
                     .then(|| Instant::now() + Duration::from_secs(2));
+                let reveal_link = self.reader.visible_link().is_some();
                 let position = self.reader.section_position().filter(|(name, _)| {
                     report
                         .rows
@@ -75,18 +88,24 @@ impl View {
                     .rows
                     .iter()
                     .any(|row| matches!(row, Row::Section("Approval stream")));
+                self.linked_sessions = report
+                    .rows
+                    .iter()
+                    .any(|row| matches!(row, Row::Session(..)));
                 self.reader
                     .replace(report.rows.into_iter().map(row).collect());
                 if let Some((section, offset)) = position {
                     self.reader.jump_to_offset(section, offset);
-                } else {
-                    self.reader.reset();
+                }
+                if reveal_link && self.reader.selected_link().is_some() {
+                    self.reader.focus_link();
                 }
             }
             Err(_) => {
                 self.otlp = false;
                 self.journal = false;
                 self.approvals = false;
+                self.linked_sessions = false;
                 self.next_refresh = None;
                 self.reader.reset();
                 self.reader.replace(vec![
@@ -105,12 +124,31 @@ impl View {
                     return Action::Quit;
                 }
                 KeyCode::Char('r' | 'к') if !self.pending => return Action::Refresh,
+                KeyCode::Char('l' | 'д') => return Action::Recordings,
+                KeyCode::Tab | KeyCode::BackTab if self.linked_sessions => {
+                    if self.reader.selected_link().is_some() {
+                        self.reader.unfocus_link();
+                    } else {
+                        self.reader.focus_link();
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(link) = self.reader.visible_link() {
+                        return Action::Open(link.clone());
+                    }
+                }
                 KeyCode::Char('j' | 'о') if self.journal => {
                     self.reader.jump_to("Journal timeline")
                 }
                 KeyCode::Char('o' | 'щ') if self.otlp => self.reader.jump_to("OTLP timeline"),
                 KeyCode::Char('a' | 'ф') if self.approvals => {
                     self.reader.jump_to("Approval stream")
+                }
+                KeyCode::Up if self.reader.selected_link().is_some() => {
+                    self.reader.move_link(-1);
+                }
+                KeyCode::Down if self.reader.selected_link().is_some() => {
+                    self.reader.move_link(1);
                 }
                 KeyCode::Up => self.reader.move_by(-1),
                 KeyCode::Down => self.reader.move_by(1),
@@ -121,6 +159,18 @@ impl View {
                 _ => {}
             },
             Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::Down(crossterm::event::MouseButton::Left)
+                    if self
+                        .contents
+                        .contains(Position::new(mouse.column, mouse.row)) =>
+                {
+                    if let Some(link) = self
+                        .reader
+                        .link_at(usize::from(mouse.row - self.contents.y))
+                    {
+                        return Action::Open(link.clone());
+                    }
+                }
                 MouseEventKind::ScrollUp => self.reader.move_by(-3),
                 MouseEventKind::ScrollDown => self.reader.move_by(3),
                 _ => {}
@@ -133,6 +183,7 @@ impl View {
     pub fn render(&mut self, frame: &mut Frame<'_>) {
         let area = frame.area();
         if area.width == 0 || area.height < 3 {
+            self.contents = Rect::default();
             return;
         }
         let title_rows = if area.width < 45 { 2 } else { 1 };
@@ -141,6 +192,14 @@ impl View {
         } else {
             "Esc back · ↑↓ scroll · r refresh · q quit".to_owned()
         };
+        keys.push_str(" · l recordings");
+        if self.linked_sessions {
+            keys.push_str(if self.reader.selected_link().is_some() {
+                " · Tab back to scroll · Enter open"
+            } else {
+                " · Tab sessions · Enter open"
+            });
+        }
         if self.journal {
             keys.push_str(" · j journal");
         }
@@ -167,6 +226,7 @@ impl View {
             title,
         );
         self.reader.render(frame, contents);
+        self.contents = contents;
         frame.render_widget(keys, footer);
     }
 }
@@ -177,6 +237,10 @@ fn row(row: Row) -> reader::Row {
         Row::Fact(label, value) => reader::Row::TimeFact(label, value),
         Row::Note(note) => Line::styled(note, MUTED).into(),
         Row::Activity(mark) => reader::Row::TimeActivity(mark),
+        Row::Session(key, id) => reader::Row::Link(
+            Line::styled(format!("Open session {id}"), LABEL),
+            reader::Link::Session(key, None),
+        ),
     }
 }
 
@@ -219,4 +283,41 @@ pub(super) fn activity_line(mark: &Activity, width: u16) -> Line<'static> {
         Span::styled(format!("{}{}", mark.label, mark.measurement), TEXT),
     ]);
     Line::from(spans)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyEvent;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn live_refresh_keeps_the_open_session_link_in_focus() {
+        let report = |approvals: &str| Report {
+            heading: "Recording #1".into(),
+            rows: vec![
+                Row::Fact("Approvals", approvals.into()),
+                Row::Section("Approval stream"),
+                Row::Session("codex:session-id".into(), "session-id".into()),
+            ],
+            live_approvals: true,
+        };
+        let mut view = View::new(Target::Recording(1));
+        let mut terminal = Terminal::new(TestBackend::new(132, 25)).unwrap();
+        let mut draw = |view: &mut View| {
+            terminal.draw(|frame| view.render(frame)).unwrap();
+        };
+
+        view.update(Ok(report("1 request")));
+        draw(&mut view);
+        view.event(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)));
+        draw(&mut view);
+
+        view.update(Ok(report("2 requests")));
+        draw(&mut view);
+        assert!(matches!(
+            view.event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))),
+            Action::Open(reader::Link::Session(key, None)) if key == "codex:session-id"
+        ));
+    }
 }
