@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-25
+
 - Record local native OpenTelemetry from subscription agent launches with
   `lens record codex` and `lens record claude`.
 - Open Time from Sessions or Context to inspect permission activity, tool
