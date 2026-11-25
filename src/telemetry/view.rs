@@ -5,6 +5,7 @@ use std::path::Path;
 use anyhow::Result;
 use serde::Deserialize;
 
+use super::approval::Approval;
 use super::store::Store;
 use super::{
     Event, Kind, Origin, Outcome, Run, identifier, native_id, now, question_tool, reconcile_events,
@@ -15,10 +16,11 @@ use crate::index::{Index, Request, Session};
 use crate::journal::{self, Client, Frame};
 use crate::local;
 
-pub(super) fn run_state(run: &Run) -> &'static str {
+fn run_state(run: &Run, pending: bool) -> &'static str {
     match run.exit_code {
         Some(0) => "Finished",
         Some(_) => "Exited with error",
+        None if run.live() && pending => "Waiting for approval",
         None if run.live() => "Recording",
         None => "No heartbeat",
     }
@@ -45,6 +47,7 @@ pub(crate) struct Activity {
 pub(crate) struct Report {
     pub heading: String,
     pub rows: Vec<Row>,
+    pub live_approvals: bool,
 }
 
 pub fn show_run(out: impl Write, path: &Path, id: Option<i64>) -> Result<()> {
@@ -56,9 +59,13 @@ pub fn show_run(out: impl Write, path: &Path, id: Option<i64>) -> Result<()> {
     let run = store.recording(id)?;
     let ids = store.recording_sessions(id)?;
     let mut events = store.recording_events(id)?;
+    let approvals = store.recording_approvals(id)?;
     snapshot.commit()?;
     reconcile_events(&mut events);
-    show(out, report(run.client, None, &[run], &events, None, &ids))
+    show(
+        out,
+        report(run.client, None, &[run], &events, None, &ids, &approvals),
+    )
 }
 
 pub fn show_session(out: impl Write, index: &Index, id: &str) -> Result<()> {
@@ -99,13 +106,18 @@ fn show_recent(mut out: impl Write, store: &Store) -> Result<()> {
     for run in runs {
         writeln!(
             out,
-            "#{:<5} {:<13} {:<16} {:<8} {} · {}",
+            "#{:<5} {:<13} {:<16} {:<8} {} · {}{}",
             run.id,
             run.client.name(),
             local(Some(run.started), "%m-%d %H:%M:%S"),
             run.sessions,
-            run_state(&run),
+            run_state(&run, run.pending_approvals > 0),
             run_source(&run),
+            if run.approval_stream {
+                " · host approval stream"
+            } else {
+                ""
+            },
         )?;
     }
     writeln!(
@@ -138,6 +150,7 @@ pub(crate) fn session_report(index: &Index, key: &str) -> Result<Report> {
     let snapshot = store.snapshot()?;
     let runs = store.session_recordings(session.client, &id)?;
     let mut events = store.session_recording_events(session.client, &id)?;
+    let approvals = store.session_approvals(session.client, &id)?;
     snapshot.commit()?;
     reconcile_events(&mut events);
     let journal = journal_events(&session, &id, &requests, &compactions);
@@ -148,6 +161,7 @@ pub(crate) fn session_report(index: &Index, key: &str) -> Result<Report> {
         &events,
         journal.as_deref().ok(),
         &[],
+        &approvals,
     );
     if journal.is_err() {
         report.rows.insert(
@@ -165,6 +179,7 @@ fn report(
     events: &[Event],
     journal: Option<&[Event]>,
     ids: &[String],
+    approvals: &[Approval],
 ) -> Report {
     let heading = match session {
         Some(session) => format!("Time · {} · {}", client.name(), session.short_id()),
@@ -188,20 +203,26 @@ fn report(
         (false, false, true) => "Journal timing",
         (false, false, false) => run_source(&runs[0]),
     };
-    let sources = match (source, journal.is_some()) {
+    let mut sources = match (source, journal.is_some()) {
         ("Journal timing", _) | (_, false) => source.to_owned(),
         _ => format!("{source} · journal available"),
     };
+    if runs.iter().any(|run| run.approval_stream) {
+        sources.push_str(" · host approval stream");
+    }
     rows.push(Row::Fact("Source", sources));
     if let Some(run) = runs.last() {
+        let pending = approvals
+            .iter()
+            .any(|approval| approval.run == run.id && approval.end.is_none());
         rows.push(Row::Fact(
             "Latest recording",
-            format!("#{} · {}", run.id, run_state(run)),
+            format!("#{} · {}", run.id, run_state(run, pending)),
         ));
     }
     if runs.iter().any(|run| run.rejected > 0) {
         rows.push(Row::Note(
-            "Capture may be incomplete · receiver reported a problem.".into(),
+            "Capture may be incomplete · Lens could not record all data.".into(),
         ));
     }
     if native && journal.is_some() {
@@ -211,6 +232,7 @@ fn report(
     }
 
     rows.push(Row::Section("Operator"));
+    let approval_events = approvals_as_events(&mut rows, runs, approvals);
     rows.push(Row::Fact(
         "User-source decisions",
         observed(count(events, Kind::Decision), has_logs),
@@ -219,7 +241,7 @@ fn report(
     let waiting = union_ms(waits.clone().map(bounds));
     let wait_count = waits.count();
     rows.push(Row::Fact(
-        "Permission wait",
+        "OTLP permission wait",
         if wait_count > 0 {
             format!(
                 "{} · {wait_count} sampled waits",
@@ -301,7 +323,19 @@ fn report(
         }
     }
 
-    let axis = Axis::of(events.iter().chain(journal.into_iter().flatten()));
+    let axis = Axis::of(
+        events
+            .iter()
+            .chain(journal.into_iter().flatten())
+            .chain(&approval_events),
+    );
+    timeline(
+        &mut rows,
+        "Approval stream",
+        &approval_events,
+        ids.len() > 1,
+        axis,
+    );
     timeline(&mut rows, "OTLP timeline", events, ids.len() > 1, axis);
     if let Some(journal) = journal {
         timeline(&mut rows, "Journal timeline", journal, false, axis);
@@ -343,7 +377,92 @@ fn report(
         };
         rows.push(Row::Note(note));
     }
-    Report { heading, rows }
+    Report {
+        heading,
+        rows,
+        live_approvals: runs.iter().any(|run| run.approval_stream && run.live()),
+    }
+}
+
+fn approvals_as_events(rows: &mut Vec<Row>, runs: &[Run], approvals: &[Approval]) -> Vec<Event> {
+    if !runs.iter().any(|run| run.approval_stream) {
+        return Vec::new();
+    }
+    let active: HashSet<i64> = runs
+        .iter()
+        .filter(|run| run.live())
+        .map(|run| run.id)
+        .collect();
+    let time = now();
+    let pending: Vec<_> = approvals
+        .iter()
+        .filter(|approval| approval.end.is_none() && active.contains(&approval.run))
+        .collect();
+    let pending_text = pending
+        .iter()
+        .map(|approval| approval.start)
+        .min()
+        .map_or_else(
+            || "0 observed".into(),
+            |earliest| {
+                format!(
+                    "{} waiting · oldest {}",
+                    pending.len(),
+                    duration(time.saturating_sub(earliest))
+                )
+            },
+        );
+    rows.push(Row::Fact("Pending approvals", pending_text));
+    let mut replies = approvals
+        .iter()
+        .filter_map(|approval| {
+            approval
+                .resolution
+                .filter(|outcome| outcome.host_replied())?;
+            Some((approval.start, approval.end?))
+        })
+        .peekable();
+    let response = if replies.peek().is_some() {
+        measured_duration(union_ms(replies))
+    } else {
+        "No replies observed".into()
+    };
+    rows.push(Row::Fact("Host response time", response));
+    approvals
+        .iter()
+        .map(|approval| {
+            let still_pending = approval.end.is_none() && active.contains(&approval.run);
+            let end = approval
+                .end
+                .or_else(|| still_pending.then_some(time))
+                .unwrap_or(approval.start);
+            let result = match approval.resolution {
+                Some(resolution) => resolution.label(),
+                None if still_pending => "waiting",
+                None => "no heartbeat before reply",
+            };
+            let clock = if approval.native_start {
+                "native start"
+            } else {
+                "stream arrival"
+            };
+            Event {
+                recording: Some(approval.run),
+                log_evidence: false,
+                session: approval.session.clone(),
+                at: approval.start,
+                end,
+                elapsed: (approval.end.is_some() || still_pending)
+                    .then(|| end.saturating_sub(approval.start)),
+                kind: Kind::Wait,
+                label: format!("{result} · {clock}"),
+                outcome: None,
+                call: None,
+                tool_span: None,
+                origin: Origin::ApprovalStream,
+            }
+        })
+        .collect()
 }
 
 fn source_counts(

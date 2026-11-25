@@ -1,11 +1,11 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -18,6 +18,7 @@ use signal_hook::iterator::Signals;
 use tiny_http::{Header, Method, Request, Response, Server};
 use uuid::Uuid;
 
+use super::approval::{self, Observer, Protocol};
 use super::otlp::{Signal, decode};
 use super::store::Store;
 use super::{identifier, native_id};
@@ -92,6 +93,9 @@ pub fn launch(
     } else {
         None
     };
+    let protocol = (!io::stdin().is_terminal() && !io::stdout().is_terminal())
+        .then(|| approval_protocol(client, &args))
+        .flatten();
     command.args(args);
 
     let store = Store::open(db)?;
@@ -103,6 +107,9 @@ pub fn launch(
         session.as_deref(),
         capture,
     )?;
+    let observer = protocol
+        .map(|protocol| Observer::open(db, id, protocol))
+        .transpose()?;
     let stop = Arc::new(AtomicBool::new(false));
     let status = if let Some((server, path, mut collector)) = receiver {
         let worker_stop = Arc::clone(&stop);
@@ -131,7 +138,7 @@ pub fn launch(
         "Lens recording #{id} · {} · {source} · {hint}",
         client.name()
     );
-    let result = start_child(&mut command, || {
+    let result = start_child(&mut command, observer, || {
         let _ = store.recording_heartbeat(id);
     })
     .with_context(|| format!("run {}", client.name()));
@@ -146,7 +153,14 @@ pub fn launch(
             "Lens recording #{id} · receiver stopped before all data could be checked"
         );
     }
-    let code = result.as_ref().map_or(1, exit_code);
+    if matches!(result, Ok((_, false))) {
+        let _ = store.reject_batch(id);
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Lens recording #{id} · approval stream ended before all frames were read"
+        );
+    }
+    let code = result.as_ref().map_or(1, |(status, _)| exit_code(status));
     if store
         .finish_recording(id, elapsed, i64::from(code))
         .is_err()
@@ -169,7 +183,60 @@ pub fn launch(
             "Lens recording #{id} · {source} · {hint}"
         );
     }
-    result.map(|status| exit_code(&status))
+    result.map(|(status, _)| exit_code(&status))
+}
+
+fn approval_protocol(client: Client, args: &[OsString]) -> Option<Protocol> {
+    let flags = args.iter().take_while(|arg| *arg != "--");
+    match client {
+        Client::Codex => {
+            let mut flags = flags.map(OsString::as_os_str).enumerate();
+            let index = loop {
+                let (index, flag) = flags.next()?;
+                if flag == "app-server" {
+                    break index;
+                }
+                if matches!(
+                    flag.to_str(),
+                    Some("-c" | "--config" | "--enable" | "--disable")
+                ) {
+                    flags.next()?;
+                } else if !flag.to_string_lossy().starts_with('-') {
+                    return None;
+                }
+            };
+            let options = &args[index + 1..];
+            let other_mode = flags.any(|(_, flag)| {
+                matches!(
+                    flag.to_str(),
+                    Some(
+                        "daemon"
+                            | "proxy"
+                            | "generate-ts"
+                            | "generate-json-schema"
+                            | "help"
+                            | "--help"
+                            | "-h"
+                            | "--version"
+                            | "-V"
+                            | "--print-startup-config"
+                            | "--startup-sign-out"
+                    )
+                )
+            });
+            (!other_mode
+                && option_value(options, "--listen", "").is_none_or(|url| url == "stdio://"))
+            .then_some(Protocol::Codex)
+        }
+        Client::Claude
+            if flags.clone().any(|arg| arg == "-p" || arg == "--print")
+                && option_value(args, "--input-format", "") == Some("stream-json".as_ref())
+                && option_value(args, "--output-format", "") == Some("stream-json".as_ref()) =>
+        {
+            Some(Protocol::Claude)
+        }
+        Client::Claude => None,
+    }
 }
 
 fn run_hint(db: &Path, custom_db: bool, id: i64) -> String {
@@ -493,14 +560,35 @@ fn kernel_version(cwd: &Path) -> Option<String> {
     None
 }
 
-fn start_child(command: &mut Command, heartbeat: impl Fn()) -> Result<ExitStatus> {
+fn start_child(
+    command: &mut Command,
+    observer: Option<Observer>,
+    heartbeat: impl Fn(),
+) -> Result<(ExitStatus, bool)> {
     let terminal = File::open("/dev/tty").is_ok();
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
+    if observer.is_some() {
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    }
     let mut child = command.spawn()?;
+    let output = match observer
+        .map(|observer| approval::relay(&mut child, observer))
+        .transpose()
+    {
+        Ok(output) => output,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
     let mut last_heartbeat = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
-            return Ok(status);
+            let drained = output.is_none_or(|output| {
+                matches!(output.recv_timeout(Duration::from_secs(2)), Ok(Ok(())))
+            });
+            return Ok((status, drained));
         }
         for signal in signals.pending() {
             // A terminal sends SIGINT to the foreground group, including the

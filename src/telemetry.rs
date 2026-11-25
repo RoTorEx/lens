@@ -1,3 +1,4 @@
+mod approval;
 mod otlp;
 pub mod record;
 mod store;
@@ -41,6 +42,7 @@ enum Origin {
     Log,
     Span,
     Journal,
+    ApprovalStream,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -86,6 +88,8 @@ struct Run {
     rejected: i64,
     sessions: i64,
     events: i64,
+    approval_stream: bool,
+    pending_approvals: i64,
 }
 
 impl Run {
