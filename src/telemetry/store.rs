@@ -4,6 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
+use super::approval::{Approval, Resolution};
 use super::otlp::{Batch, Signal};
 use super::{Event, Run, now};
 use crate::index::open_local;
@@ -35,14 +36,42 @@ CREATE TABLE IF NOT EXISTS time_events (
     event TEXT NOT NULL,
     PRIMARY KEY (run, fingerprint)
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS time_event_session ON time_events (session, run, at);";
+CREATE INDEX IF NOT EXISTS time_event_session ON time_events (session, run, at);
+CREATE TABLE IF NOT EXISTS time_approval_streams (
+    run INTEGER PRIMARY KEY REFERENCES time_runs(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS time_stream_sessions (
+    run INTEGER NOT NULL REFERENCES time_approval_streams(run) ON DELETE CASCADE,
+    session TEXT NOT NULL,
+    PRIMARY KEY (run, session)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS time_stream_session ON time_stream_sessions (session, run);
+CREATE TABLE IF NOT EXISTS time_approvals (
+    id INTEGER PRIMARY KEY,
+    run INTEGER NOT NULL REFERENCES time_runs(id) ON DELETE CASCADE,
+    request TEXT NOT NULL,
+    session TEXT NOT NULL,
+    started INTEGER NOT NULL,
+    native_start INTEGER NOT NULL,
+    ended INTEGER,
+    resolution TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS time_approval_pending
+    ON time_approvals (run, request) WHERE ended IS NULL;
+CREATE INDEX IF NOT EXISTS time_approval_session ON time_approvals (session, run);";
 
 const RUN_COLUMNS: &str = "r.id, r.client, r.version, r.harness, r.kernel, r.started,
     r.heartbeat, r.elapsed, r.exit_code, r.capture, r.logs, r.spans, r.rejected,
     (SELECT count(*) FROM (
         SELECT session FROM time_events WHERE run = r.id
+        UNION SELECT session FROM time_stream_sessions WHERE run = r.id
+        UNION SELECT session FROM time_approvals WHERE run = r.id
         UNION SELECT r.native_session WHERE r.native_session IS NOT NULL
-    )), (SELECT count(*) FROM time_events WHERE run = r.id)";
+    )), (SELECT count(*) FROM time_events WHERE run = r.id),
+    EXISTS (SELECT 1 FROM time_approval_streams WHERE run = r.id),
+    (SELECT count(*) FROM time_approvals WHERE run = r.id AND ended IS NULL)";
+
+const APPROVAL_COLUMNS: &str = "a.run, a.session, a.started, a.native_start, a.ended, a.resolution";
 
 pub(super) struct Store {
     db: Connection,
@@ -90,9 +119,64 @@ impl Store {
     }
 
     pub(super) fn finish_recording(&self, id: i64, elapsed: i64, exit_code: i64) -> Result<()> {
-        self.db.execute(
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
             "UPDATE time_runs SET elapsed = ?2, exit_code = ?3 WHERE id = ?1",
             params![id, elapsed, exit_code],
+        )?;
+        tx.execute(
+            "UPDATE time_approvals SET ended = max(started, ?2), resolution = ?3
+             WHERE run = ?1 AND ended IS NULL",
+            params![id, now(), Resolution::Ended.key()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn enable_approval_stream(&self, id: i64) -> Result<()> {
+        self.db
+            .execute("INSERT INTO time_approval_streams (run) VALUES (?1)", [id])?;
+        Ok(())
+    }
+
+    pub(super) fn link_stream_session(&self, run: i64, session: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO time_stream_sessions (run, session)
+             SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM time_runs WHERE id = ?1 AND elapsed IS NULL)
+             ON CONFLICT DO NOTHING",
+            params![run, session],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn start_approval(
+        &self,
+        run: i64,
+        request: &str,
+        session: &str,
+        started: i64,
+        native_start: bool,
+    ) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO time_approvals (run, request, session, started, native_start)
+             SELECT ?1, ?2, ?3, ?4, ?5
+             WHERE EXISTS (SELECT 1 FROM time_runs WHERE id = ?1 AND elapsed IS NULL)
+             ON CONFLICT DO NOTHING",
+            params![run, request, session, started, native_start],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn resolve_approval(
+        &self,
+        run: i64,
+        request: &str,
+        resolution: Resolution,
+    ) -> Result<()> {
+        self.db.execute(
+            "UPDATE time_approvals SET ended = max(started, ?3), resolution = ?4
+             WHERE run = ?1 AND request = ?2 AND ended IS NULL",
+            params![run, request, now(), resolution.key()],
         )?;
         Ok(())
     }
@@ -153,6 +237,8 @@ impl Store {
             "SELECT {RUN_COLUMNS} FROM time_runs r
              WHERE r.client = ?1 AND (
                 r.native_session = ?2 OR r.id IN (SELECT run FROM time_events WHERE session = ?2)
+                OR r.id IN (SELECT run FROM time_stream_sessions WHERE session = ?2)
+                OR r.id IN (SELECT run FROM time_approvals WHERE session = ?2)
              )
              ORDER BY r.id"
         ))?;
@@ -163,6 +249,8 @@ impl Store {
     pub(super) fn recording_sessions(&self, id: i64) -> Result<Vec<String>> {
         let mut stmt = self.db.prepare(
             "SELECT session FROM time_events WHERE run = ?1
+             UNION SELECT session FROM time_stream_sessions WHERE run = ?1
+             UNION SELECT session FROM time_approvals WHERE run = ?1
              UNION SELECT native_session FROM time_runs WHERE id = ?1 AND native_session IS NOT NULL
              ORDER BY 1",
         )?;
@@ -190,6 +278,35 @@ impl Store {
         let json = stmt.query_map([id], read_stored)?;
         read_events(json)
     }
+
+    pub(super) fn recording_approvals(&self, id: i64) -> Result<Vec<Approval>> {
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT {APPROVAL_COLUMNS} FROM time_approvals a WHERE a.run = ?1 ORDER BY a.started, a.id"
+        ))?;
+        let rows = stmt.query_map([id], read_approval)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(super) fn session_approvals(&self, client: Client, session: &str) -> Result<Vec<Approval>> {
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT {APPROVAL_COLUMNS} FROM time_approvals a JOIN time_runs r ON r.id = a.run
+             WHERE r.client = ?1 AND a.session = ?2 ORDER BY a.started, a.id"
+        ))?;
+        let rows = stmt.query_map(params![client.id(), session], read_approval)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+fn read_approval(row: &Row<'_>) -> rusqlite::Result<Approval> {
+    let resolution: Option<String> = row.get(5)?;
+    Ok(Approval {
+        run: row.get(0)?,
+        session: row.get(1)?,
+        start: row.get(2)?,
+        native_start: row.get(3)?,
+        end: row.get(4)?,
+        resolution: resolution.as_deref().map(Resolution::parse),
+    })
 }
 
 fn read_stored(row: &Row<'_>) -> rusqlite::Result<(i64, String)> {
@@ -223,5 +340,7 @@ fn read_run(row: &Row<'_>) -> rusqlite::Result<Run> {
         rejected: row.get(12)?,
         sessions: row.get(13)?,
         events: row.get(14)?,
+        approval_stream: row.get(15)?,
+        pending_approvals: row.get(16)?,
     })
 }

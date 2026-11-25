@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Show outstanding approval requests, reply timing, and request resolution
+  for recorded Codex app-server and Claude Code stream-json sessions.
+
 ## [0.3.0] - 2026-11-25
 
 - Record local native OpenTelemetry from subscription agent launches with

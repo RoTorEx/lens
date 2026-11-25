@@ -63,8 +63,9 @@ and retains its terminal, permissions, and exit status.
     lens time <session-id>
 
 In another terminal, run `lens`, select a session, and press `t` from Sessions
-or Context. Use `r` to refresh its timing, `o` for the native timeline, and
-`j` for the journal timeline. Press Esc to return. The run
+or Context. Use `r` to refresh its timing, `o` for the native timeline,
+`j` for the journal timeline, and `a` for recorded approval requests.
+Press Esc to return. The run
 number printed by `lens record` works even while the session journal is
 unavailable.
 
@@ -74,6 +75,12 @@ unavailable.
   the configured exporter reaches Lens. In headless Claude runs, the client
   can attribute a rule match to an earlier user decision. Question-tool
   counts cover explicit calls to that tool.
+- **Host approvals** appear when Lens records Codex app-server over stdio or
+  Claude Code with stream-json input and output. Time shows outstanding
+  approvals and the duration from request start to the host's reply. A host
+  can reply automatically. Codex supplies the request start when available.
+  Claude starts the clock when Lens receives the request. The open Time view
+  refreshes these recordings while they are active.
 - **Timing** shows the launch wall time, longest observed tool timing, and
   observed failures. Launch wall time includes startup, idle time, and
   shutdown. A launch can cover multiple session IDs.
@@ -84,13 +91,15 @@ unavailable.
   of timestamps. Journal fallback shows the gap between a tool call and its
   result. This gap can include permission, queue, and execution time.
 
-Lens opens an ephemeral OTLP/HTTP receiver on this machine during each measured
-launch. It stores allowlisted event metadata, timing, native session IDs, and
-client, harness, and project kernel versions in `index.sqlite3.time` next to the
-journal index. A `--db` override uses the corresponding sibling file. The
-receiver stores neither raw OTLP batches nor prompt text, arguments, results,
-and error messages. Codex may emit tool arguments on the loopback connection.
-Lens filters them before writing data.
+Lens opens an ephemeral OTLP/HTTP receiver on this machine when OTLP capture
+is enabled. It filters each batch in memory and writes allowlisted metadata,
+timing, native session IDs, and version tags to `index.sqlite3.time` next to the
+journal index. A `--db` override uses the corresponding sibling file. Codex
+may emit tool arguments on the loopback connection, where Lens filters them.
+The approval relay forwards native stream bytes unchanged and stores only
+session IDs, request fingerprints, timestamps, and reply categories.
+Ordinary interactive clients keep their native terminals and available OTLP
+or journal timing.
 
 The installed client's managed settings can determine its own export routing.
 Claude recording defaults to launch timing and the native journal. Lens

@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout};
@@ -15,6 +17,8 @@ pub struct View {
     reader: reader::Reader,
     journal: bool,
     otlp: bool,
+    approvals: bool,
+    next_refresh: Option<Instant>,
 }
 
 pub enum Action {
@@ -33,16 +37,25 @@ impl View {
             reader: reader::Reader::default(),
             journal: false,
             otlp: false,
+            approvals: false,
+            next_refresh: None,
         };
         view.reader
             .replace(vec![Line::styled("Loading timing…", MUTED).into()]);
         view
     }
 
+    pub fn refresh_due(&self) -> bool {
+        !self.pending && self.next_refresh.is_some_and(|at| at <= Instant::now())
+    }
+
     pub fn update(&mut self, report: anyhow::Result<Report>) {
         self.pending = false;
         match report {
             Ok(report) => {
+                self.next_refresh = report
+                    .live_approvals
+                    .then(|| Instant::now() + Duration::from_secs(2));
                 let position = self.reader.section_position().filter(|(name, _)| {
                     report
                         .rows
@@ -58,6 +71,10 @@ impl View {
                     .rows
                     .iter()
                     .any(|row| matches!(row, Row::Section("OTLP timeline")));
+                self.approvals = report
+                    .rows
+                    .iter()
+                    .any(|row| matches!(row, Row::Section("Approval stream")));
                 self.reader
                     .replace(report.rows.into_iter().map(row).collect());
                 if let Some((section, offset)) = position {
@@ -69,6 +86,8 @@ impl View {
             Err(_) => {
                 self.otlp = false;
                 self.journal = false;
+                self.approvals = false;
+                self.next_refresh = None;
                 self.reader.reset();
                 self.reader.replace(vec![
                     Line::styled("Timing is unavailable. Press r to try again.", MUTED).into(),
@@ -90,6 +109,9 @@ impl View {
                     self.reader.jump_to("Journal timeline")
                 }
                 KeyCode::Char('o' | 'щ') if self.otlp => self.reader.jump_to("OTLP timeline"),
+                KeyCode::Char('a' | 'ф') if self.approvals => {
+                    self.reader.jump_to("Approval stream")
+                }
                 KeyCode::Up => self.reader.move_by(-1),
                 KeyCode::Down => self.reader.move_by(1),
                 KeyCode::PageUp => self.reader.move_by(-(self.reader.page() as isize)),
@@ -124,6 +146,9 @@ impl View {
         }
         if self.otlp {
             keys.push_str(" · o OTLP");
+        }
+        if self.approvals {
+            keys.push_str(" · a approvals");
         }
         let keys = Paragraph::new(keys).style(TEXT).wrap(Wrap { trim: true });
         let footer_rows = keys

@@ -89,6 +89,12 @@ same plan. Compare the captured usage totals with the same session's journal.
   unavailable. A journal call-to-result interval can include waiting as well
   as tool execution. Only verified permission wait spans contribute to
   measured waiting, and parallel wait spans are merged before totaling.
+- Native stdio approval requests and replies form an independent timing
+  source. They link by exact session and request identity. A native request
+  timestamp takes precedence over stream arrival time. A live request stays
+  pending until the host replies or the client resolves it. A host can reply
+  automatically, so these durations describe the host rather than exclusively
+  the user. Stream payloads stay in the native communication channel.
 - Each launch carries client, installed harness and project kernel versions
   when available. Managed exporter restrictions remain in effect. Harness
   enforcement and shared hook changes are owned by VPM-55.

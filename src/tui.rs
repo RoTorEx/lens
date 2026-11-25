@@ -364,6 +364,9 @@ fn event_loop(
         if last_second != Some(second) {
             last_second = Some(second);
             draw = true;
+            if let Some(view) = timing.as_mut().filter(|view| view.refresh_due()) {
+                request_time(view, jobs);
+            }
         }
         for loaded in results.try_iter() {
             let loaded = match loaded {
