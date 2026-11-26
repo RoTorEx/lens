@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Show interactive workflows, key bindings and text command examples in
+  `lens --help`.
 - Find and refresh sessions in place, sort by peak input, and open exact
   receiving requests from linked tool results.
 - Browse recent recordings and weekly examples in the terminal, including
