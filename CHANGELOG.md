@@ -12,6 +12,8 @@
   baselines alongside readable ones.
 - Keep Context and Time on the same refreshed journal and skip known
   request-source boundaries when choosing a comparable rise.
+- Rebuild older journal indexes during an interruptible first load. Refresh
+  the weekly review before reopening examples whose journals have changed.
 - Add `lens review` and a versioned JSON evidence export for weekly harness
   reviews, including dated requests, scoped cache counters, startup
   measurements and timing coverage.
