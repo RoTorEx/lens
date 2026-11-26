@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-11-26
+
 - Show interactive workflows, key bindings and text command examples in
   `lens --help`.
 - Find and refresh sessions in place, sort by peak input, and open exact
