@@ -22,12 +22,37 @@ use clap::{Args, Parser, Subcommand};
 use index::{Index, Overview, Session};
 use journal::{Client, Discovery};
 
+const WORKFLOW_HELP: &str = "\
+Workflows
+  Find a session     Run lens in a terminal. Use / to search by name, project
+                     or ID. Press p to sort by peak, then Enter for Context.
+                     Click a tool result in Details to open its request.
+  Explain a rise     In Context, g jumps to the largest comparable rise and p
+                     to peak input. Use e for evidence and a for tool actions.
+                     Select a compaction to see the before and after counts.
+  Check startup      Use s for the first request and b for saved baselines.
+                     In Baselines, c marks a comparison reference and v saves
+                     the selected session if it is an eligible Codex control.
+  Measure a launch   Use lens record codex or lens record claude in the project.
+                     Run lens in a second terminal. Press l for recordings or
+                     t for session timing. In Time, j jumps to the journal,
+                     o to OTLP and a to approvals when those are available.
+  Review the week    Press w in Sessions. Click an example or use Tab and Enter
+                     to open its exact request.
+
+  Up/Down move  Tab focus  PgUp/PgDn scroll  Esc back  q quit
+  Press r to refresh where shown.
+
+Text command examples
+  lens list --since 30d --client codex
+  lens show ID --request N
+  lens startup list
+  lens time --run RUN
+  lens review --json
+  lens help COMMAND";
+
 #[derive(Parser)]
-#[command(
-    version,
-    about,
-    after_help = "Run lens in an interactive terminal to browse sessions. Use lens list for a text table."
-)]
+#[command(version, about, after_help = WORKFLOW_HELP)]
 struct Cli {
     /// Override the local SQLite index location.
     #[arg(long, global = true, value_name = "PATH")]

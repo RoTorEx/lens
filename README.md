@@ -8,6 +8,7 @@ and Codex sessions.
 
 Run `lens` to inspect existing sessions. Use `lens record codex` or
 `lens record claude` in a project to measure a new launch.
+Run `lens --help` for the command list, interactive workflows and key bindings.
 
 In Sessions, find a journal by name or project with /, switch between recent
 activity and peak input with p, or refresh with r. Click a row or move with
