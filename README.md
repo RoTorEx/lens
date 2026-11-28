@@ -14,9 +14,10 @@ Run `lens --help` for the command list, interactive workflows and key bindings.
 ## Dashboard
 
 `lens watch` serves a web dashboard on `127.0.0.1` (port 7341, or a free port
-when it is taken) and prints its link. Press Ctrl+C to stop it. `--since 30d`
-or `--all` sets the initial period. The server answers only requests addressed
-to that loopback host and sends no cross-origin headers.
+when it is taken) and prints its link. Press Ctrl+C to stop it. The command
+takes no options: choose the period, client and session in the browser. The
+server answers only requests addressed to that loopback host and sends no
+cross-origin headers.
 
 - **Sessions** lists the indexed journals for a period and client, with a
   search, a peak scatter against the 150k inspection threshold, the projects
@@ -33,8 +34,7 @@ light/dark toggle.
 
 ## Terminal viewer
 
-`lens watch --tui` opens the interactive terminal viewer, as does `lens` with
-no command in a terminal. In Sessions, find a journal by name or project with /, switch between recent
+`lens` with no command opens the interactive terminal viewer. In Sessions, find a journal by name or project with /, switch between recent
 activity and peak input with p, or refresh with r. Click a row or move with
 the arrows. Enter opens Context. Click a linked result in Details to open its
 receiving request, or use Tab, the arrows, and Enter.
@@ -124,7 +124,7 @@ When the local iTerm `codex-file-links` launcher points to Homebrew Codex,
 the vendor identity during MCP credential access. The recorded terminal uses
 Codex's standard file links.
 
-In another terminal, run `lens watch --tui`, select a session, and press `t` from Sessions
+In another terminal, run `lens`, select a session, and press `t` from Sessions
 or Context. Use `r` to refresh its timing, `o` for the native timeline,
 `j` for the session timeline, and `a` for recorded approval requests.
 Press l to open recent recordings, including launches without session

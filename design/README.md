@@ -24,8 +24,9 @@ missing or misleading before adding views.
   the binary and served with `tiny_http`. The board and the product share
   `tokens.css`, `components.css` and `lens.js`; only `fixture.js` is
   board-only.
-- **Command.** `lens watch` starts the server and prints the link.
-  `lens watch --tui` keeps the terminal viewer.
+- **Command.** `lens watch` takes no options, starts the server and prints
+  the link; filters live in the browser. `lens` with no command keeps the
+  terminal viewer.
 - **Prompt previews.** Sent only to the loopback page, as accepted with the
   design. The server checks the Host header and sends no cross-origin headers.
 - **List data.** Index data only. Real use showed hundreds of sessions per
