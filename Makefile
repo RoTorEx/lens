@@ -7,14 +7,24 @@ RELEASE_TARGET := aarch64-apple-darwin
 RELEASE_ARCHIVE := lens-macos-aarch64.tar.gz
 export CARGO_TARGET_DIR
 
-.PHONY: check build local install install-local install-release version package release release-push
+.PHONY: check check-design design design-tokens build local install install-local install-release version package release release-push
 
-check:
+check: check-design
 	sh -n scripts/release.sh
 	sh -n scripts/install-release.sh
 	cargo fmt --check
 	cargo clippy --locked --all-targets -- -D warnings
 	cargo test --locked
+
+check-design:
+	sh -n scripts/run-frameground.sh
+	node scripts/check-design.mjs
+
+design:
+	sh scripts/run-frameground.sh
+
+design-tokens:
+	node scripts/design-tokens.mjs
 
 build:
 	cargo build --locked --release

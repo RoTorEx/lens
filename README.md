@@ -292,6 +292,18 @@ Run `make local` from the checkout to install a development build in
 Product scope and accounting rules are in [BUSINESS.md](BUSINESS.md). Run
 make vibe-pull to refresh the local Vibecoding Kernel files when needed.
 
+### Design board
+
+The proposed web dashboard is drawn in `design/dashboard/`. Run `make design`
+with Node.js 22.12+ and npm, then open the
+[Lens board](http://127.0.0.1:5176/p/dashboard). The first run installs the
+pinned [Frameground](https://github.com/basta/frameground/tree/2a793cb792b27de277624fcd57fb64f5b4ff501a)
+viewer into `node_modules/.frameground/`. Each frame also opens directly from
+disk. After editing the `DESIGN.md` front matter run `make design-tokens`.
+`make check` includes `make check-design`, which verifies frame registration,
+layout and token-only styling. See [design/README.md](design/README.md) for
+the plan and open decisions.
+
 ## Install and update
 
 On Apple Silicon macOS, run `make install` from the checkout to install the

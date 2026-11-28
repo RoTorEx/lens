@@ -1,0 +1,8 @@
+{
+  "frames": [
+    { "id": "sessions", "name": "Sessions · light", "file": "sessions.html" },
+    { "id": "sessions-dark", "name": "Sessions · dark", "file": "sessions-dark.html" },
+    { "id": "session", "name": "Session · peak request", "file": "session.html" },
+    { "id": "session-dark", "name": "Session · dark", "file": "session-dark.html" }
+  ]
+}

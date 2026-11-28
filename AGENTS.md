@@ -18,6 +18,7 @@ This project uses committed local copies of the Vibecoding Kernel.
   `.vibe/kernel/EVOLUTION.md`.
 - For product behavior or domain logic, read `BUSINESS.md` and only the relevant
   module from `business/*`.
+- For dashboard design or web UI work, read `design/AGENTS.md`.
 - Do not edit `.vibe/kernel/*` manually or read the parent kernel during normal
   work. Refresh the local copy with `make vibe-pull`.
 - When a reusable workflow improvement belongs in the parent, run
