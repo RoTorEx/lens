@@ -7,6 +7,9 @@
   composition of a selected request and a call tree of what each request
   added. `lens watch` takes no options; filters live in the browser. `lens`
   with no command still opens the terminal viewer.
+- Show a session as iterations: a stepped input chart with compaction resets,
+  a `/context`-style breakdown of the selected request, and a tree of each
+  request's tool calls in order with result sizes.
 
 - Identify images and documents in Context and request evidence, with names
   from linked tool results and token estimates limited to visible text.

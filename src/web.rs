@@ -50,9 +50,11 @@ pub fn run(db: &Path, sources: Sources, out: &mut dyn Write) -> Result<()> {
     out.flush()?;
     let mut app = App {
         index,
+        db: db.to_owned(),
         sources,
         port,
         projects: HashMap::new(),
+        details: HashMap::new(),
     };
     for request in server.incoming_requests() {
         let response = app.route(&request);
@@ -63,9 +65,11 @@ pub fn run(db: &Path, sources: Sources, out: &mut dyn Write) -> Result<()> {
 
 struct App {
     index: Index,
+    db: PathBuf,
     sources: Sources,
     port: u16,
     projects: HashMap<String, String>,
+    details: HashMap<String, (crate::journal::FileStamp, Value)>,
 }
 
 type Reply = Response<Cursor<Vec<u8>>>;
@@ -170,6 +174,7 @@ impl App {
         let overview = self.index.overview(cutoff, client, true)?;
         let series = self.index.input_series(cutoff, client)?;
         let titles = crate::titles::read(&self.sources.codex, &overview.sessions);
+        let recorded = recorded_sessions(&self.db);
         let mut sessions = Vec::with_capacity(overview.sessions.len());
         for session in &overview.sessions {
             let inputs = series
@@ -199,6 +204,7 @@ impl App {
                 "compactions": session.compactions,
                 "span": span(session),
                 "growth": downsample(inputs, GROWTH_POINTS),
+                "recorded": recorded.contains(&(session.client.id().to_owned(), session.native_id().to_owned())),
             }));
         }
         Ok(json!({
@@ -215,7 +221,15 @@ impl App {
         let key = self.index.session(id)?.key;
         self.index.refresh_session(&key)?;
         let (session, requests, compactions) = self.index.timeline(&key)?;
+        if let Some((stamp, value)) = self.details.get(&key)
+            && *stamp == session.stamp
+        {
+            let mut value = value.clone();
+            value["now"] = json!(Utc::now().timestamp_millis());
+            return Ok(value);
+        }
         let attribution = detail::collect(&session, &requests, &compactions).ok();
+        let context = crate::messages::collect(&session, &requests, attribution.as_ref())?;
         let titles = crate::titles::read(&self.sources.codex, std::slice::from_ref(&session));
         let project = self.project(session.cwd.as_deref());
         let epoch = |offset: i64| compactions.partition_point(|marker| *marker <= offset);
@@ -230,26 +244,31 @@ impl App {
             let outputs = attribution.as_ref().and_then(|a| a.by_request.get(i));
             let change =
                 detail::request_change(previous, request, outputs.map(Vec::as_slice), &compactions);
-            let results = outputs.map_or_else(Vec::new, |outputs| {
-                outputs
-                    .iter()
-                    .map(|output| {
-                        json!({
-                            "tool": output.tool.name(),
-                            "description": output.description(),
-                            "value": output.estimate,
-                            "attach": output.has_attachments(),
-                            "from": output.issuer.map(|issuer| issuer + 1),
-                            "partial": !output.complete(),
-                        })
-                    })
-                    .collect()
-            });
-            let calls = attribution
+            let issued = attribution
                 .as_ref()
                 .and_then(|a| a.calls_by_request.get(i))
-                .map(|calls| detail::call_summary(calls))
-                .unwrap_or_default();
+                .map_or_else(Vec::new, |calls| {
+                    calls
+                        .iter()
+                        .map(|call| {
+                            let (to, state) = match call.result {
+                                detail::ResultState::Linked { request, .. } => {
+                                    (Some(request + 1), "linked")
+                                }
+                                detail::ResultState::Unlinked => (None, "unlinked"),
+                                detail::ResultState::Unobserved => (None, "unobserved"),
+                            };
+                            json!({
+                                "tool": call.tool.name(),
+                                "description": call.tool.description,
+                                "value": call.estimate,
+                                "to": to,
+                                "state": state,
+                                "attach": call.attachments,
+                            })
+                        })
+                        .collect()
+                });
             rows.push(json!({
                 "n": i + 1,
                 "at": request.at,
@@ -257,24 +276,30 @@ impl App {
                 "input": request.usage.input,
                 "output": request.usage.output,
                 "cached": request.usage.cached,
+                "window": context.windows.get(i).copied().flatten(),
                 "delta": change.delta,
                 "comparable": previous.is_some_and(|p| detail::comparable_rise(p, request, &compactions).is_some()),
                 "segmentStart": previous.is_some_and(|p| epoch(p.offset) != epoch(request.offset)),
                 "modelChanged": change.model_changed,
                 "turn": prompts.partition_point(|prompt| prompt.offset < request.offset),
-                "results": results,
-                "calls": calls,
+                "issued": issued,
                 "unattributed": change.unattributed,
             }));
         }
-        let after = compaction_points(&requests, &compactions);
+        let messages: Vec<_> = context
+            .messages
+            .iter()
+            .map(|m| json!({ "n": m.request, "kind": m.kind.id(), "tool": m.tool, "label": m.label, "tokens": m.tokens }))
+            .collect();
         let turns: Vec<_> = prompts
             .iter()
             .enumerate()
             .map(|(i, prompt)| json!({ "n": i + 1, "prompt": prompt.preview }))
             .collect();
-        Ok(json!({
+        let (startup, capacity) = self.startup(&session, requests.first());
+        let value = json!({
             "now": Utc::now().timestamp_millis(),
+            "version": 2,
             "id": session.key,
             "short": session.short_id(),
             "name": titles.get(&session.key).cloned().unwrap_or_else(|| session.project().to_owned()),
@@ -283,42 +308,110 @@ impl App {
             "model": session.model,
             "created": session.started,
             "last": session.last_request.or(session.ended),
-            "cacheShare": cache_share(&session),
-            "sumInput": requests.iter().map(|r| r.usage.input).sum::<i64>(),
             "span": span(&session),
+            "recorded": recorded_sessions(&self.db).contains(&(session.client.id().to_owned(), session.native_id().to_owned())),
+            "capacity": capacity,
+            "startup": startup,
+            "membership": if session.client == Client::Claude { "snapshot" } else { "journal-order" },
             "requests": rows,
-            "compactions": after,
+            "compactions": compaction_points(&requests, &compactions),
             "turns": turns,
-            "startup": self.startup(&session, requests.first()),
+            "messages": messages,
             "gaps": attribution.as_ref().map_or_else(
                 || json!({ "unavailable": true }),
                 |a| json!({ "unmatched": a.unmatched, "partial": a.partial, "unassignedCalls": a.unassigned_calls }),
             ),
-        }))
+        });
+        self.details.insert(key, (session.stamp, value.clone()));
+        Ok(value)
     }
 
-    fn startup(&self, session: &Session, first: Option<&Request>) -> Value {
-        let Some(first) = first else {
-            return json!({ "method": "none", "items": [] });
+    /// Startup categories and a context window to show with them. Codex
+    /// categories are estimated from the journal; Claude categories and the
+    /// window come from the newest saved baseline of the same model, which is
+    /// a reference rather than a measurement of this session.
+    fn startup(&self, session: &Session, first: Option<&Request>) -> (Value, Value) {
+        let groups = |categories: &[crate::startup::Category]| {
+            categories
+                .iter()
+                .filter(|category| !category.deferred && category.tokens > 0)
+                .map(|category| {
+                    let items: Vec<_> = category
+                        .sources
+                        .iter()
+                        .filter_map(|source| {
+                            Some(json!({ "name": source.name, "tokens": source.tokens? }))
+                        })
+                        .collect();
+                    let items = if items.is_empty() {
+                        vec![json!({ "name": category.name, "tokens": category.tokens })]
+                    } else {
+                        items
+                    };
+                    json!({ "group": category.name, "tokens": category.tokens, "items": items })
+                })
+                .collect::<Vec<_>>()
         };
-        let instructions = (session.client == Client::Codex)
-            .then(|| crate::startup::core_instructions(&self.sources.codex, Client::Codex))
-            .flatten();
-        let sample = crate::startup::from_session(session, first, instructions.as_deref())
-            .ok()
-            .flatten();
-        match sample {
-            Some(sample) => json!({
-                "method": "estimate",
-                "coldStart": sample.cold_start,
-                "items": sample.snapshot.categories.iter()
-                    .filter(|category| !category.deferred && category.tokens > 0)
-                    .map(|category| json!({ "name": category.name, "tokens": category.tokens }))
-                    .collect::<Vec<_>>(),
-            }),
-            None => json!({ "method": "first-request", "items": [] }),
+        match session.client {
+            Client::Codex => {
+                let instructions =
+                    crate::startup::core_instructions(&self.sources.codex, Client::Codex);
+                let sample = first.and_then(|first| {
+                    crate::startup::from_session(session, first, instructions.as_deref())
+                        .ok()
+                        .flatten()
+                });
+                let startup = sample.map_or_else(
+                    || json!({ "source": "first-request", "groups": [] }),
+                    |sample| json!({ "source": "estimate", "groups": groups(&sample.snapshot.categories) }),
+                );
+                (startup, Value::Null)
+            }
+            Client::Claude => {
+                let baseline = self.index.read_baselines().ok().and_then(|(baselines, _)| {
+                    baselines.into_iter().find(|baseline| {
+                        baseline.snapshot.client == Client::Claude
+                            && Some(baseline.snapshot.model.as_str()) == session.model.as_deref()
+                    })
+                });
+                match baseline {
+                    Some(baseline) => (
+                        json!({ "source": "baseline", "groups": groups(&baseline.snapshot.categories) }),
+                        baseline.snapshot.capacity.map_or(
+                            Value::Null,
+                            |tokens| json!({ "tokens": tokens, "source": "baseline" }),
+                        ),
+                    ),
+                    None => (
+                        json!({ "source": "first-request", "groups": [] }),
+                        Value::Null,
+                    ),
+                }
+            }
         }
     }
+}
+
+/// Client and native ID of every session that a Lens recording observed.
+fn recorded_sessions(db: &Path) -> std::collections::HashSet<(String, String)> {
+    let mut path = db.as_os_str().to_owned();
+    path.push(".time");
+    let Ok(conn) =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return Default::default();
+    };
+    let query = "SELECT r.client, r.native_session FROM time_runs r WHERE r.native_session IS NOT NULL
+                 UNION SELECT r.client, e.session FROM time_events e JOIN time_runs r ON r.id = e.run
+                  WHERE e.session IS NOT NULL";
+    let Ok(mut stmt) = conn.prepare(query) else {
+        return Default::default();
+    };
+    stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })
+    .map(|rows| rows.filter_map(Result::ok).collect())
+    .unwrap_or_default()
 }
 
 fn cache_share(session: &Session) -> Option<f64> {

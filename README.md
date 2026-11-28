@@ -23,11 +23,15 @@ cross-origin headers.
   search, a peak scatter against the 150k inspection threshold, the projects
   with the most sessions and a sortable table. Click a row or a point to open
   the session.
-- **Session** shows headline figures, input per request with compactions,
-  the peak and the largest comparable rise, the composition of the selected
-  request, a call tree of what each request added, the selected request's
-  linked results and the largest rises. Click the chart, a tree block or a rise
-  to select a request; use ← and → to step and Esc to zoom out of the tree.
+- **Session** shows the session as iterations: one user message and every
+  request until the next. The chart draws input per request as steps over
+  shaded iteration bands, with each compaction as a labelled reset and the
+  window when it is known; Composition stacks the estimated categories for
+  Claude. The panel on the right breaks down the selected request like
+  `/context`: a window grid and categories that expand into startup groups,
+  tools, files and commands. The tree lists iterations, their requests and
+  the tools each request called, in order, with result sizes. Click the
+  chart or a request, or use ← and →, to select a request.
 
 Refresh rereads the journals. The dashboard follows the system theme and has a
 light/dark toggle.

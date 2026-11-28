@@ -803,25 +803,37 @@ fn watch_serves_the_dashboard_and_session_data_on_loopback() {
     assert_eq!(session["compactions"], json!([3]));
     assert_eq!(requests[3]["segmentStart"], true);
     assert_eq!(requests[3]["comparable"], false);
-    let linked = requests
+    assert_eq!(session["version"], 2);
+    assert_eq!(session["recorded"], false);
+    assert_eq!(session["membership"], "journal-order");
+    let (issuer, call) = requests
         .iter()
         .flat_map(|r| {
-            r["results"]
+            r["issued"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .map(move |x| (r["n"].clone(), x))
         })
         .find(|(_, x)| x["tool"] == "exec_command")
-        .expect("the tool result is linked to a later request");
-    assert_eq!(linked.1["value"], 2);
+        .expect("the request that issued the call lists it");
+    assert_eq!(call["value"], 2);
+    assert_eq!(call["state"], "linked");
+    assert!(call["description"].as_str().unwrap().contains("npm test"));
+    assert!(call["to"].as_u64().unwrap() > issuer.as_u64().unwrap());
+    let messages = session["messages"].as_array().unwrap();
+    let result = messages
+        .iter()
+        .find(|m| m["kind"] == "result" && m["tool"] == "exec_command")
+        .expect("the linked result is a message of its receiving request");
+    assert_eq!(result["tokens"], 2);
+    assert_eq!(result["n"], call["to"]);
     assert!(
-        linked.1["description"]
-            .as_str()
-            .unwrap()
-            .contains("npm test")
+        messages
+            .iter()
+            .any(|m| m["kind"] == "call" && m["tool"] == "exec_command")
     );
-    assert!(linked.1["from"].as_u64().unwrap() < linked.0.as_u64().unwrap());
+    assert!(messages.iter().all(|m| m["n"].as_u64().unwrap() > 1));
     let (status, body) = http_get(port, address, "/api/session?id=nope");
     assert_eq!(status, 500);
     assert!(body.contains("was not found"));

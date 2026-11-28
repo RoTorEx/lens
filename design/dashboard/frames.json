@@ -12,23 +12,13 @@
     },
     {
       "id": "session",
-      "name": "Session \u00b7 peak request",
+      "name": "Session \u00b7 iterations",
       "file": "session.html"
     },
     {
       "id": "session-dark",
       "name": "Session \u00b7 dark",
       "file": "session-dark.html"
-    },
-    {
-      "id": "session-v2",
-      "name": "Session v2 \u00b7 iterations",
-      "file": "session-v2.html"
-    },
-    {
-      "id": "session-v2-dark",
-      "name": "Session v2 \u00b7 dark",
-      "file": "session-v2-dark.html"
     }
   ]
 }

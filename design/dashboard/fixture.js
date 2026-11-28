@@ -52,10 +52,6 @@
     'Add a fixture with two compactions',
   ];
 
-  const STARTUP = {
-    claude: [],
-    codex: [['Instruction envelope', 5200], ['Skill catalog', 1900], ['Tool schemas', 7400], ['Opening messages', 900]],
-  };
   const TOOLS = {
     claude: [
       ['Read', 30, [1200, 15000], ['src/tui/context.rs', 'src/index.rs', 'BUSINESS.md', 'design/AGENTS.md', 'src/journal.rs', 'README.md']],
@@ -86,73 +82,6 @@
     return list[list.length - 1];
   };
 
-  function build(row) {
-    const [id, name, project, client, model, ageMin, durMin, size] = row;
-    const r = rng(hash(id));
-    const last = NOW - ageMin * MIN;
-    const created = last - durMin * MIN;
-    const startupItems = STARTUP[client];
-    const startup = client === 'codex' ? startupItems.reduce((t, [, v]) => t + v, 0) + 2100 : 21700;
-    const tiny = size === 0;
-    const turnCount = tiny ? 1 : Math.max(2, Math.round((5 + r() * 6) * size));
-    const requests = [];
-    const compactions = [];
-    const turns = [];
-    let input = 0;
-    let previousOutput = 0;
-    let compactNext = false;
-    for (let t = 0; t < turnCount; t++) {
-      const prompt = tiny ? 'hi' : PROMPTS[(hash(id) + t * 7) % PROMPTS.length];
-      turns.push({ n: t + 1, prompt });
-      const promptTokens = tiny ? 4 : between(r, [60, 1400]);
-      const count = tiny ? 1 : 2 + Math.floor(r() * 8 * Math.min(size, 1.2));
-      for (let k = 0; k < count; k++) {
-        const n = requests.length + 1;
-        const results = [];
-        const callCount = tiny || k === 0 ? 0 : Math.floor(r() * 3.2);
-        for (let c = 0; c < callCount; c++) {
-          const tool = weighted(r, TOOLS[client]);
-          const target = pick(r, tool[3]);
-          results.push({ tool: tool[0], description: `${tool[0]} · ${target}${tool[4] ? ' · 1 image' : ''}`, value: between(r, tool[2]), attach: !!tool[4], from: n - 1, partial: false });
-        }
-        const linked = results.reduce((t, x) => t + x.value, 0);
-        const noise = tiny ? 0 : (r() < 0.05 ? between(r, [2500, 7000]) : Math.round((r() - 0.4) * 900));
-        const previous = requests[requests.length - 1];
-        let segmentStart = false;
-        if (!previous) input = startup + promptTokens;
-        else if (compactNext) { input = startup + between(r, [6000, 11000]); segmentStart = true; compactNext = false; }
-        else input = input + linked + previousOutput + (k === 0 ? promptTokens : 0) + noise;
-        const delta = previous ? input - previous.input : null;
-        const comparable = !!previous && !segmentStart && delta > 0;
-        const output = tiny ? 9 : between(r, [80, 1100]);
-        requests.push({
-          n, at: 0, model, input, output, cached: Math.round(input * 0.93), delta, comparable, segmentStart,
-          modelChanged: false, turn: t + 1, results,
-          calls: '', unattributed: comparable ? delta - linked : null,
-        });
-        previousOutput = output;
-        if (input > COMPACT_AT) { compactions.push(n); compactNext = true; }
-      }
-    }
-    requests.forEach((q, i) => { q.at = Math.round(created + ((i + 0.5) / requests.length) * (last - created)); });
-    requests.forEach((q, i) => {
-      const next = requests[i + 1];
-      if (next) q.calls = next.results.map((x) => x.description).join('  ·  ');
-    });
-    return {
-      now: NOW, id: `${client}:${id}`, short: id, name, project: `~/Documents/WorkSpace/Development/personal/projects/${project}`,
-      client, model, created, last, cacheShare: tiny ? null : 0.86 + r() * 0.11,
-      sumInput: requests.reduce((t, q) => t + q.input, 0), span: last - created,
-      requests, compactions, turns,
-      startup: client === 'codex'
-        ? { method: 'estimate', coldStart: true, items: startupItems.map(([n, tokens]) => ({ name: n, tokens })) }
-        : { method: 'first-request', items: [] },
-      gaps: { unmatched: 0, partial: 0, unassignedCalls: 0 },
-    };
-  }
-
-  const DETAILS = ROWS.map(build);
-
   const summary = (d) => {
     const inputs = d.requests.map((q) => q.input);
     const peak = Math.max(...inputs);
@@ -160,7 +89,7 @@
       id: d.id, short: d.short, name: d.name, project: d.project, client: d.client, model: d.model,
       created: d.created, last: d.last, requests: d.requests.length, peak,
       peakRequest: inputs.indexOf(peak) + 1, sumInput: d.sumInput, cacheShare: d.cacheShare,
-      compactions: d.compactions.length, span: d.span, growth: inputs,
+      compactions: d.compactions.length, span: d.span, growth: inputs, recorded: d.recorded,
     };
   };
 
@@ -249,7 +178,8 @@
     return {
       now: NOW, version: 2, id: `${client}:${id}`, short: id, name, client, model, created, last,
       project: `~/Documents/WorkSpace/Development/personal/projects/${project}`,
-      recorded: hash(id) % 3 === 0, span: last - created,
+      recorded: hash(id) % 3 === 0, span: last - created, cacheShare: tiny ? null : 0.86 + r() * 0.11,
+      sumInput: requests.reduce((u, q) => u + q.input, 0),
       capacity: client === 'codex' ? { tokens: window, source: 'journal' } : { tokens: window, source: 'baseline' },
       startup: { source: client === 'codex' ? 'estimate' : 'baseline', groups },
       requests, compactions, turns, messages,
@@ -262,16 +192,13 @@
   window.LensFixture = {
     sessions({ period = '7d', client = 'all', state } = {}) {
       const days = { '24h': 1, '7d': 7, '30d': 30, all: Infinity }[period] ?? 7;
-      const sessions = state === 'empty' ? [] : DETAILS
+      const sessions = state === 'empty' ? [] : DETAILS_V2
         .filter((d) => (NOW - d.last) / (1440 * MIN) <= days && (client === 'all' || d.client === client))
         .map(summary);
       return { now: NOW, sessions, empty: 0, unreadable: 0, roots: 2 };
     },
-    sessionV2(id) {
-      return DETAILS_V2.find((d) => d.id === id || d.short === id) || DETAILS_V2[0];
-    },
     session(id) {
-      const found = DETAILS.find((d) => d.id === id || d.short === id) || DETAILS[0];
+      const found = DETAILS_V2.find((d) => d.id === id || d.short === id) || DETAILS_V2[0];
       return found;
     },
   };
