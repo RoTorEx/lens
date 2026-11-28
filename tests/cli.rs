@@ -821,23 +821,118 @@ fn watch_serves_the_dashboard_and_session_data_on_loopback() {
     assert_eq!(call["state"], "linked");
     assert!(call["description"].as_str().unwrap().contains("npm test"));
     assert!(call["to"].as_u64().unwrap() > issuer.as_u64().unwrap());
-    let messages = session["messages"].as_array().unwrap();
-    let result = messages
+    let to = call["to"].as_u64().unwrap();
+    let ctx = &requests[to as usize - 1]["ctx"];
+    assert_eq!(ctx["exact"], false);
+    assert_eq!(ctx["tokens"]["result"], 2);
+    let (status, body) = http_get(port, address, &format!("/api/context?id={id}&n={to}"));
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("fixture-secret"));
+    let context: Value = serde_json::from_str(&body).unwrap();
+    let items = context["items"].as_array().unwrap();
+    let result = items
         .iter()
         .find(|m| m["kind"] == "result" && m["tool"] == "exec_command")
-        .expect("the linked result is a message of its receiving request");
+        .expect("the linked result is part of its receiving request");
     assert_eq!(result["tokens"], 2);
-    assert_eq!(result["n"], call["to"]);
     assert!(
-        messages
+        items
             .iter()
             .any(|m| m["kind"] == "call" && m["tool"] == "exec_command")
     );
-    assert!(messages.iter().all(|m| m["n"].as_u64().unwrap() > 1));
     let (status, body) = http_get(port, address, "/api/session?id=nope");
     assert_eq!(status, 500);
     assert!(body.contains("was not found"));
     drop(server);
+}
+
+fn body_hash(body: &Value) -> String {
+    format!("{:x}", Sha256::digest(serde_json::to_vec(body).unwrap()))
+}
+
+#[test]
+fn watch_reconstructs_exact_claude_requests_from_snapshots() {
+    use std::io::BufRead;
+    let fixture = Fixture::new();
+    let prompt = json!({"role":"user","content":"Explain the index"});
+    let call = json!({"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/fixtures/alpha/src/index.rs"}});
+    let reply = json!({"role":"assistant","content":[call.clone()]});
+    let result = json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"fn index() { /* a long file */ }"}]});
+    let shape = json!({"system":[{"type":"text","text":"You are a coding agent."}],
+        "tools":[{"name":"Read","description":"Read a file","input_schema":{"type":"object"}},
+                 {"name":"mcp__linear__list","description":"List issues","input_schema":{"type":"object"}}]});
+    let line = |kind: &str, extra: Value| {
+        let mut value = json!({"type": kind, "sessionId": "abcd", "timestamp": "2026-07-20T12:00:00Z", "cwd": "/fixtures/alpha"});
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        value
+    };
+    let usage = |input: i64| json!({"input_tokens": input, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 30, "output_tokens_details": {"thinking_tokens": 0}});
+    fixture.journal(
+        ".claude/projects/demo/abcd.jsonl",
+        &[
+            line("api-request-shape", json!({"shapeHash": "S1", "shape": shape})),
+            line("user", json!({"uuid": "u1", "message": prompt})),
+            line("api-request", json!({"id": "R1", "shapeHash": "S1", "keep": 0, "tail": [body_hash(&prompt)]})),
+            line("assistant", json!({"requestId": "q1", "requestRef": "R1", "message": {"id": "m1", "model": "claude-fixture", "usage": usage(400), "content": [call]}})),
+            line("user", json!({"uuid": "u2", "message": result})),
+            line("api-request", json!({"id": "R2", "base": "R1", "shapeHash": "S1", "keep": 1, "tail": [body_hash(&reply), body_hash(&result)]})),
+            line("assistant", json!({"requestId": "q2", "requestRef": "R2", "message": {"id": "m2", "model": "claude-fixture", "usage": usage(460), "content": [{"type": "text", "text": "It builds the index."}]}})),
+        ],
+    );
+    let mut child = fixture
+        .command()
+        .args(["watch"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let _server = Server(child);
+    let mut first = String::new();
+    std::io::BufReader::new(stdout)
+        .read_line(&mut first)
+        .unwrap();
+    let address = first
+        .trim()
+        .strip_prefix("Lens dashboard: http://")
+        .unwrap()
+        .trim_end_matches('/')
+        .to_owned();
+    let port: u16 = address.rsplit(':').next().unwrap().parse().unwrap();
+
+    let (status, body) = http_get(port, &address, "/api/session?id=abcd");
+    assert_eq!(status, 200, "{body}");
+    let session: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(session["membership"], "snapshot");
+    assert_eq!(session["exactRequests"], 2);
+    let groups: Vec<&str> = session["startup"]["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["group"].as_str().unwrap())
+        .collect();
+    assert_eq!(groups, ["System prompt", "System tools", "MCP tools"]);
+    let second = &session["requests"][1]["ctx"];
+    assert_eq!(second["exact"], true);
+    assert_eq!(second["missing"], 0);
+    assert!(second["startup"].as_i64().unwrap() > 0);
+    for kind in ["prompt", "call", "result"] {
+        assert!(
+            second["tokens"][kind].as_i64().unwrap() > 0,
+            "{kind} in {second}"
+        );
+    }
+    assert_eq!(session["requests"][0]["ctx"]["tokens"]["result"], 0);
+
+    let (_, body) = http_get(port, &address, "/api/context?id=abcd&n=2");
+    let items: Value = serde_json::from_str(&body).unwrap();
+    let items = items["items"].as_array().unwrap();
+    let kinds: Vec<&str> = items.iter().map(|i| i["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["prompt", "call", "result"]);
+    assert_eq!(items[0]["label"], "Explain the index");
+    assert!(items[2]["label"].as_str().unwrap().starts_with("Read"));
 }
 
 #[test]

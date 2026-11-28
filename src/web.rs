@@ -55,6 +55,7 @@ pub fn run(db: &Path, sources: Sources, out: &mut dyn Write) -> Result<()> {
         port,
         projects: HashMap::new(),
         details: HashMap::new(),
+        contexts: HashMap::new(),
     };
     for request in server.incoming_requests() {
         let response = app.route(&request);
@@ -70,7 +71,10 @@ struct App {
     port: u16,
     projects: HashMap<String, String>,
     details: HashMap<String, (crate::journal::FileStamp, Value)>,
+    contexts: HashMap<String, (crate::journal::FileStamp, std::rc::Rc<Computed>)>,
 }
+
+type Computed = (crate::messages::Ordered, Option<crate::snapshot::Snapshot>);
 
 type Reply = Response<Cursor<Vec<u8>>>;
 
@@ -129,6 +133,11 @@ impl App {
             "/assets/components.css" => reply(200, "text/css; charset=utf-8", COMPONENTS_CSS),
             "/assets/lens.js" => reply(200, "text/javascript; charset=utf-8", LENS_JS),
             "/api/sessions" => self.api(|app| app.sessions(&query)),
+            "/api/context" => self.api(|app| {
+                let id = query.get("id").map(String::as_str).unwrap_or_default();
+                let n = query.get("n").and_then(|n| n.parse().ok()).unwrap_or(0);
+                app.context(id, n)
+            }),
             "/api/session" => self.api(|app| {
                 let id = query.get("id").map(String::as_str).unwrap_or_default();
                 app.session(id)
@@ -218,7 +227,7 @@ impl App {
 
     fn session(&mut self, id: &str) -> Result<Value> {
         anyhow::ensure!(!id.is_empty(), "a session ID is required");
-        let key = self.index.session(id)?.key;
+        let key = self.find(id)?;
         self.index.refresh_session(&key)?;
         let (session, requests, compactions) = self.index.timeline(&key)?;
         if let Some((stamp, value)) = self.details.get(&key)
@@ -229,7 +238,34 @@ impl App {
             return Ok(value);
         }
         let attribution = detail::collect(&session, &requests, &compactions).ok();
-        let context = crate::messages::collect(&session, &requests, attribution.as_ref())?;
+        let ordered =
+            crate::messages::ordered(&session, &requests, &compactions, attribution.as_ref())?;
+        let snapshot = if session.client == Client::Claude {
+            crate::snapshot::collect(&session, &requests).ok().flatten()
+        } else {
+            None
+        };
+        let ctx = |i: usize| match snapshot.as_ref().and_then(|s| s.sums[i].as_ref()) {
+            Some(sums) => {
+                let shape = snapshot.as_ref().and_then(|s| s.shape_of[i]);
+                let startup = shape.map(|k| {
+                    snapshot
+                        .as_ref()
+                        .map_or(0, |s| s.shapes[k].iter().map(|g| g.total()).sum::<i64>())
+                });
+                let mut value = sums.json();
+                value["exact"] = json!(true);
+                value["startup"] = json!(startup);
+                value["shape"] = json!(shape);
+                value
+            }
+            None => {
+                let mut value = ordered.sums[i].json();
+                value["exact"] = json!(false);
+                value["startup"] = Value::Null;
+                value
+            }
+        };
         let titles = crate::titles::read(&self.sources.codex, std::slice::from_ref(&session));
         let project = self.project(session.cwd.as_deref());
         let epoch = |offset: i64| compactions.partition_point(|marker| *marker <= offset);
@@ -276,7 +312,8 @@ impl App {
                 "input": request.usage.input,
                 "output": request.usage.output,
                 "cached": request.usage.cached,
-                "window": context.windows.get(i).copied().flatten(),
+                "window": ordered.windows.get(i).copied().flatten(),
+                "ctx": ctx(i),
                 "delta": change.delta,
                 "comparable": previous.is_some_and(|p| detail::comparable_rise(p, request, &compactions).is_some()),
                 "segmentStart": previous.is_some_and(|p| epoch(p.offset) != epoch(request.offset)),
@@ -286,17 +323,29 @@ impl App {
                 "unattributed": change.unattributed,
             }));
         }
-        let messages: Vec<_> = context
-            .messages
-            .iter()
-            .map(|m| json!({ "n": m.request, "kind": m.kind.id(), "tool": m.tool, "label": m.label, "tokens": m.tokens }))
-            .collect();
         let turns: Vec<_> = prompts
             .iter()
             .enumerate()
             .map(|(i, prompt)| json!({ "n": i + 1, "prompt": prompt.preview }))
             .collect();
-        let (startup, capacity) = self.startup(&session, requests.first());
+        let (mut startup, capacity) = self.startup(&session, requests.first());
+        let exact = snapshot
+            .as_ref()
+            .map_or(0, |s| s.sums.iter().filter(|sums| sums.is_some()).count());
+        let shapes: Vec<Value> = snapshot.as_ref().map_or_else(Vec::new, |s| {
+            s.shapes
+                .iter()
+                .map(|groups| {
+                    json!(groups.iter().map(|g| json!({
+                        "group": g.name,
+                        "items": g.items.iter().map(|(name, tokens)| json!({ "name": name, "tokens": tokens })).collect::<Vec<_>>(),
+                    })).collect::<Vec<_>>())
+                })
+                .collect()
+        });
+        if let Some(last) = shapes.last() {
+            startup = json!({ "source": "request", "groups": last });
+        }
         let value = json!({
             "now": Utc::now().timestamp_millis(),
             "version": 2,
@@ -312,18 +361,59 @@ impl App {
             "recorded": recorded_sessions(&self.db).contains(&(session.client.id().to_owned(), session.native_id().to_owned())),
             "capacity": capacity,
             "startup": startup,
-            "membership": if session.client == Client::Claude { "snapshot" } else { "journal-order" },
+            "membership": if exact * 2 > requests.len() { "snapshot" } else { "journal-order" },
+            "exactRequests": exact,
+            "calibration": snapshot.as_ref().map(|s| s.ratio),
+            "shapes": shapes,
             "requests": rows,
             "compactions": compaction_points(&requests, &compactions),
             "turns": turns,
-            "messages": messages,
-            "gaps": attribution.as_ref().map_or_else(
+                        "gaps": attribution.as_ref().map_or_else(
                 || json!({ "unavailable": true }),
                 |a| json!({ "unmatched": a.unmatched, "partial": a.partial, "unassignedCalls": a.unassigned_calls }),
             ),
         });
-        self.details.insert(key, (session.stamp, value.clone()));
+        self.details
+            .insert(key.clone(), (session.stamp, value.clone()));
+        if self.contexts.len() >= 3 {
+            self.contexts.clear();
+        }
+        self.contexts
+            .insert(key, (session.stamp, std::rc::Rc::new((ordered, snapshot))));
         Ok(value)
+    }
+
+    /// Resolves a session ID, rereading the journals once when the index does
+    /// not know it yet, for example on a direct link to a new session.
+    fn find(&mut self, id: &str) -> Result<String> {
+        if let Ok(session) = self.index.session(id) {
+            return Ok(session.key);
+        }
+        self.index
+            .refresh(&Discovery::read(&self.sources.claude, &self.sources.codex))?;
+        Ok(self.index.session(id)?.key)
+    }
+
+    fn context(&mut self, id: &str, n: usize) -> Result<Value> {
+        let key = self.find(id)?;
+        if !self.contexts.contains_key(&key) {
+            self.details.remove(&key);
+            self.session(&key)?;
+        }
+        let (_, computed) = self
+            .contexts
+            .get(&key)
+            .context("the session context is unavailable")?;
+        let (ordered, snapshot) = computed.as_ref();
+        let request = n.checked_sub(1).context("request numbers start at 1")?;
+        let items: Vec<Value> = match snapshot.as_ref().and_then(|s| s.items_for(request)) {
+            Some(items) => items.map(crate::messages::Item::json).collect(),
+            None => ordered
+                .items_for(request)
+                .map(crate::messages::Item::json)
+                .collect(),
+        };
+        Ok(json!({ "n": n, "items": items }))
     }
 
     /// Startup categories and a context window to show with them. Codex

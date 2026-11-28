@@ -64,18 +64,34 @@ from the size of incoming tool results.
 - A request lists the calls it issued in journal order, each with the
   estimated visible size of its linked result and the request that received
   it, or the reason no result is linked.
-- The context of a request covers its compaction segment: the startup groups
-  plus every message that first reached a request since the segment began. A
-  message reaches the next request whose usage is recorded after it. Messages
-  are user-role text, assistant text, call arguments, thinking, tool results,
-  attachments and compaction summaries; their text is tokenized in memory
-  with o200k and dropped. The first request's input is reported as a whole.
-- Startup groups come from the Codex journal estimate, or from the newest
-  saved Claude baseline of the same model as a labelled reference; otherwise
-  the first request input is one block. The rest of the reported input is
-  unattributed. Unsized thinking, attachments and opaque summaries are
-  counted, not sized. Codex request membership follows journal order, so the
-  stacked chart mode is offered only for Claude.
+- Claude journals record each request's message list as a chain of
+  `api-request` deltas (`base`, `keep`, `tail` hashes), its system blocks and
+  tools as `api-request-shape`, and some bodies as `api-request-blob`. Lens
+  replays the chain from the usage sample's `requestRef` and matches the
+  remaining bodies against transcript lines by the SHA-256 of their compact,
+  key-sorted JSON, merging assistant fragments and parallel tool results.
+  Injected system text, command output and notifications count as system
+  reminders, not prompts.
+  The request's startup is its shape: system prompt, built-in tools and MCP
+  tools. A referenced body the journal does not hold is counted as missing.
+- Other journals use journal order: a message reaches the next request whose
+  usage is recorded after it; Codex model output reaches the request after
+  the one that produced it unless a compaction removed it first. Items
+  recorded before the first request's prompt are replayed history of that
+  request; the opening prompt is part of Codex's startup estimate. A compaction starts a new segment; Codex's replacement
+  history adds the kept user messages and the summary.
+- Text is tokenized in memory with o200k and dropped. For Claude, assistant
+  text, call arguments, visible thinking and tool results are scaled by the
+  session's ratio of reported output (minus thinking) to the o200k estimate
+  of the same visible output; input deltas of tool-heavy requests support the
+  same scale. Prompts, system text, summaries and definitions stay raw. Images count one token per
+  28×28 px patch with the long edge capped at 2576 px; deltas of requests that
+  added one screenshot confirmed this scale. Hidden Claude thinking uses the
+  response's `thinking_tokens`, Codex reasoning its `reasoning_output_tokens`.
+- The rest of the reported input is unattributed. When the first request
+  carries far more than its startup and messages, the rest is shown as
+  resumed or forked history. The stacked chart mode is offered when most
+  requests were reconstructed exactly.
 - The window is Codex's recorded `model_context_window` per request, or the
   Claude baseline's window as a reference. A compaction resets the chart.
 - A session is Recorded when a Lens recording observed its exact client and

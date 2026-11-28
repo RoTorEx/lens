@@ -55,36 +55,13 @@ and the dashboard together.
 
 The chosen rule flags a small, explainable set of sessions on a real week.
 
-## Break down Claude startup without a matching baseline
-
-### Background
-
-Claude journals do not record the window or the startup categories. The
-Session page now uses the newest saved Claude baseline of the same model as a
-labelled reference, or shows the first request input as one block. Request
-snapshots in the journal expose system text and tool definitions.
-
-### Value
-
-The `/context`-style panel shows system prompt, tools, MCP, memory files and
-skills for every Claude session, not only when a baseline exists.
-
-### Outcome
-
-Estimate startup groups from the first request snapshot. Decide how a
-historical session is matched to a baseline before calling it verified.
-
-### Verification
-
-On a real Claude session the startup groups sum close to the first request
-input, and the panel labels the source.
-
 ## Reconstruct exact request membership for Codex
 
 ### Background
 
 Codex does not record which items a request contained. The panel uses
-journal order and the Composition chart mode is disabled for Codex.
+journal order; on a real week its peak breakdowns leave 2–13% unexplained,
+and the Composition chart mode stays off for Codex.
 
 ### Value
 

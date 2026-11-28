@@ -10,6 +10,10 @@
 - Show a session as iterations: a stepped input chart with compaction resets,
   a `/context`-style breakdown of the selected request, and a tree of each
   request's tool calls in order with result sizes.
+- Break down Claude requests from their recorded snapshots, size images and
+  hidden thinking, calibrate text estimates to provider counts, and count
+  Codex reasoning and post-compaction history. On a real week the median
+  unexplained share of peak input fell from 38% to 5%.
 
 - Identify images and documents in Context and request evidence, with names
   from linked tool results and token estimates limited to visible text.

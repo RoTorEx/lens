@@ -619,6 +619,14 @@ fn decode_arguments(raw: &RawValue) -> Option<Value> {
     })
 }
 
+/// The label Lens shows for a call: the tool name and its redacted subject.
+pub(crate) fn describe_call(tool: &str, arguments: &Value, cwd: Option<&str>) -> String {
+    match subject(tool, arguments, cwd) {
+        Some(subject) => format!("{tool} · {subject}"),
+        None => tool.to_owned(),
+    }
+}
+
 fn subject(tool: &str, value: &Value, cwd: Option<&str>) -> Option<String> {
     if let Some(file) = value
         .get("file_path")

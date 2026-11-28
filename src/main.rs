@@ -4,6 +4,7 @@ mod index;
 mod journal;
 mod messages;
 mod review;
+mod snapshot;
 mod startup;
 mod telemetry;
 mod titles;
