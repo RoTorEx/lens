@@ -3,11 +3,11 @@
 Lens is a local Rust CLI for inspecting context growth and timing in Claude Code
 and Codex sessions.
 
-    lens codex
-    lens claude
+    lens -- codex
+    lens -- claude
     lens watch
 
-Run `lens codex` or `lens claude` in a project to start a recorded session.
+Run `lens -- codex` or `lens -- claude` in a project to start a recorded session.
 Open `lens watch` in another terminal to explore sessions and recordings.
 Run `lens --help` for the command list, interactive workflows and key bindings.
 
@@ -70,7 +70,7 @@ order. Exact request membership and removals are unavailable from these entries.
 Actions remains available for linked tool results and issued calls.
 
 Use the same native client launch for ordinary work. Both views analyze
-existing journals locally. Use `lens codex` or `lens claude` to collect timing
+existing journals locally. Use `lens -- codex` or `lens -- claude` to collect timing
 and available native OpenTelemetry. See the [Stage 3 decision](business/stage-3.md)
 for the evidence and the decision on a continuous request proxy.
 
@@ -80,13 +80,20 @@ Start the installed agent through Lens in the project directory. Use its usual
 subscription sign-in. The client sends model requests directly to its provider
 and retains its terminal, permissions, and exit status.
 
-    lens codex
-    lens claude
-    lens codex resume <session-id>
-    lens codex exec --sandbox read-only "Summarize the README"
+    lens -- codex
+    lens -- claude
+    lens -- codex resume <session-id>
+    lens -- codex exec --sandbox read-only "Summarize the README"
+    lens -- claude --help
     lens time
     lens time --run <recording-number>
     lens time <session-id>
+
+Put Lens options before the first `--`. The program name or path and its
+arguments follow it. For example, `lens --db /tmp/session.sqlite3 -- codex`
+sets the Lens index, and `lens -- codex --help` opens the native Codex help.
+Other installed programs run directly and Lens reports that recording is
+unavailable for them.
 
 In another terminal, run `lens watch`, select a session, and press `t` from Sessions
 or Context. Use `r` to refresh its timing, `o` for the native timeline,

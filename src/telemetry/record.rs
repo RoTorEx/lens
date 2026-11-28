@@ -39,6 +39,7 @@ pub fn launch(
     db: &Path,
     custom_db: bool,
     client: Client,
+    program: &OsStr,
     args: Vec<OsString>,
     config_dir: &Path,
 ) -> Result<u8> {
@@ -49,7 +50,7 @@ pub fn launch(
         );
     }
 
-    let version = client_version(client);
+    let version = client_version(program);
     let harness = harness_version(&config_dir.join(if client == Client::Codex {
         "AGENTS.md"
     } else {
@@ -65,7 +66,7 @@ pub fn launch(
         .canonicalize()
         .ok()
         .and_then(|path| kernel_version(&path));
-    let mut command = Command::new(client.id());
+    let mut command = Command::new(program);
     let session = match client {
         Client::Claude => prepare_claude_session(&mut command, &args),
         Client::Codex => codex_resume_id(&args),
@@ -522,8 +523,8 @@ fn option_value<'a>(args: &'a [OsString], long: &str, short: &str) -> Option<&'a
     None
 }
 
-fn client_version(client: Client) -> Option<String> {
-    let output = Command::new(client.id()).arg("--version").output().ok()?;
+fn client_version(program: &OsStr) -> Option<String> {
+    let output = Command::new(program).arg("--version").output().ok()?;
     let stdout = std::str::from_utf8(&output.stdout).ok()?;
     stdout.split_whitespace().find_map(|word| {
         (word.starts_with(|ch: char| ch.is_ascii_digit()) && word.contains('.'))

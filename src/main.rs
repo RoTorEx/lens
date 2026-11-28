@@ -10,10 +10,11 @@ mod tui;
 mod update;
 
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{self, BufWriter, ErrorKind, IsTerminal, Write};
-use std::path::PathBuf;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Local, TimeDelta, Utc};
@@ -33,8 +34,8 @@ Workflows
   Check startup      Use s for the first request and b for saved baselines.
                      In Baselines, c marks a comparison reference and v saves
                      the selected session if it is an eligible Codex control.
-  Measure a launch   Run lens codex or lens claude from the project directory.
-                     Run lens watch in another tab. Press l for recordings or
+  Measure a launch   In the project directory, run lens -- codex or lens -- claude.
+                     Open lens watch in another tab. Press l for recordings or
                      t for session timing. In Time, j jumps to the journal,
                      o to OTLP and a to approvals when those are available.
   Review the week    Press w in Sessions. Click an example or use Tab and Enter
@@ -52,7 +53,12 @@ Text command examples
   lens help COMMAND";
 
 #[derive(Parser)]
-#[command(version, about, after_help = WORKFLOW_HELP)]
+#[command(
+    version,
+    about,
+    override_usage = "lens [OPTIONS] [COMMAND]\n       lens [--db <PATH>] -- <PROGRAM> [ARG]...",
+    after_help = WORKFLOW_HELP
+)]
 struct Cli {
     /// Override the local SQLite index location.
     #[arg(long, global = true, value_name = "PATH")]
@@ -61,6 +67,10 @@ struct Cli {
     #[command(flatten)]
     list: ListArgs,
 
+    /// Run a native command after --. Lens records Codex and Claude Code.
+    #[arg(last = true, value_name = "PROGRAM_AND_ARGS")]
+    native: Vec<OsString>,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -68,8 +78,10 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Launch Codex with local recording.
+    #[command(hide = true)]
     Codex(AgentArgs),
     /// Launch Claude Code with local recording.
+    #[command(hide = true)]
     Claude(AgentArgs),
     /// Open the interactive session dashboard.
     Watch(ListArgs),
@@ -192,25 +204,43 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run(cli: Cli) -> Result<u8> {
-    let command = cli.command.map(|command| match command {
-        Command::Codex(AgentArgs { args }) => Command::Record {
-            client: Client::Codex,
-            args,
-        },
-        Command::Claude(AgentArgs { args }) => Command::Record {
-            client: Client::Claude,
-            args,
-        },
-        other => other,
-    });
+    let mut native = cli.native.into_iter();
+    let program = native.next();
     ensure!(
-        command.is_none()
+        (cli.command.is_none() && program.is_none())
             || !(cli.list.all
                 || cli.list.since.is_some()
                 || cli.list.client.is_some()
                 || cli.list.limit.is_some()),
         "pass filters after 'lens watch' or 'lens list'"
     );
+    let command = if let Some(program) = program.as_deref() {
+        let client = match Path::new(program).file_name().and_then(OsStr::to_str) {
+            Some("codex") => Client::Codex,
+            Some("claude") => Client::Claude,
+            _ => {
+                let _ = writeln!(io::stderr().lock(), "Lens: native launch without recording");
+                let error = std::process::Command::new(program).args(native).exec();
+                return Err(error).with_context(|| format!("run native command {program:?}"));
+            }
+        };
+        Some(Command::Record {
+            client,
+            args: native.collect(),
+        })
+    } else {
+        cli.command.map(|command| match command {
+            Command::Codex(AgentArgs { args }) => Command::Record {
+                client: Client::Codex,
+                args,
+            },
+            Command::Claude(AgentArgs { args }) => Command::Record {
+                client: Client::Claude,
+                args,
+            },
+            other => other,
+        })
+    };
     match command {
         Some(Command::Version) => {
             writeln!(io::stdout().lock(), "lens {}", env!("CARGO_PKG_VERSION"))?;
@@ -232,7 +262,10 @@ fn run(cli: Cli) -> Result<u8> {
         } else {
             &codex
         };
-        return telemetry::record::launch(&db, custom_db, client, args, config_dir);
+        let program = program
+            .as_deref()
+            .unwrap_or_else(|| OsStr::new(client.id()));
+        return telemetry::record::launch(&db, custom_db, client, program, args, config_dir);
     }
     if let Some(Command::Time { id: None, run }) = command {
         telemetry::show_run(io::stdout().lock(), &db, run)?;
