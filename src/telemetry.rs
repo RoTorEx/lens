@@ -1,4 +1,5 @@
 mod approval;
+mod harness;
 mod otlp;
 pub mod record;
 mod store;
@@ -12,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub(crate) use view::{
-    Activity, Recording, Report, Row, recent_recordings, recording_report, session_report_for,
+    Activity, Recording, Report, Row, SESSION_TIMELINE, recent_recordings, recording_report,
+    session_report_for,
 };
 pub use view::{show_run, show_session};
 
@@ -40,12 +42,32 @@ struct Event {
     origin: Origin,
 }
 
+impl Event {
+    fn point(session: &str, at: i64, kind: Kind, label: String, origin: Origin) -> Self {
+        Self {
+            recording: None,
+            log_evidence: false,
+            session: session.to_owned(),
+            at,
+            end: at,
+            elapsed: None,
+            kind,
+            label,
+            outcome: None,
+            call: None,
+            tool_span: None,
+            origin,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 enum Origin {
     Log,
     Span,
     Journal,
     ApprovalStream,
+    Harness,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -63,6 +85,7 @@ enum Kind {
     Question,
     Compaction,
     Failure,
+    Hook,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

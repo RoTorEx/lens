@@ -6,6 +6,7 @@ use anyhow::Result;
 use serde::Deserialize;
 
 use super::approval::Approval;
+use super::harness::HookLog;
 use super::store::Store;
 use super::{
     Event, Kind, Origin, Outcome, Run, identifier, native_id, now, question_tool, reconcile_events,
@@ -16,12 +17,14 @@ use crate::index::{Index, Request, Session};
 use crate::journal::{self, Client, Frame};
 use crate::local;
 
+pub(crate) const SESSION_TIMELINE: &str = "Session timeline";
+
 fn run_state(run: &Run, pending: bool) -> &'static str {
     match run.exit_code {
         Some(0) => "Finished",
         Some(_) => "Exited with error",
         None if run.live() && pending => "Waiting for approval",
-        None if run.live() => "Recording",
+        None if run.live() => "Client open",
         None => "No heartbeat",
     }
 }
@@ -73,7 +76,6 @@ pub(crate) fn recording_report(path: &Path, id: i64) -> Result<Report> {
         None,
         std::slice::from_ref(&run),
         &events,
-        None,
         &ids,
         &approvals,
     );
@@ -86,8 +88,12 @@ pub(crate) fn recording_report(path: &Path, id: i64) -> Result<Report> {
     Ok(report)
 }
 
-pub fn show_session(out: impl Write, index: &Index, id: &str) -> Result<()> {
-    show(out, session_report(index, id)?)
+pub fn show_session(out: impl Write, index: &Index, home: &Path, id: &str) -> Result<()> {
+    let (session, requests, compactions) = index.timeline(id)?;
+    show(
+        out,
+        session_report_for(index.path()?, home, &session, &requests, &compactions)?,
+    )
 }
 
 fn show(mut out: impl Write, report: Report) -> Result<()> {
@@ -190,13 +196,9 @@ fn run_source(run: &Run) -> &'static str {
     }
 }
 
-fn session_report(index: &Index, key: &str) -> Result<Report> {
-    let (session, requests, compactions) = index.timeline(key)?;
-    session_report_for(index.path()?, &session, &requests, &compactions)
-}
-
 pub(crate) fn session_report_for(
     path: &Path,
+    home: &Path,
     session: &Session,
     requests: &[Request],
     compactions: &[i64],
@@ -216,12 +218,16 @@ pub(crate) fn session_report_for(
     };
     reconcile_events(&mut events);
     let journal = journal_events(session, &id, requests, compactions);
+    let hooks = HookLog::read(home, session.client, session.native_id());
     let mut report = report(
         session.client,
-        Some(session),
+        Some(SessionEvidence {
+            session,
+            journal: journal.as_deref().ok(),
+            hooks: &hooks,
+        }),
         &runs,
         &events,
-        journal.as_deref().ok(),
         &[],
         &approvals,
     );
@@ -234,15 +240,22 @@ pub(crate) fn session_report_for(
     Ok(report)
 }
 
+struct SessionEvidence<'a> {
+    session: &'a Session,
+    journal: Option<&'a [Event]>,
+    hooks: &'a HookLog,
+}
+
 fn report(
     client: Client,
-    session: Option<&Session>,
+    evidence: Option<SessionEvidence<'_>>,
     runs: &[Run],
     events: &[Event],
-    journal: Option<&[Event]>,
     ids: &[String],
     approvals: &[Approval],
 ) -> Report {
+    let session = evidence.as_ref().map(|evidence| evidence.session);
+    let journal = evidence.as_ref().and_then(|evidence| evidence.journal);
     let heading = match session {
         Some(session) => format!("Time · {} · {}", client.name(), session.short_id()),
         None => format!("Time · {} · Recording #{}", client.name(), runs[0].id),
@@ -281,6 +294,20 @@ fn report(
             "Latest recording",
             format!("#{} · {}", run.id, run_state(run, pending)),
         ));
+    }
+    if let Some(evidence) = &evidence {
+        let last = evidence.session.last_request.map_or_else(
+            || "Unavailable".into(),
+            |at| {
+                format!(
+                    "{} · ~{} ago",
+                    local(Some(at), "%Y-%m-%d %H:%M:%S"),
+                    duration(now().saturating_sub(at)),
+                )
+            },
+        );
+        rows.push(Row::Fact("Last model request", last));
+        rows.push(Row::Fact("Harness hooks", evidence.hooks.coverage()));
     }
     if runs.iter().any(|run| run.rejected > 0) {
         rows.push(Row::Note(
@@ -378,7 +405,7 @@ fn report(
     );
     if client == Client::Codex && session.is_none() && native {
         rows.push(Row::Note(
-            "Open the session's Journal timeline to see shell command exit codes.".into(),
+            "Open the linked session to see requests, shell exit codes and harness hooks.".into(),
         ));
     }
     if session.is_none() {
@@ -390,11 +417,17 @@ fn report(
         }
     }
 
+    let mut activity: Vec<_> = journal
+        .into_iter()
+        .flatten()
+        .chain(evidence.iter().flat_map(|evidence| &evidence.hooks.events))
+        .collect();
+    activity.sort_by_key(|event| (event.at, event.end));
     let axis = Axis::of(
         events
             .iter()
-            .chain(journal.into_iter().flatten())
-            .chain(&approval_events),
+            .chain(&approval_events)
+            .chain(activity.iter().copied()),
     );
     timeline(
         &mut rows,
@@ -404,9 +437,6 @@ fn report(
         axis,
     );
     timeline(&mut rows, "OTLP timeline", events, ids.len() > 1, axis);
-    if let Some(journal) = journal {
-        timeline(&mut rows, "Journal timeline", journal, false, axis);
-    }
 
     rows.push(Row::Section("Recording"));
     for run in runs.iter().rev() {
@@ -427,6 +457,7 @@ fn report(
             )));
         }
     }
+    timeline(&mut rows, SESSION_TIMELINE, activity, false, axis);
     if !native {
         let note = if runs.is_empty() {
             format!("Start a measured launch with lens -- {}.", client.id())
@@ -604,14 +635,15 @@ impl Axis {
     }
 }
 
-fn timeline(
+fn timeline<'a>(
     rows: &mut Vec<Row>,
     section: &'static str,
-    events: &[Event],
+    events: impl IntoIterator<Item = &'a Event>,
     multiple: bool,
     axis: Axis,
 ) {
-    if events.is_empty() {
+    let mut events = events.into_iter().peekable();
+    if events.peek().is_none() {
         return;
     }
     rows.push(Row::Section(section));
@@ -620,9 +652,9 @@ fn timeline(
         local(Some(axis.start), "%Y-%m-%d %H:%M:%S"),
         duration(axis.end.saturating_sub(axis.start)),
     )));
-    if section == "Journal timeline" {
+    if section == SESSION_TIMELINE {
         rows.push(Row::Note(
-            "Call → result gaps can include scheduling and permission waits.".into(),
+            "Requests and commands come from the journal. Hooks link by session ID. Call → result gaps can include waits.".into(),
         ));
     } else if multiple {
         rows.push(Row::Note(
@@ -692,6 +724,7 @@ fn lane(event: &Event) -> &'static str {
         Kind::Question => "Question",
         Kind::Compaction => "Compaction",
         Kind::Failure => "Failure",
+        Kind::Hook => "Hook",
     }
 }
 
@@ -716,20 +749,7 @@ fn journal_events(
     requests: &[Request],
     compactions: &[i64],
 ) -> Result<Vec<Event>> {
-    let point = |kind, label, at| Event {
-        recording: None,
-        log_evidence: false,
-        session: id.to_owned(),
-        at,
-        end: at,
-        elapsed: None,
-        kind,
-        label,
-        outcome: None,
-        call: None,
-        tool_span: None,
-        origin: Origin::Journal,
-    };
+    let point = |kind, label, at| Event::point(id, at, kind, label, Origin::Journal);
     let mut events = Vec::new();
     events.extend(requests.iter().enumerate().filter_map(|(number, request)| {
         Some(point(
@@ -769,13 +789,13 @@ fn journal_events(
             }
             for mark in detail::timing_marks(session.client, &frame) {
                 match mark {
-                    ToolMark::Call(call, name) if !completed.contains(call) => {
+                    ToolMark::Call(call, name, check) if !completed.contains(call) => {
                         let kind = if question_tool(name) {
                             Kind::Question
                         } else {
                             Kind::Tool
                         };
-                        let name = identifier(name, 96).unwrap_or("Tool");
+                        let name = check.or_else(|| identifier(name, 96)).unwrap_or("Tool");
                         calls
                             .entry(call.to_owned())
                             .or_insert_with(|| point(kind, name.into(), at));
@@ -826,6 +846,7 @@ enum CodexJournalEvent {
 enum CommandItem {
     #[serde(alias = "command_execution")]
     CommandExecution {
+        command: Option<serde_json::Value>,
         duration: Option<std::time::Duration>,
         exit_code: Option<i64>,
         status: Option<String>,
@@ -854,6 +875,7 @@ fn codex_journal_mark(payload: &str, at: i64) -> Option<JournalMark> {
         CodexJournalEvent::ItemCompleted {
             item:
                 CommandItem::CommandExecution {
+                    command,
                     duration,
                     exit_code,
                     status,
@@ -872,12 +894,12 @@ fn codex_journal_mark(payload: &str, at: i64) -> Option<JournalMark> {
                 (_, Some(_)) => Some(Outcome::Failed),
                 _ => None,
             };
+            let check = command.as_ref().and_then(detail::recorded_check);
+            let label = check.unwrap_or("Shell command");
             Some(JournalMark {
                 kind: Kind::Command,
-                label: exit_code.map_or_else(
-                    || "Shell command".into(),
-                    |code| format!("Shell command · exit {code}"),
-                ),
+                label: exit_code
+                    .map_or_else(|| label.into(), |code| format!("{label} · exit {code}")),
                 at: start,
                 end,
                 elapsed: duration.and_then(|duration| i64::try_from(duration.as_millis()).ok()),

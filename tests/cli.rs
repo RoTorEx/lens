@@ -100,6 +100,87 @@ fn claude_usage(request: &str, input: i64, output: i64) -> Value {
 }
 
 #[test]
+fn session_time_joins_retained_hooks_and_checks_by_session() {
+    let fixture = Fixture::new();
+    let id = "12345678-9012-3456-7890-123456789034";
+    let key = format!("{:x}", Sha256::digest(id.as_bytes()));
+    let key = &key[..32];
+    let completed = |command: &str, exit_code, at: &str| {
+        let mut record = codex(
+            "event_msg",
+            json!({"type":"item_completed","item":{
+                "type":"CommandExecution","command":["/bin/zsh","-lc", command],
+                "status":"completed","exit_code":exit_code,"aggregated_output":"unpublished diagnostic"
+            }}),
+        );
+        record["timestamp"] = json!(at);
+        record
+    };
+    fixture.journal(
+        &format!(".codex/sessions/rollout-fixture-{id}.jsonl"),
+        &[
+            codex("session_meta", json!({"cwd":"/fixtures/beta"})),
+            codex("turn_context", json!({"model":"fixture"})),
+            codex_usage(20, 20),
+            completed(
+                "make check VIBE_BUILD_DIR='/tmp/fixture build'",
+                2,
+                "2026-07-20T12:00:03Z",
+            ),
+            completed("cargo clippy && true", 0, "2026-07-20T12:00:04Z"),
+        ],
+    );
+    let current = fixture.journal(
+        ".local/state/agent-harness/events.jsonl",
+        &[
+            json!({"at":"2026-07-20T12:00:02Z","client":"codex","session":key,
+                "event":"guide_loaded","guide":"guides/checks.md"}),
+            json!({"at":"2026-07-20T12:00:05Z","client":"claude","session":key,
+                "event":"guide_loaded","guide":"guides/another-client.md"}),
+            json!({"at":"2026-07-20T12:00:05Z","client":"codex","session":"another-session",
+                "event":"guide_loaded","guide":"guides/another-session.md"}),
+        ],
+    );
+    let previous = fixture.journal(
+        ".local/state/agent-harness/events.jsonl.1",
+        &[json!({"at":"2026-07-20T11:59:59Z","client":"codex","session":key,
+            "event":"harness_check","status":"drift","installed":"2026-07-19.1","snapshot":"2026-07-20.1"})],
+    );
+    let mut current_file = OpenOptions::new().append(true).open(&current).unwrap();
+    write!(current_file, "{{\"client\":\"codex\",\"session\":\"{key}\"").unwrap();
+    for path in [current, previous] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let report = fixture.output(&["time", id]);
+    assert!(report.contains("Last model request"));
+    assert!(report.contains("2 observed · local hook log incomplete"));
+    let activity = report.split_once("Session timeline").unwrap().1;
+    let labels = [
+        "Harness rules · drift · installed 2026-07-19.1 · snapshot 2026-07-20.1",
+        "Request #1",
+        "Guide read · guides/checks.md",
+        "make check · exit 2 · failed",
+        "Shell command · exit 0",
+    ];
+    let positions: Vec<_> = labels
+        .iter()
+        .map(|label| activity.find(label).unwrap())
+        .collect();
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+    for absent in [
+        "unpublished diagnostic",
+        "fixture build",
+        "another-client",
+        "another-session",
+        "cargo clippy",
+        key,
+    ] {
+        assert!(!report.contains(absent), "{absent}");
+    }
+}
+
+#[test]
 fn claude_request_evidence_uses_references_and_exposes_missing_message_bodies() {
     let fixture = Fixture::new();
     let sample = |provider_id, snapshot, tokens| {

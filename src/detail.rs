@@ -165,7 +165,7 @@ struct ClaudeTool<'a> {
 }
 
 pub(crate) enum ToolMark<'a> {
-    Call(&'a str, &'a str),
+    Call(&'a str, &'a str, Option<&'static str>),
     Result(&'a str, Option<bool>),
 }
 
@@ -183,7 +183,7 @@ pub(crate) fn timing_marks<'a>(client: Client, frame: &Frame<'a>) -> Vec<ToolMar
                     .call_id
                     .or(tool.id)
                     .zip(tool.name)
-                    .map(|(id, name)| ToolMark::Call(id, name)),
+                    .map(|(id, name)| ToolMark::Call(id, name, None)),
                 "function_call_output" | "custom_tool_call_output" | "mcp_tool_call_output" => {
                     tool.call_id.map(|id| ToolMark::Result(id, None))
                 }
@@ -202,7 +202,17 @@ pub(crate) fn timing_marks<'a>(client: Client, frame: &Frame<'a>) -> Vec<ToolMar
                 .into_iter()
                 .flatten()
                 .filter_map(|tool| match tool.kind {
-                    "tool_use" => Some(ToolMark::Call(tool.id?, tool.name?)),
+                    "tool_use" => {
+                        let name = tool.name?;
+                        let check = if name == "Bash" {
+                            tool.input
+                                .and_then(decode_arguments)
+                                .and_then(|input| simple_check(input["command"].as_str()?))
+                        } else {
+                            None
+                        };
+                        Some(ToolMark::Call(tool.id?, name, check))
+                    }
                     "tool_result" => Some(ToolMark::Result(tool.tool_use_id?, tool.failed)),
                     _ => None,
                 })
@@ -749,6 +759,79 @@ fn command_label(command: &str) -> Option<String> {
             Some(format!("{base} {subcommand}"))
         }
         _ => Some(base.to_owned()),
+    }
+}
+
+pub(crate) fn recorded_check(command: &Value) -> Option<&'static str> {
+    if let Some(script) = command.as_str() {
+        return simple_check(script);
+    }
+    let argv: Vec<_> = command
+        .as_array()?
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<_>>()?;
+    match argv.as_slice() {
+        [shell, "-c" | "-lc", script]
+            if matches!(
+                Path::new(shell).file_name()?.to_str()?,
+                "sh" | "bash" | "zsh"
+            ) =>
+        {
+            simple_check(script)
+        }
+        args => check_args(args),
+    }
+}
+
+fn simple_check(script: &str) -> Option<&'static str> {
+    // A compound shell command has one outcome for the whole script.
+    // Only name a check when the recorded exit belongs to that command.
+    let script = script.trim();
+    if script.contains(['\n', '\r', ';', '|', '&', '<', '>', '$', '`']) {
+        return None;
+    }
+    let words = shlex::split(script)?;
+    let args: Vec<_> = words.iter().map(String::as_str).collect();
+    check_args(&args)
+}
+
+fn check_args(args: &[&str]) -> Option<&'static str> {
+    let (program, args) = args.split_first()?;
+    let name = Path::new(program).file_name()?.to_str()?;
+    let args = match args.first() {
+        Some(toolchain) if name == "cargo" && toolchain.starts_with('+') => &args[1..],
+        _ => args,
+    };
+    if args
+        .iter()
+        .any(|arg| matches!(*arg, "-h" | "--help" | "--version" | "--dry-run"))
+    {
+        return None;
+    }
+    match (name, args) {
+        ("make", [target @ ("check" | "lint"), overrides @ ..])
+            if overrides.iter().all(|arg| {
+                arg.split_once('=').is_some_and(|(key, _)| {
+                    !key.is_empty()
+                        && !matches!(key, "MAKEFLAGS" | "MFLAGS" | "GNUMAKEFLAGS")
+                        && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                })
+            }) =>
+        {
+            Some(if *target == "check" {
+                "make check"
+            } else {
+                "make lint"
+            })
+        }
+        ("cargo", ["clippy", ..]) => Some("cargo clippy"),
+        ("cargo", ["fmt", rest @ ..]) if rest.contains(&"--check") => Some("cargo fmt --check"),
+        ("npm", ["run", "lint"]) => Some("npm run lint"),
+        ("pnpm", ["lint"] | ["run", "lint"]) => Some("pnpm lint"),
+        ("yarn", ["lint"] | ["run", "lint"]) => Some("yarn lint"),
+        ("ruff", ["check", ..]) => Some("ruff check"),
+        _ => None,
     }
 }
 

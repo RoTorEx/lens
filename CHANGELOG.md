@@ -4,6 +4,8 @@
 
 - Identify images and documents in Context and request evidence, with names
   from linked tool results and token estimates limited to visible text.
+- Show the last model request and order retained harness events, requests,
+  and observed check outcomes together in the session timeline.
 
 ## [0.3.3] - 2026-11-28
 

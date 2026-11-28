@@ -113,6 +113,15 @@ The [roadmap](ROADMAP.md) tracks the stage outcomes and acceptance checks.
 - Each launch carries client, installed harness and project kernel versions
   when available. Managed exporter restrictions remain in effect. Harness
   enforcement and shared hook changes are owned by VPM-55.
+- The session timeline joins the journal and retained hook events by client
+  and exact session identity, using the producer's session hash. It orders
+  those observations by timestamp. A hook is a session event with its own
+  timestamp and outcome. Rules match and drift, guide reads, Git guard
+  decisions, and compaction reminders come from the local hook log.
+- A standalone check command can carry a recognized name and the outcome
+  the client observed. A compound shell command has one outcome for the full
+  script. A current recording heartbeat represents an open client. The
+  latest recorded model request represents separate journal activity.
 
 ## Context history
 
