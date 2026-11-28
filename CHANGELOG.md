@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-11-28
+
 - Launch recorded native sessions with `lens codex` or `lens claude`. Open the
   interactive session dashboard with `lens watch`.
 
