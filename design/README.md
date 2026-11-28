@@ -14,6 +14,7 @@ missing or misleading before adding views.
 | Verified | Design bootstrap | Frameground board in `dashboard/`, tokens in DESIGN.md with light and dark themes, `make design` and `make check-design`. |
 | Verified | Sessions → Session proposal | Accepted by the operator on 28 November 2026. |
 | Done | `lens watch` serves the dashboard | Loopback server with embedded board components and live index data. Checked on 658 real sessions from seven days and a 777-request session; an integration test covers pages, API, Host check and redaction. Daily operator use is still due. |
+| In progress | Session v2 | Board frames `session-v2` agreed with a Codex adviser review: iteration bands, compaction resets, a /context-style panel and the iteration tree. Needs operator review, then API version 2 (ordered calls with result sizes, per-message estimates, Codex window per request). |
 | Planned | States pass | Very long sessions in the call tree, Codex sessions with many automated reviews, model switches, sessions without prompts. |
 | Planned | Further views | Decide which of Time (approvals, slow tools, hooks), Baselines and Weekly review move from the terminal viewer. |
 | Planned | Live refresh | Decide whether journal growth should update an open page without Refresh. |
