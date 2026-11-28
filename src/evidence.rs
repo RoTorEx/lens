@@ -9,7 +9,7 @@ use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
 use tiktoken_rs::o200k_base_singleton;
 
-use crate::detail::{self, estimate_text, text_tokens};
+use crate::detail::{self, Attachments, ContentMeasure, estimate_text};
 use crate::index::{Request, Session};
 use crate::journal::{self, Client, FileStamp, Frame};
 use crate::{grouped, label, signed};
@@ -167,11 +167,11 @@ pub fn show(
                 .tool_tokens
                 .map_or_else(|| "—".into(), |tokens| format!("~{}", grouped(tokens)));
             writeln!(out, "{:<27}  {tools}", "Linked tool text")?;
-            writeln!(out, "{:<27}  ~{}", "After linked tools", signed(remaining))?;
+            writeln!(out, "{:<27}  ~{}", "After linked text", signed(remaining))?;
         }
     }
     if !linked.is_empty() {
-        writeln!(out, "\nLinked results · visible text estimates")?;
+        writeln!(out, "\nLinked results · estimated text tokens")?;
         for output in linked {
             write!(out, "  {}  ", output.route(number))?;
             detail::write_output(out, output)?;
@@ -515,7 +515,7 @@ fn claude(query: &Query, include_details: bool) -> Result<Report> {
         ));
     }
     rows.push(Row::Note(
-        "Estimates cover visible content. Request framing is unavailable.",
+        "Token estimates cover visible text and call arguments.",
     ));
     Ok(Report {
         rows,
@@ -527,6 +527,10 @@ fn claude(query: &Query, include_details: bool) -> Result<Report> {
 #[derive(Default)]
 struct Counts {
     tokens: BTreeMap<&'static str, i64>,
+    added_attachments: Attachments,
+    removed_attachments: Attachments,
+    added_thinking: i64,
+    removed_thinking: i64,
     opaque: i64,
 }
 
@@ -536,19 +540,50 @@ impl Counts {
             let count = if net { signed(tokens) } else { grouped(tokens) };
             rows.push(Row::Fact(name, format!("~{count}")));
         }
+        if let Some(summary) = self.added_attachments.summary() {
+            let title = if net {
+                "Attachments added"
+            } else {
+                "Journal attachments"
+            };
+            rows.push(Row::Fact(
+                title,
+                format!("{summary} · token counts unavailable"),
+            ));
+        }
+        if let Some(summary) = self.removed_attachments.summary() {
+            rows.push(Row::Fact(
+                "Attachments removed",
+                format!("{summary} · token counts unavailable"),
+            ));
+        }
+        if self.added_thinking > 0 || self.removed_thinking > 0 {
+            rows.push(Row::Fact(
+                "Thinking blocks",
+                format!(
+                    "{} added · {} removed",
+                    grouped(self.added_thinking),
+                    grouped(self.removed_thinking),
+                ),
+            ));
+        }
         if self.opaque > 0 {
             rows.push(Row::Fact("Opaque or partial blocks", grouped(self.opaque)));
         }
     }
 
     fn add(&mut self, name: &'static str, count: i64, content: Option<&Value>) {
-        let (tokens, complete) = content.map_or((0, false), |content| {
-            text_tokens(content, o200k_base_singleton())
-        });
-        if tokens > 0 || complete {
-            *self.tokens.entry(name).or_default() += count * tokens;
+        let measure = ContentMeasure::inspect(content);
+        if measure.tokens > 0 || measure.complete() {
+            *self.tokens.entry(name).or_default() += count * measure.tokens;
         }
-        if !complete {
+        let attachments = if count > 0 {
+            &mut self.added_attachments
+        } else {
+            &mut self.removed_attachments
+        };
+        attachments.merge(&measure.attachments, count.abs());
+        if measure.missing_text {
             self.opaque += count.abs();
         }
     }
@@ -581,6 +616,14 @@ impl Counts {
                                 self.opaque += count.abs();
                             }
                         }
+                        Some("thinking" | "redacted_thinking") => {
+                            if count > 0 {
+                                self.added_thinking += count;
+                            } else {
+                                self.removed_thinking -= count;
+                            }
+                        }
+                        Some("image" | "document") => self.add(name, count, Some(block)),
                         _ => self.opaque += count.abs(),
                     }
                 }
@@ -630,13 +673,13 @@ fn codex(query: &Query) -> Result<Report> {
             Ok(())
         },
     )?;
-    if stats.tokens.is_empty() && stats.opaque == 0 {
+    let mut rows = vec![Row::Fact("Source", "Codex journal provenance".into())];
+    stats.append_rows(&mut rows, false);
+    if rows.len() == 1 {
         return Ok(Report::unavailable(
             "No typed input records are available between these usage samples.",
         ));
     }
-    let mut rows = vec![Row::Fact("Source", "Codex journal provenance".into())];
-    stats.append_rows(&mut rows, false);
     rows.push(Row::Note(
         "Estimates cover typed entries between samples. Exact request membership is unavailable.",
     ));

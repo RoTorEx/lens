@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Identify images and documents in Context and request evidence, with names
+  from linked tool results and token estimates limited to visible text.
+
 ## [0.3.3] - 2026-11-28
 
 - Run native commands with `lens -- PROGRAM [ARG]...`. Lens records Codex and

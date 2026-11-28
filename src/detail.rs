@@ -38,7 +38,8 @@ pub struct Output {
     pub tool: Tool,
     pub issuer: Option<usize>,
     pub estimate: Option<i64>,
-    pub complete: bool,
+    attachments: Attachments,
+    missing_text: bool,
 }
 
 #[derive(Debug)]
@@ -51,10 +52,7 @@ pub struct ToolCall {
 pub enum ResultState {
     Unobserved,
     Unlinked,
-    Linked {
-        request: usize,
-        estimate: Option<i64>,
-    },
+    Linked { request: usize, missing_text: bool },
 }
 
 impl Output {
@@ -63,6 +61,26 @@ impl Output {
             .issuer
             .map_or_else(|| "—".into(), |issuer| format!("#{}", issuer + 1));
         format!("{source} → #{received}")
+    }
+
+    pub fn complete(&self) -> bool {
+        !self.missing_text && self.attachments.is_empty()
+    }
+
+    pub fn description(&self) -> String {
+        let mut description = self.tool.description.clone();
+        if let Some(attachments) = self.attachments.summary() {
+            description.push_str(" · ");
+            description.push_str(&attachments);
+        }
+        if self.missing_text {
+            description.push_str(if self.estimate.is_some() {
+                " · partial text"
+            } else {
+                " · text unavailable"
+            });
+        }
+        description
     }
 }
 
@@ -285,20 +303,23 @@ impl Collector<'_> {
             return;
         };
 
-        let (tokens, complete) = estimate(content);
-        if !complete {
+        let measure = estimate(content);
+        if measure.missing_text {
             self.data.partial += 1;
         }
-        let estimate = (complete || tokens > 0).then_some(tokens);
+        let estimate = (measure.complete() || measure.tokens > 0).then_some(measure.tokens);
         if let Some((issuer, slot)) = call.location {
-            self.data.calls_by_request[issuer][slot].result =
-                ResultState::Linked { request, estimate };
+            self.data.calls_by_request[issuer][slot].result = ResultState::Linked {
+                request,
+                missing_text: estimate.is_none() && measure.missing_text,
+            };
         }
         self.data.by_request[request].push(Output {
             tool: call.tool.clone(),
             issuer: call.location.map(|(issuer, _)| issuer),
             estimate,
-            complete,
+            attachments: measure.attachments,
+            missing_text: measure.missing_text,
         });
     }
 
@@ -731,34 +752,105 @@ fn command_label(command: &str) -> Option<String> {
     }
 }
 
-fn estimate(raw: Option<&RawValue>) -> (i64, bool) {
-    let Some(raw) = raw else {
-        return (0, false);
-    };
-    match serde_json::from_str::<Value>(raw.get()) {
-        Ok(content) => text_tokens(&content, o200k_base_singleton()),
-        Err(_) => (0, false),
+fn estimate(raw: Option<&RawValue>) -> ContentMeasure {
+    let content = raw.and_then(|raw| serde_json::from_str(raw.get()).ok());
+    ContentMeasure::inspect(content.as_ref())
+}
+
+fn attachment_kind(block: &Value) -> Option<&'static str> {
+    let media_type = block.pointer("/source/media_type").and_then(Value::as_str);
+    match block["type"].as_str()? {
+        "image" | "input_image" | "output_image" => Some(match media_type {
+            Some("image/png") => "PNG image",
+            Some("image/jpeg") => "JPEG image",
+            Some("image/gif") => "GIF image",
+            Some("image/webp") => "WebP image",
+            _ => "image",
+        }),
+        "document" if media_type == Some("application/pdf") => Some("PDF"),
+        "document" => Some("document"),
+        _ => None,
     }
 }
 
-pub(crate) fn text_tokens(value: &Value, bpe: &CoreBPE) -> (i64, bool) {
-    match value {
-        Value::String(text) => (estimate_text(text, bpe), true),
-        Value::Array(items) => items.iter().fold((0, true), |(sum, complete), item| {
-            let (count, counted) = text_tokens(item, bpe);
-            (sum + count, complete && counted)
-        }),
-        Value::Object(block)
-            if matches!(
-                block.get("type").and_then(Value::as_str),
-                Some("text" | "input_text" | "output_text") | None
-            ) =>
-        {
-            block
-                .get("text")
-                .map_or((0, false), |text| text_tokens(text, bpe))
+#[derive(Debug, Default)]
+pub(crate) struct Attachments(BTreeMap<&'static str, i64>);
+
+impl Attachments {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn merge(&mut self, other: &Self, copies: i64) {
+        for (&kind, &count) in &other.0 {
+            *self.0.entry(kind).or_default() += count * copies;
         }
-        _ => (0, false),
+    }
+
+    pub(crate) fn summary(&self) -> Option<String> {
+        (!self.is_empty()).then(|| {
+            self.0
+                .iter()
+                .map(|(&kind, &count)| {
+                    let plural = if count == 1 { "" } else { "s" };
+                    format!("{} {kind}{plural}", crate::grouped(count))
+                })
+                .collect::<Vec<_>>()
+                .join(" · ")
+        })
+    }
+}
+
+pub(crate) fn linked_attachments(outputs: &[Output]) -> Option<String> {
+    let mut attachments = Attachments::default();
+    for output in outputs {
+        attachments.merge(&output.attachments, 1);
+    }
+    attachments.summary()
+}
+
+#[derive(Default)]
+pub(crate) struct ContentMeasure {
+    pub tokens: i64,
+    pub attachments: Attachments,
+    pub missing_text: bool,
+}
+
+impl ContentMeasure {
+    pub fn inspect(value: Option<&Value>) -> Self {
+        let mut measure = Self::default();
+        measure.add(value);
+        measure
+    }
+
+    pub fn complete(&self) -> bool {
+        !self.missing_text && self.attachments.is_empty()
+    }
+
+    fn add(&mut self, value: Option<&Value>) {
+        match value {
+            Some(Value::String(text)) => {
+                self.tokens += estimate_text(text, o200k_base_singleton());
+            }
+            Some(Value::Array(items)) => {
+                for item in items {
+                    self.add(Some(item));
+                }
+            }
+            Some(block @ Value::Object(_)) => {
+                if let Some(kind) = attachment_kind(block) {
+                    *self.attachments.0.entry(kind).or_default() += 1;
+                } else if matches!(
+                    block.get("type").and_then(Value::as_str),
+                    Some("text" | "input_text" | "output_text") | None
+                ) {
+                    self.add(block.get("text"));
+                } else {
+                    self.missing_text = true;
+                }
+            }
+            _ => self.missing_text = true,
+        }
     }
 }
 
@@ -921,12 +1013,7 @@ pub(crate) fn write_output(out: &mut dyn Write, output: &Output) -> std::io::Res
         || "        —".to_owned(),
         |estimate| format!("~{:>8}", crate::grouped(estimate)),
     );
-    let coverage = match (output.estimate, output.complete) {
-        (None, _) => " · text unavailable",
-        (Some(_), false) => " · partial text",
-        (Some(_), true) => "",
-    };
-    writeln!(out, "{size}  {}{coverage}", output.tool.description)
+    writeln!(out, "{size}  {}", output.description())
 }
 
 #[cfg(test)]
@@ -975,12 +1062,16 @@ mod tests {
     }
 
     #[test]
-    fn estimates_use_text_and_flag_opaque_blocks() {
+    fn estimates_use_text_and_identify_images() {
         let raw = RawValue::from_string(
             r#"[{"type":"input_text","text":"Hello world"},{"type":"input_image","image_url":"opaque"}]"#
                 .to_owned(),
         )
         .unwrap();
-        assert_eq!(estimate(Some(&raw)), (2, false));
+        let measure = estimate(Some(&raw));
+        assert_eq!(measure.tokens, 2);
+        assert_eq!(measure.attachments.summary().as_deref(), Some("1 image"));
+        assert!(!measure.complete());
+        assert!(!measure.missing_text);
     }
 }

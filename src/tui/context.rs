@@ -259,26 +259,32 @@ impl History {
         if change.model_changed {
             rows.push(Line::styled("Model changed between these requests.", LABEL).into());
         }
-        if evidence.is_none_or(|report| report.show_linked_balance)
-            && let Some(unattributed) = change.unattributed
-        {
-            rows.push(fields([
-                (
-                    "Linked tool text ",
-                    change
-                        .tool_tokens
-                        .map_or_else(|| "—".into(), |n| format!("~{}", grouped(n))),
-                ),
-                ("After linked tools ", format!("~{}", grouped(unattributed))),
-            ]));
-            if unattributed < 0 {
-                rows.push(
-                    Line::styled(
-                        "Visible tool text estimate exceeds the input change.",
-                        MUTED,
-                    )
-                    .into(),
-                );
+        if evidence.is_none_or(|report| report.show_linked_balance) {
+            if let Some(attachments) = outputs.and_then(detail::linked_attachments) {
+                rows.push(field(
+                    "Linked attachments ",
+                    format!("{attachments} · token counts unavailable"),
+                ));
+            }
+            if let Some(unattributed) = change.unattributed {
+                rows.push(fields([
+                    (
+                        "Linked tool text ",
+                        change
+                            .tool_tokens
+                            .map_or_else(|| "—".into(), |n| format!("~{}", grouped(n))),
+                    ),
+                    ("After linked text ", format!("~{}", grouped(unattributed))),
+                ]));
+                if unattributed < 0 {
+                    rows.push(
+                        Line::styled(
+                            "Visible tool text estimate exceeds the input change.",
+                            MUTED,
+                        )
+                        .into(),
+                    );
+                }
             }
         }
         if index == 0 {
@@ -354,20 +360,15 @@ impl History {
         let results = &tools.by_request[index];
         let calls = &tools.calls_by_request[index];
         if !results.is_empty() {
-            rows.push(Line::styled("Linked results · visible text estimates", LABEL).into());
+            rows.push(Line::styled("Linked results · estimated text tokens", LABEL).into());
             let limit = if open { results.len() } else { 1 };
             for result in results.iter().take(limit) {
-                let coverage = match (result.estimate, result.complete) {
-                    (None, _) => " · text unavailable",
-                    (Some(_), false) => " · partial text",
-                    (Some(_), true) => "",
-                };
                 let size = result
                     .estimate
                     .map_or_else(|| "—".into(), |count| format!("~{}", grouped(count)));
                 rows.push(Row::ToolResult {
                     prefix: format!("{}  {size}  ", result.route(index + 1)),
-                    description: format!("{}{coverage}", result.tool.description),
+                    description: result.description(),
                 });
             }
         }
@@ -377,12 +378,15 @@ impl History {
                 let result = match call.result {
                     ResultState::Unobserved => "No result recorded".to_owned(),
                     ResultState::Unlinked => "Result recorded · request link unavailable".into(),
-                    ResultState::Linked { request, estimate } => {
+                    ResultState::Linked {
+                        request,
+                        missing_text,
+                    } => {
                         let target = request + 1;
-                        let coverage = if estimate.is_some() {
-                            ""
-                        } else {
+                        let coverage = if missing_text {
                             " · text unavailable"
+                        } else {
+                            ""
                         };
                         format!("Result linked to #{target}{coverage}")
                     }

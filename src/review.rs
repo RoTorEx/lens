@@ -288,7 +288,7 @@ fn packet(
                     .filter(|output| output.estimate.is_some())
                     .count(),
             );
-            row.complete_results = Some(linked.iter().filter(|output| output.complete).count());
+            row.complete_results = Some(linked.iter().filter(|output| output.complete()).count());
             row.visible_tool_tokens = linked
                 .iter()
                 .filter_map(|output| output.estimate)

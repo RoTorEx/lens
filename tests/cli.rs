@@ -110,9 +110,27 @@ fn claude_request_evidence_uses_references_and_exposes_missing_message_bodies() 
     let hash = |value: &Value| format!("{:x}", Sha256::digest(serde_json::to_vec(value).unwrap()));
     let shape = json!({"system": [], "tools": []});
     let prompt = json!({"role":"user","content":"original prompt"});
+    let image = json!({
+        "type":"image",
+        "source":{"type":"base64","media_type":"image/png","data":"private-image-data"}
+    });
+    let document = json!({
+        "type":"document",
+        "source":{"type":"base64","media_type":"application/pdf","data":"private-pdf-data"}
+    });
     let answer = json!({"role":"assistant","content":[
         {"type":"thinking","thinking":"opaque"},
+        {"type":"future_block"},
         {"type":"text","text":"private result text"}
+    ]});
+    let calls = json!({"role":"assistant","content":[
+        {"type":"tool_use","id":"picture","name":"Read","input":{"file_path":"screen.png"}},
+        {"type":"tool_use","id":"pdf","name":"Read","input":{"file_path":"guide.pdf"}}
+    ]});
+    let results = json!({"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"picture","content":[image]},
+        {"type":"tool_result","tool_use_id":"pdf","content":[document]},
+        image
     ]});
     let late = json!({"role":"user","content":"after the selected request"});
     let damaged = hash(&json!({"role":"user","content":"the recorded body"}));
@@ -124,10 +142,13 @@ fn claude_request_evidence_uses_references_and_exposes_missing_message_bodies() 
             json!({"type":"api-request","id":"snap-1","keep":0,"tail":[hash(&prompt)],
                 "shapeHash":hash(&shape),"querySource":"repl"}),
             sample("provider-1", "snap-1", 100),
+            json!({"type":"assistant","message":calls}),
+            json!({"type":"user","message":results}),
             json!({"type":"api-request-blob","hash":hash(&answer),"message":answer}),
+            json!({"type":"api-request-blob","hash":hash(&results),"message":results}),
             json!({"type":"api-request-blob","hash":damaged,"message":{"role":"user","content":"different body"}}),
             json!({"type":"api-request","id":"snap-2","base":"snap-1","keep":1,
-                "tail":[hash(&answer),hash(&late),damaged],"shapeHash":hash(&shape),"querySource":"repl"}),
+                "tail":[hash(&answer),hash(&results),hash(&late),damaged],"shapeHash":hash(&shape),"querySource":"repl"}),
             json!({"type":"api-request-blob","hash":hash(&late),"sessionId":"another-session","message":late}),
             sample("provider-2", "snap-2", 120),
             json!({"type":"api-request-blob","hash":hash(&late),"message":late}),
@@ -142,8 +163,20 @@ fn claude_request_evidence_uses_references_and_exposes_missing_message_bodies() 
     let report = fixture.output(&["show", "ca11ed", "--request", "2"]);
     assert!(report.contains("Claude request snapshots"));
     assert!(report.contains("Same recorded shape"));
-    assert!(report.contains("1 → 4"));
+    assert!(report.contains("1 → 5"));
     assert!(report.contains("Assistant text"));
+    assert!(report.lines().any(|line| {
+        line.starts_with("Attachments added")
+            && line.ends_with("1 PDF · 2 PNG images · token counts unavailable")
+    }));
+    assert!(report.lines().any(|line| {
+        line.starts_with("Thinking blocks") && line.ends_with("1 added · 0 removed")
+    }));
+    assert!(report.contains("Read · screen.png · 1 PNG image"));
+    assert!(report.contains("Read · guide.pdf · 1 PDF"));
+    assert!(!report.contains("text unavailable"));
+    assert!(!report.contains("private-image-data"));
+    assert!(!report.contains("private-pdf-data"));
     assert!(
         report
             .lines()
@@ -159,7 +192,7 @@ fn claude_request_evidence_uses_references_and_exposes_missing_message_bodies() 
     let source_change = fixture.output(&["show", "ca11ed", "--request", "3"]);
     assert!(source_change.contains("request source changed"));
     assert!(!source_change.contains("Remaining change"));
-    assert!(!source_change.contains("After linked tools"));
+    assert!(!source_change.contains("After linked text"));
     let broken_base = fixture.output(&["show", "ca11ed", "--request", "4"]);
     assert!(broken_base.contains("incomplete request history"));
     assert!(!broken_base.contains("Remaining change"));
