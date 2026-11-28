@@ -59,8 +59,15 @@ from the size of incoming tool results.
   activity span and a downsampled input series. Tool attribution is read per
   session when it is opened, because a journal scan per listed session is too
   slow for hundreds of sessions.
-- An iteration is one recorded user prompt and every request until the
-  next prompt. Requests before the first recorded prompt form their own group.
+- An iteration is one turn of the agent: a user prompt that starts it and
+  every request until the next such prompt. Requests before the first
+  recorded prompt form their own group. A message the user sends while the
+  agent is working is a follow-up inside the running iteration: Claude
+  records it as a `queued_command` attachment, Codex as a user message after
+  the agent started working in the current `task_started` turn. A follow-up
+  is shown with the first request that includes it and counts as a prompt in
+  the context breakdown. The tree lists iterations and requests newest
+  first; calls keep their execution order.
 - A request lists the calls it issued in journal order, each with the
   estimated visible size of its linked result and the request that received
   it, or the reason no result is linked.

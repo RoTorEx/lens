@@ -14,6 +14,9 @@
   hidden thinking, calibrate text estimates to provider counts, and count
   Codex reasoning and post-compaction history. On a real week the median
   unexplained share of peak input fell from 38% to 5%.
+- List iterations and requests newest first, and show messages sent while
+  the agent was working as follow-ups inside their iteration for both
+  clients.
 
 - Identify images and documents in Context and request evidence, with names
   from linked tool results and token estimates limited to visible text.

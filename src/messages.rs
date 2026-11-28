@@ -111,6 +111,8 @@ pub struct Ordered {
     pub ranges: Vec<(usize, usize)>,
     /// The model context window recorded with each request (Codex only).
     pub windows: Vec<Option<i64>>,
+    /// Messages the user sent while the agent was working, by journal offset.
+    pub followups: Vec<(i64, String)>,
 }
 
 impl Ordered {
@@ -139,6 +141,10 @@ pub fn ordered(
     // request's `reasoning_output_tokens`.
     let mut reasoning_marks: Vec<(i64, i64)> = Vec::new();
     let mut early: Vec<(i64, Item)> = Vec::new();
+    let mut followups: Vec<(i64, String)> = Vec::new();
+    // A Codex turn runs from `task_started` to `task_complete`; a user message
+    // after the agent started working in it is a follow-up, not a new turn.
+    let (mut turn_active, mut turn_worked) = (false, false);
     let mut last_prompt = -1i64;
     let epoch = |offset: i64| compactions.partition_point(|marker| *marker <= offset);
     let mut push = |request: usize,
@@ -295,9 +301,28 @@ pub fn ordered(
                             let tokens = Some(estimate(&text));
                             match value["role"].as_str() {
                                 Some("assistant") => {
+                                    turn_worked = true;
                                     model(Kind::Assistant, None, "Assistant text".into(), tokens)
                                 }
                                 Some("user") => match titles::codex_transcript_prompt(&frame) {
+                                    Some(label) if turn_active && turn_worked => {
+                                        let label = if label
+                                            .starts_with("<send_user_message_question_reply>")
+                                        {
+                                            "Answered the agent's question".to_owned()
+                                        } else {
+                                            label
+                                        };
+                                        followups.push((offset, label.clone()));
+                                        push(
+                                            n,
+                                            Kind::Prompt,
+                                            None,
+                                            format!("Follow-up · {label}"),
+                                            tokens,
+                                            false,
+                                        )
+                                    }
                                     Some(label) => {
                                         if n == 1 {
                                             last_prompt = offset;
@@ -328,6 +353,7 @@ pub fn ordered(
                             model(Kind::Thinking, None, format!("reasoning:{n}"), None)
                         }
                         Some("function_call" | "custom_tool_call") => {
+                            turn_worked = true;
                             let name = value["name"].as_str().unwrap_or("tool").to_owned();
                             let input = value["arguments"]
                                 .as_str()
@@ -392,10 +418,45 @@ pub fn ordered(
                         }
                     }
                 }
+                (Client::Claude, "attachment") => {
+                    if memchr::memmem::find(line, b"\"queued_command\"").is_some()
+                        && let Ok(value) = serde_json::from_slice::<Value>(line)
+                        && value["attachment"]["type"] == "queued_command"
+                        && value["attachment"]["origin"]["kind"]
+                            .as_str()
+                            .is_none_or(|kind| kind == "human")
+                    {
+                        let text = value["attachment"]["prompt"].as_str().unwrap_or_default();
+                        let label = text
+                            .lines()
+                            .find(|line| !line.trim().is_empty())
+                            .unwrap_or_default()
+                            .chars()
+                            .take(90)
+                            .collect::<String>();
+                        followups.push((offset, label.clone()));
+                        push(
+                            n,
+                            Kind::Prompt,
+                            None,
+                            format!("Follow-up · {label}"),
+                            Some(estimate(text)),
+                            false,
+                        );
+                    }
+                }
                 (Client::Codex, "event_msg") => {
                     let Some(payload) = frame.payload else {
                         return Ok(());
                     };
+                    let bytes = payload.get().as_bytes();
+                    if memchr::memmem::find(bytes, b"\"task_started\"").is_some() {
+                        (turn_active, turn_worked) = (true, false);
+                    } else if memchr::memmem::find(bytes, b"\"task_complete\"").is_some()
+                        || memchr::memmem::find(bytes, b"\"turn_aborted\"").is_some()
+                    {
+                        turn_active = false;
+                    }
                     if memchr::memmem::find(payload.get().as_bytes(), b"reasoning_output_tokens")
                         .is_some()
                         && let Ok(value) = serde_json::from_str::<Value>(payload.get())
@@ -508,6 +569,7 @@ pub fn ordered(
         sums,
         ranges,
         windows,
+        followups,
     })
 }
 
