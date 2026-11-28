@@ -36,7 +36,7 @@ Workflows
                      the selected session if it is an eligible Codex control.
   Measure a launch   In the project directory, run lens -- codex or lens -- claude.
                      Open lens watch in another tab. Press l for recordings or
-                     t for session timing. In Time, j jumps to the journal,
+                     t for session timing. In Time, j opens the session timeline,
                      o to OTLP and a to approvals when those are available.
   Review the week    Press w in Sessions. Click an example or use Tab and Enter
                      to open its exact request.
@@ -328,7 +328,7 @@ fn run(cli: Cli) -> Result<u8> {
             }
         }
         Command::Time { id: Some(id), .. } => {
-            telemetry::show_session(&mut out, &index, &id)?;
+            telemetry::show_session(&mut out, &index, &home, &id)?;
         }
         Command::Review(args) => {
             review::show(&mut out, &index, &db, &sources, &refresh, args)?;

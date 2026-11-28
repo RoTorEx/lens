@@ -8,14 +8,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
 use super::{LABEL, MUTED, READER, TEXT, reader};
-use crate::telemetry::{Activity, Report, Row};
+use crate::telemetry::{Activity, Report, Row, SESSION_TIMELINE};
 
 pub struct View {
     pub target: Target,
     pub pending: bool,
     heading: String,
     reader: reader::Reader,
-    journal: bool,
+    session_timeline: bool,
     otlp: bool,
     approvals: bool,
     next_refresh: Option<Instant>,
@@ -45,7 +45,7 @@ impl View {
             pending: true,
             heading: "Time".into(),
             reader: reader::Reader::default(),
-            journal: false,
+            session_timeline: false,
             otlp: false,
             approvals: false,
             next_refresh: None,
@@ -76,10 +76,10 @@ impl View {
                         .any(|row| matches!(row, Row::Section(section) if section == name))
                 });
                 self.heading = report.heading;
-                self.journal = report
+                self.session_timeline = report
                     .rows
                     .iter()
-                    .any(|row| matches!(row, Row::Section("Journal timeline")));
+                    .any(|row| matches!(row, Row::Section(SESSION_TIMELINE)));
                 self.otlp = report
                     .rows
                     .iter()
@@ -103,7 +103,7 @@ impl View {
             }
             Err(_) => {
                 self.otlp = false;
-                self.journal = false;
+                self.session_timeline = false;
                 self.approvals = false;
                 self.linked_sessions = false;
                 self.next_refresh = None;
@@ -137,8 +137,8 @@ impl View {
                         return Action::Open(link.clone());
                     }
                 }
-                KeyCode::Char('j' | 'о') if self.journal => {
-                    self.reader.jump_to("Journal timeline")
+                KeyCode::Char('j' | 'о') if self.session_timeline => {
+                    self.reader.jump_to(SESSION_TIMELINE)
                 }
                 KeyCode::Char('o' | 'щ') if self.otlp => self.reader.jump_to("OTLP timeline"),
                 KeyCode::Char('a' | 'ф') if self.approvals => {
@@ -200,8 +200,8 @@ impl View {
                 " · Tab sessions · Enter open"
             });
         }
-        if self.journal {
-            keys.push_str(" · j journal");
+        if self.session_timeline {
+            keys.push_str(" · j session timeline");
         }
         if self.otlp {
             keys.push_str(" · o OTLP");

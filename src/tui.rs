@@ -84,6 +84,7 @@ impl Catalog {
 }
 
 struct Sources {
+    home: PathBuf,
     claude: PathBuf,
     codex: PathBuf,
     filters: ListArgs,
@@ -518,6 +519,7 @@ pub fn run(
     filters: ListArgs,
 ) -> Result<()> {
     let sources = Sources {
+        home: home.clone(),
         claude,
         codex,
         filters,
@@ -673,6 +675,7 @@ fn load_details(
                         let (session, requests, compactions) = index.timeline(key)?;
                         let report = telemetry::session_report_for(
                             index.path()?,
+                            &sources.home,
                             &session,
                             &requests,
                             &compactions,
@@ -775,6 +778,9 @@ impl LinkReport {
         self.reader.replace(rows.unwrap_or_else(|_| {
             vec![Line::styled("This view is unavailable. Press r to try again.", MUTED).into()]
         }));
+        if self.kind == ReportKind::Recordings && self.reader.selected_link().is_none() {
+            self.reader.focus_link();
+        }
     }
 
     fn event(&mut self, event: Event, jobs: &Sender<Job>) -> Option<Link> {

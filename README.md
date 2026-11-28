@@ -103,7 +103,7 @@ Codex's standard file links.
 
 In another terminal, run `lens watch`, select a session, and press `t` from Sessions
 or Context. Use `r` to refresh its timing, `o` for the native timeline,
-`j` for the journal timeline, and `a` for recorded approval requests.
+`j` for the session timeline, and `a` for recorded approval requests.
 Press l to open recent recordings, including launches without session
 journals. Select a recording with Enter or a click. Esc returns to the
 previous view. The printed run number also works for text inspection.
@@ -124,14 +124,19 @@ previous view. The printed run number also works for text inspection.
   observed failures. Launch wall time includes startup, idle time, and
   shutdown. A tool interval can include time spent waiting for permission.
   A launch can cover multiple session IDs. Codex command exit codes are
-  shown in the session's Journal timeline. The recording-only view
+  shown in the session timeline. Client open means the recording heartbeat
+  is current. Last model request shows activity from the selected journal.
+  The recording-only view
   (`lens time --run`) labels counts observed in OTLP.
-- **Timeline** shows native events, recorded intervals, and journal compactions
-  in their respective source timelines. Counts from different sources can
-  refer to the same action.
+- **Session timeline** puts model requests, tool activity, compactions and
+  retained harness events in order. Hook rows show rule drift, guide reads,
+  Git guard decisions and post-compaction reminders. Recognized standalone
+  check and lint commands show their recorded outcome when the journal
+  provides one. Compound scripts show the shell command outcome.
   On wide terminals, points mark event timestamps and bars mark recorded pairs
-  of timestamps. Journal fallback shows the gap between a tool call and its
-  result. This gap can include permission, queue, and execution time.
+  of timestamps. Call-to-result gaps can include permission, queue, and
+  execution time. Native events and host approvals have their own source
+  views because they can describe the same action.
 
 Lens opens an ephemeral OTLP/HTTP receiver on this machine when OTLP capture
 is enabled. It filters each batch in memory and writes allowlisted metadata,
