@@ -878,6 +878,7 @@ fn watch_reconstructs_exact_claude_requests_from_snapshots() {
             line("api-request", json!({"id": "R1", "shapeHash": "S1", "keep": 0, "tail": [body_hash(&prompt)]})),
             line("assistant", json!({"requestId": "q1", "requestRef": "R1", "message": {"id": "m1", "model": "claude-fixture", "usage": usage(400), "content": [call]}})),
             line("user", json!({"uuid": "u2", "message": result})),
+            line("attachment", json!({"attachment": {"type": "queued_command", "prompt": "Also check the tests", "origin": {"kind": "human"}, "humanTurn": true}})),
             line("api-request", json!({"id": "R2", "base": "R1", "shapeHash": "S1", "keep": 1, "tail": [body_hash(&reply), body_hash(&result)]})),
             line("assistant", json!({"requestId": "q2", "requestRef": "R2", "message": {"id": "m2", "model": "claude-fixture", "usage": usage(460), "content": [{"type": "text", "text": "It builds the index."}]}})),
         ],
@@ -906,6 +907,11 @@ fn watch_reconstructs_exact_claude_requests_from_snapshots() {
     assert_eq!(status, 200, "{body}");
     let session: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(session["membership"], "snapshot");
+    assert_eq!(session["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        session["followups"],
+        json!([{"n": 2, "text": "Also check the tests"}])
+    );
     assert_eq!(session["exactRequests"], 2);
     let groups: Vec<&str> = session["startup"]["groups"]
         .as_array()

@@ -493,6 +493,17 @@ fn items(
                     .starts_with("This session is being continued from a previous conversation")
                 {
                     (Kind::Summary, "Compaction summary".to_owned())
+                } else if let Some(rest) =
+                    text.strip_prefix("The user sent a new message while you were working:")
+                {
+                    let first = rest
+                        .lines()
+                        .find(|line| !line.trim().is_empty())
+                        .unwrap_or_default();
+                    (
+                        Kind::Prompt,
+                        format!("Follow-up · {}", clip(first.trim(), 80)),
+                    )
                 } else if text.contains("<system-reminder>") {
                     let label = if text.contains("claudeMd") || text.contains("CLAUDE.md") {
                         "Memory files"

@@ -240,3 +240,7 @@ a { color: var(--colors-accent); text-decoration: none; }
 .lx-cut::before, .lx-cut::after { content: ""; height: 3px; background: var(--colors-ink-secondary); flex: 1; }
 .lx-cut::before { flex: 0 0 12px; }
 .lx-seg button:disabled { opacity: 0.45; cursor: not-allowed; }
+.lx-followup { display: grid; grid-template-columns: 92px minmax(0, 1fr) 60px; gap: var(--spacing-2); align-items: center; padding: 3px var(--spacing-1) 3px 52px; font-size: var(--text-xs); color: var(--colors-ink-secondary); }
+.lx-followup span:first-child { color: var(--colors-accent); font-weight: var(--weight-semibold); }
+.lx-followup-count { color: var(--colors-accent); }
+.lx-chart .lx-followup-mark { fill: var(--colors-accent); }

@@ -207,6 +207,7 @@
       capacity: client === 'codex' ? { tokens: window, source: 'journal' } : { tokens: window, source: 'baseline' },
       startup: { source: client === 'codex' ? 'estimate' : 'baseline', groups },
       requests, compactions, turns, messages,
+      followups: tiny ? [] : turns.slice(1, 3).map((t, k) => ({ n: requests.find((q) => q.turn === t.n + 1 - 1)?.n + 2 + k, text: k ? 'And keep the old layout as a fallback' : 'Also check the dark theme' })).filter((x) => x.n && x.n <= requests.length),
       membership: client === 'claude' ? 'snapshot' : 'journal-order',
     };
   }

@@ -240,6 +240,31 @@ impl App {
         let attribution = detail::collect(&session, &requests, &compactions).ok();
         let ordered =
             crate::messages::ordered(&session, &requests, &compactions, attribution.as_ref())?;
+        // Follow-ups stay inside the running iteration; only prompts that
+        // start a turn begin one.
+        let followup_at: std::collections::HashSet<i64> = ordered
+            .followups
+            .iter()
+            .map(|(offset, _)| *offset)
+            .collect();
+        let prompts: Vec<&crate::detail::Prompt> = attribution
+            .as_ref()
+            .map(|a| {
+                a.prompts
+                    .iter()
+                    .filter(|p| !followup_at.contains(&p.offset))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let followups: Vec<Value> = ordered
+            .followups
+            .iter()
+            .map(|(offset, text)| {
+                let n = (requests.partition_point(|r| r.offset <= *offset) + 1)
+                    .min(requests.len().max(1));
+                json!({ "n": n, "text": text })
+            })
+            .collect();
         let snapshot = if session.client == Client::Claude {
             crate::snapshot::collect(&session, &requests).ok().flatten()
         } else {
@@ -269,10 +294,6 @@ impl App {
         let titles = crate::titles::read(&self.sources.codex, std::slice::from_ref(&session));
         let project = self.project(session.cwd.as_deref());
         let epoch = |offset: i64| compactions.partition_point(|marker| *marker <= offset);
-        let prompts = attribution
-            .as_ref()
-            .map(|a| a.prompts.as_slice())
-            .unwrap_or_default();
 
         let mut rows = Vec::with_capacity(requests.len());
         for (i, request) in requests.iter().enumerate() {
@@ -368,6 +389,7 @@ impl App {
             "requests": rows,
             "compactions": compaction_points(&requests, &compactions),
             "turns": turns,
+            "followups": followups,
                         "gaps": attribution.as_ref().map_or_else(
                 || json!({ "unavailable": true }),
                 |a| json!({ "unmatched": a.unmatched, "partial": a.partial, "unassignedCalls": a.unassigned_calls }),

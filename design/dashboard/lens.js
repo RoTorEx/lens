@@ -392,7 +392,14 @@
       const before = reqs[it.first.n - 2];
       it.growth = it.requests.some((q) => q.segmentStart || q.modelChanged) || !before ? null : it.last.input - before.input;
     }
-    return { ...d, requests: reqs, peak, iterations, inherited, shapes: d.shapes || [] };
+    const followups = (d.followups || []).map((f) => ({ ...f, turn: reqs[f.n - 1]?.turn ?? 0 }));
+    const followupsAt = new Map();
+    for (const f of followups) {
+      if (!followupsAt.has(f.n)) followupsAt.set(f.n, []);
+      followupsAt.get(f.n).push(f);
+    }
+    for (const it of iterations) it.followups = sum(it.requests, (q) => (followupsAt.get(q.n) || []).length);
+    return { ...d, requests: reqs, peak, iterations, inherited, shapes: d.shapes || [], followups, followupsAt };
   }
 
   function sessionPageV2(root) {
@@ -593,7 +600,7 @@
             <span class="lx-caret">${open ? '▾' : '▸'}</span>
             <span class="lx-it-title"><b>${it.turn ? `Iteration ${it.turn}` : 'Before the first prompt'}</b> <span class="lx-ellipsis">“${esc(it.prompt)}”</span></span>
             <span class="lx-num lx-muted">#${it.first.n}${it.last.n !== it.first.n ? `–#${it.last.n}` : ''}</span>
-            <span class="lx-num lx-muted">${it.requests.length} req</span>
+            <span class="lx-num lx-muted">${it.requests.length} req${it.followups ? ` · <span class="lx-followup-count" title="Messages sent while the agent was working">${it.followups} follow-up${it.followups > 1 ? 's' : ''}</span>` : ''}</span>
             <span class="lx-num">${tok(it.peak)}</span>
             <span class="lx-num lx-right">${it.growth == null ? '<span class="lx-muted">n/c</span>' : signed(it.growth)}</span></div>`;
         if (!open) return head;
@@ -611,7 +618,7 @@
               <span class="lx-num">${tok(q.input)}</span>
               <span class="lx-num lx-muted">${q.segmentStart ? 'reset' : q.modelChanged ? '<span title="Model changed">n/c</span>' : signed(q.delta)}</span>
               <span class="lx-muted lx-ellipsis">${q.issued.length ? q.issued.map((c) => esc(c.tool)).join(' · ') : 'text'}</span>
-              <span class="lx-num lx-muted lx-right">out ${tok(q.output)}</span></div>${calls}${cut}`;
+              <span class="lx-num lx-muted lx-right">out ${tok(q.output)}</span></div>${calls}${(s.followupsAt.get(q.n) || []).map((f) => `<div class="lx-followup" title="Sent while the agent was working; first included in request #${q.n}"><span>↳ follow-up</span><span class="lx-ellipsis">“${esc(f.text)}”</span><span class="lx-num lx-muted">→ #${q.n}</span></div>`).join('')}${cut}`;
         }).join('');
         const after = comp.has(it.last.n) ? '' : '';
         return head + `<div class="lx-it-body">${rows}${after}</div>`;
@@ -710,11 +717,12 @@
       const cx = m.l + band * after;
       return `<line class="lx-cut-line" x1="${cx}" x2="${cx}" y1="${m.t - 4}" y2="${y(0)}"/><text class="lx-cut-label" transform="translate(${cx - 6} ${m.t + 8}) rotate(-90)" text-anchor="end">compacted</text>`;
     }).join('');
+    const followMarks = (s.followups || []).map((f) => `<path class="lx-followup-mark" d="M${x(f.n - 1) - 5} ${m.t - 2} L${x(f.n - 1) + 5} ${m.t - 2} L${x(f.n - 1)} ${m.t + 6} Z"><title>Follow-up before #${f.n}: ${esc(f.text)}</title></path>`).join('');
     const every = Math.max(1, Math.ceil(reqs.length / 12));
     const xTicks = reqs.filter((_, i) => i % every === 0).map((q) => `<text x="${x(q.n - 1)}" y="${H - 8}" text-anchor="middle">#${q.n}</text>`).join('');
     const sel = reqs[selected - 1];
     host.innerHTML = `<svg class="lx-chart" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Context by request">
-      ${bands}${grid}${marks}${windows}${cuts}
+      ${bands}${grid}${marks}${windows}${cuts}${followMarks}
       <rect x="${m.l + band * (sel.n - 1)}" y="${m.t}" width="${Math.max(2, band)}" height="${y(0) - m.t}" style="fill:none;stroke:var(--colors-accent);stroke-width:2"/>
       <line class="lx-axis-line" x1="${m.l}" x2="${W - m.r}" y1="${y(0)}" y2="${y(0)}"/>${xTicks}
       <line class="lx-crosshair" data-role="cross" x1="0" x2="0" y1="${m.t}" y2="${y(0)}" style="display:none"/>
@@ -731,7 +739,7 @@
     hit.addEventListener('mousemove', (ev) => {
       const q = reqs[at(ev)];
       cross.setAttribute('x1', x(q.n - 1)); cross.setAttribute('x2', x(q.n - 1)); cross.style.display = '';
-      tooltip(`<b>Request #${q.n}</b> · iteration ${q.turn || '—'}<div class="lx-tt-muted">${esc(clip(q.prompt, 52))}</div>${ttRow('input', tok(q.input))}${q.window ? ttRow('window', `${pct(q.input / q.window)} of ${tok(q.window)}`) : ''}${ttRow('change', q.segmentStart ? 'after compaction' : q.modelChanged ? 'after model change' : signed(q.delta))}${ttRow('tool calls', q.issued.length ? q.issued.map((c) => c.tool).join(', ') : 'none')}${ttRow('time', clock(q.at))}`, ev);
+      tooltip(`<b>Request #${q.n}</b> · iteration ${q.turn || '—'}<div class="lx-tt-muted">${esc(clip(q.prompt, 52))}</div>${ttRow('input', tok(q.input))}${q.window ? ttRow('window', `${pct(q.input / q.window)} of ${tok(q.window)}`) : ''}${ttRow('change', q.segmentStart ? 'after compaction' : q.modelChanged ? 'after model change' : signed(q.delta))}${ttRow('tool calls', q.issued.length ? q.issued.map((c) => c.tool).join(', ') : 'none')}${(s.followupsAt?.get(q.n) || []).map((f) => ttRow('follow-up', esc(clip(f.text, 40)))).join('')}${ttRow('time', clock(q.at))}`, ev);
     });
     hit.addEventListener('mouseleave', () => { cross.style.display = 'none'; tooltip(null); });
     hit.addEventListener('click', (ev) => onSelect(reqs[at(ev)].n));
