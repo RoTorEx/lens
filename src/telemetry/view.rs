@@ -141,7 +141,7 @@ fn show_recent(mut out: impl Write, runs: Vec<Recording>) -> Result<()> {
     if runs.is_empty() {
         writeln!(
             out,
-            "No Lens recordings. Start with lens codex or lens claude."
+            "No Lens recordings. Start with lens -- codex or lens -- claude."
         )?;
         return Ok(());
     }
@@ -429,7 +429,7 @@ fn report(
     }
     if !native {
         let note = if runs.is_empty() {
-            format!("Start a measured launch with lens record {}.", client.id())
+            format!("Start a measured launch with lens -- {}.", client.id())
         } else if runs.iter().any(Run::received) {
             "Local OTLP arrived. There are no supported timing events for this selection yet."
                 .into()

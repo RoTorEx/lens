@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Run native commands with `lens -- PROGRAM [ARG]...`. Lens records Codex and
+  Claude Code and passes other installed programs through without recording.
+
 ## [0.3.2] - 2026-11-28
 
 - Launch recorded native sessions with `lens codex` or `lens claude`. Open the

@@ -89,8 +89,10 @@ The [roadmap](ROADMAP.md) tracks the stage outcomes and acceptance checks.
 
 ## Session timing
 
-- `lens codex` and `lens claude` start recorded launches. `lens watch` opens
-  the interactive viewer for existing journals and timing recordings.
+- `lens -- codex` and `lens -- claude` start recorded launches. The first
+  `--` ends Lens option parsing. Other native programs launch without a
+  recording. `lens watch` opens the interactive viewer for existing journals
+  and timing recordings.
 - An opt-in launch uses the installed client's authentication, permissions and
   terminal. The ephemeral Lens receiver listens on loopback and persists
   metadata in a private local SQLite file. Receiver filtering discards prompt

@@ -374,7 +374,7 @@ fn weekly_review_requires_retained_logs_for_a_decision_count() {
 }
 
 #[test]
-fn claude_shorthand_preserves_native_arguments_and_records_the_session() {
+fn claude_launch_forms_preserve_native_arguments_and_record_the_session() {
     let fixture = Fixture::new();
     let launcher = fixture.0.join("claude");
     fs::write(
@@ -392,10 +392,22 @@ fn claude_shorthand_preserves_native_arguments_and_records_the_session() {
         "fixture",
         "Prompt with spaces",
     ];
-    for prefix in [
-        &["claude"][..],
-        &["claude", "--"],
-        &["record", "claude", "--"],
+    let separated_args = [
+        "--help",
+        "--db",
+        "agent.sqlite3",
+        "--session-id",
+        session,
+        "--",
+        "Prompt with spaces",
+        "",
+    ];
+    for (prefix, native_args) in [
+        (&["claude"][..], &native_args[..]),
+        (&["claude", "--"], &native_args),
+        (&["record", "claude", "--"], &native_args),
+        (&["--", "claude"], &separated_args),
+        (&["--", launcher.to_str().unwrap()], &separated_args),
     ] {
         let output = fixture
             .command()
@@ -425,7 +437,31 @@ fn claude_shorthand_preserves_native_arguments_and_records_the_session() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(count, 3);
+    assert_eq!(count, 5);
+}
+
+#[test]
+fn native_command_without_a_recorder_keeps_its_arguments_and_exit_status() {
+    let fixture = Fixture::new();
+    let launcher = fixture.0.join("other agent");
+    fs::write(&launcher, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 23\n").unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let native_args = ["--version", "--", "two words", ""];
+    let output = fixture
+        .command()
+        .arg("--")
+        .arg(&launcher)
+        .args(native_args)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(23));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("{}\n", native_args.join("\n"))
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("without recording"));
+    assert!(!fixture.0.join(".toolbelt").exists());
 }
 
 #[test]
