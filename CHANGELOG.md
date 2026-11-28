@@ -4,6 +4,8 @@
 
 - Run native commands with `lens -- PROGRAM [ARG]...`. Lens records Codex and
   Claude Code and passes other installed programs through without recording.
+- Use the signed Homebrew Codex for recording when the iTerm file-links launcher
+  is first on PATH, so Keychain sees the vendor identity.
 
 ## [0.3.2] - 2026-11-28
 
