@@ -102,7 +102,7 @@ motion:
 
 ## Product frame
 
-A local, single-operator analytics page served by Lens on loopback. It
+A local, single-operator analytics page served by `lens watch` on loopback. It
 answers two questions: which sessions put pressure on the context window,
 and what inside one session produced that pressure. The operator reads it on
 a desktop display; the target frame width is 1440px. The page follows the
@@ -115,10 +115,10 @@ system theme and offers a light/dark toggle.
 - `series1`–`series4` are the first four slots of the validated reference
   categorical palette, light and dark steps selected separately and checked
   against both surfaces. Order is fixed:
-  1. Startup context (instructions, skills, tool schemas, system)
+  1. Start of segment (first request, or first request after a compaction)
   2. Tool results (visible text estimates)
-  3. Conversation (prompts and assistant output)
-  4. Attachments (images and documents)
+  3. Assistant output (reported output of earlier requests)
+  4. Attachments (results with images or documents)
 - Unattributed growth is not a category colour. It is a hatched neutral
   (`hatch` on `structure1`) because it is a measurement gap, not a source.
 - `structure1`/`structure2` fill non-leaf nodes in the call tree (session,

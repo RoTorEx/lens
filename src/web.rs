@@ -1,0 +1,418 @@
+//! Local web dashboard started by `lens watch`.
+//!
+//! The server listens on loopback only, answers requests whose Host names
+//! that loopback address, and sends no cross-origin headers, so other sites
+//! cannot read its responses. Pages and components are the design board
+//! files compiled into the binary. The API derives everything from the local
+//! index and journals at request time and persists nothing new.
+
+use std::collections::HashMap;
+use std::io::{Cursor, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use serde_json::{Value, json};
+use tiny_http::{Header, Method, Request as HttpRequest, Response, Server, StatusCode};
+
+use crate::detail;
+use crate::index::{Index, Request, Session};
+use crate::journal::{Client, Discovery};
+use crate::tui::reader::visible_project;
+
+const PORT: u16 = 7341;
+const DAY_MS: i64 = 86_400_000;
+const GROWTH_POINTS: usize = 48;
+
+const TOKENS_CSS: &str = include_str!("../design/dashboard/tokens.css");
+const COMPONENTS_CSS: &str = include_str!("../design/dashboard/components.css");
+const LENS_JS: &str = include_str!("../design/dashboard/lens.js");
+
+pub struct Sources {
+    pub home: PathBuf,
+    pub claude: PathBuf,
+    pub codex: PathBuf,
+}
+
+pub fn run(db: &Path, sources: Sources, days: Option<i64>, out: &mut dyn Write) -> Result<()> {
+    let index = Index::open(db)?;
+    let listener = TcpListener::bind(("127.0.0.1", PORT))
+        .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))
+        .context("open a local port for the dashboard")?;
+    let port = listener.local_addr()?.port();
+    let server = Server::from_listener(listener, None).map_err(anyhow::Error::from_boxed)?;
+    let period = match days {
+        Some(1) => "?period=24h",
+        Some(30) => "?period=30d",
+        Some(_) => "",
+        None => "?period=all",
+    };
+    writeln!(out, "Lens dashboard: http://127.0.0.1:{port}/{period}")?;
+    writeln!(
+        out,
+        "Serving local sessions on loopback. Press Ctrl+C to stop."
+    )?;
+    out.flush()?;
+    let mut app = App {
+        index,
+        sources,
+        port,
+        projects: HashMap::new(),
+    };
+    for request in server.incoming_requests() {
+        let response = app.route(&request);
+        let _ = request.respond(response);
+    }
+    Ok(())
+}
+
+struct App {
+    index: Index,
+    sources: Sources,
+    port: u16,
+    projects: HashMap<String, String>,
+}
+
+type Reply = Response<Cursor<Vec<u8>>>;
+
+fn reply(status: u16, content_type: &str, body: impl Into<Vec<u8>>) -> Reply {
+    let header = |name: &str, value: &str| Header::from_bytes(name, value).expect("static header");
+    Response::from_data(body.into())
+        .with_status_code(StatusCode(status))
+        .with_header(header("Content-Type", content_type))
+        .with_header(header("Cache-Control", "no-store"))
+        .with_header(header("X-Content-Type-Options", "nosniff"))
+        .with_header(header("Referrer-Policy", "no-referrer"))
+}
+
+fn json_reply(status: u16, value: &Value) -> Reply {
+    reply(status, "application/json; charset=utf-8", value.to_string())
+}
+
+fn page(title: &str, call: &str) -> String {
+    format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  \
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  \
+         <title>Lens · {title}</title>\n  <link rel=\"stylesheet\" href=\"/assets/tokens.css\">\n  \
+         <link rel=\"stylesheet\" href=\"/assets/components.css\">\n</head>\n<body>\n  \
+         <div id=\"app\"></div>\n  <script src=\"/assets/lens.js\"></script>\n  \
+         <script>Lens.{call}(document.getElementById('app'));</script>\n</body>\n</html>\n"
+    )
+}
+
+impl App {
+    fn route(&mut self, request: &HttpRequest) -> Reply {
+        let host = request
+            .headers()
+            .iter()
+            .find(|header| header.field.equiv("Host"))
+            .map(|header| header.value.as_str().to_owned());
+        let allowed = [
+            format!("127.0.0.1:{}", self.port),
+            format!("localhost:{}", self.port),
+        ];
+        if !host.is_some_and(|host| allowed.contains(&host)) {
+            return reply(403, "text/plain; charset=utf-8", "Forbidden host\n");
+        }
+        if *request.method() != Method::Get {
+            return reply(405, "text/plain; charset=utf-8", "Method not allowed\n");
+        }
+        let (path, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
+        let query = parse_query(query);
+        match path {
+            "/" | "/sessions.html" => reply(
+                200,
+                "text/html; charset=utf-8",
+                page("Sessions", "sessions"),
+            ),
+            "/session.html" => reply(200, "text/html; charset=utf-8", page("Session", "session")),
+            "/assets/tokens.css" => reply(200, "text/css; charset=utf-8", TOKENS_CSS),
+            "/assets/components.css" => reply(200, "text/css; charset=utf-8", COMPONENTS_CSS),
+            "/assets/lens.js" => reply(200, "text/javascript; charset=utf-8", LENS_JS),
+            "/api/sessions" => self.api(|app| app.sessions(&query)),
+            "/api/session" => self.api(|app| {
+                let id = query.get("id").map(String::as_str).unwrap_or_default();
+                app.session(id)
+            }),
+            _ => reply(404, "text/plain; charset=utf-8", "Not found\n"),
+        }
+    }
+
+    fn api(&mut self, build: impl FnOnce(&mut Self) -> Result<Value>) -> Reply {
+        match build(self) {
+            Ok(value) => json_reply(200, &value),
+            Err(error) => json_reply(500, &json!({ "error": format!("{error:#}") })),
+        }
+    }
+
+    fn project(&mut self, cwd: Option<&str>) -> String {
+        let Some(cwd) = cwd else {
+            return "—".into();
+        };
+        let home = &self.sources.home;
+        self.projects
+            .entry(cwd.to_owned())
+            .or_insert_with(|| visible_project(cwd, home))
+            .clone()
+    }
+
+    fn sessions(&mut self, query: &HashMap<String, String>) -> Result<Value> {
+        let discovery = Discovery::read(&self.sources.claude, &self.sources.codex);
+        let refresh = self.index.refresh(&discovery)?;
+        let now = Utc::now().timestamp_millis();
+        let days = match query.get("period").map(String::as_str) {
+            Some("24h") => Some(1),
+            Some("30d") => Some(30),
+            Some("all") => None,
+            _ => Some(7),
+        };
+        let cutoff = days.map(|days| now - days * DAY_MS);
+        let client = match query.get("client").map(String::as_str) {
+            Some("claude") => Some(Client::Claude),
+            Some("codex") => Some(Client::Codex),
+            _ => None,
+        };
+        let overview = self.index.overview(cutoff, client, true)?;
+        let series = self.index.input_series(cutoff, client)?;
+        let titles = crate::titles::read(&self.sources.codex, &overview.sessions);
+        let mut sessions = Vec::with_capacity(overview.sessions.len());
+        for session in &overview.sessions {
+            let inputs = series
+                .get(&session.key)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let peak_request = inputs
+                .iter()
+                .enumerate()
+                .max_by_key(|(i, input)| (**input, std::cmp::Reverse(*i)))
+                .map(|(i, _)| i + 1);
+            let project = self.project(session.cwd.as_deref());
+            sessions.push(json!({
+                "id": session.key,
+                "short": session.short_id(),
+                "name": titles.get(&session.key).cloned().unwrap_or_else(|| session.project().to_owned()),
+                "project": project,
+                "client": session.client.id(),
+                "model": session.model,
+                "created": session.started,
+                "last": session.last_request.or(session.ended),
+                "requests": session.requests,
+                "peak": session.peak,
+                "peakRequest": peak_request,
+                "sumInput": inputs.iter().sum::<i64>(),
+                "cacheShare": cache_share(session),
+                "compactions": session.compactions,
+                "span": span(session),
+                "growth": downsample(inputs, GROWTH_POINTS),
+            }));
+        }
+        Ok(json!({
+            "now": now,
+            "sessions": sessions,
+            "empty": overview.empty,
+            "unreadable": refresh.unreadable,
+            "roots": discovery.roots_found,
+        }))
+    }
+
+    fn session(&mut self, id: &str) -> Result<Value> {
+        anyhow::ensure!(!id.is_empty(), "a session ID is required");
+        let key = self.index.session(id)?.key;
+        self.index.refresh_session(&key)?;
+        let (session, requests, compactions) = self.index.timeline(&key)?;
+        let attribution = detail::collect(&session, &requests, &compactions).ok();
+        let titles = crate::titles::read(&self.sources.codex, std::slice::from_ref(&session));
+        let project = self.project(session.cwd.as_deref());
+        let epoch = |offset: i64| compactions.partition_point(|marker| *marker <= offset);
+        let prompts = attribution
+            .as_ref()
+            .map(|a| a.prompts.as_slice())
+            .unwrap_or_default();
+
+        let mut rows = Vec::with_capacity(requests.len());
+        for (i, request) in requests.iter().enumerate() {
+            let previous = i.checked_sub(1).map(|p| &requests[p]);
+            let outputs = attribution.as_ref().and_then(|a| a.by_request.get(i));
+            let change =
+                detail::request_change(previous, request, outputs.map(Vec::as_slice), &compactions);
+            let results = outputs.map_or_else(Vec::new, |outputs| {
+                outputs
+                    .iter()
+                    .map(|output| {
+                        json!({
+                            "tool": output.tool.name(),
+                            "description": output.description(),
+                            "value": output.estimate,
+                            "attach": output.has_attachments(),
+                            "from": output.issuer.map(|issuer| issuer + 1),
+                            "partial": !output.complete(),
+                        })
+                    })
+                    .collect()
+            });
+            let calls = attribution
+                .as_ref()
+                .and_then(|a| a.calls_by_request.get(i))
+                .map(|calls| detail::call_summary(calls))
+                .unwrap_or_default();
+            rows.push(json!({
+                "n": i + 1,
+                "at": request.at,
+                "model": request.model,
+                "input": request.usage.input,
+                "output": request.usage.output,
+                "cached": request.usage.cached,
+                "delta": change.delta,
+                "comparable": previous.is_some_and(|p| detail::comparable_rise(p, request, &compactions).is_some()),
+                "segmentStart": previous.is_some_and(|p| epoch(p.offset) != epoch(request.offset)),
+                "modelChanged": change.model_changed,
+                "turn": prompts.partition_point(|prompt| prompt.offset < request.offset),
+                "results": results,
+                "calls": calls,
+                "unattributed": change.unattributed,
+            }));
+        }
+        let after = compaction_points(&requests, &compactions);
+        let turns: Vec<_> = prompts
+            .iter()
+            .enumerate()
+            .map(|(i, prompt)| json!({ "n": i + 1, "prompt": prompt.preview }))
+            .collect();
+        Ok(json!({
+            "now": Utc::now().timestamp_millis(),
+            "id": session.key,
+            "short": session.short_id(),
+            "name": titles.get(&session.key).cloned().unwrap_or_else(|| session.project().to_owned()),
+            "project": project,
+            "client": session.client.id(),
+            "model": session.model,
+            "created": session.started,
+            "last": session.last_request.or(session.ended),
+            "cacheShare": cache_share(&session),
+            "sumInput": requests.iter().map(|r| r.usage.input).sum::<i64>(),
+            "span": span(&session),
+            "requests": rows,
+            "compactions": after,
+            "turns": turns,
+            "startup": self.startup(&session, requests.first()),
+            "gaps": attribution.as_ref().map_or_else(
+                || json!({ "unavailable": true }),
+                |a| json!({ "unmatched": a.unmatched, "partial": a.partial, "unassignedCalls": a.unassigned_calls }),
+            ),
+        }))
+    }
+
+    fn startup(&self, session: &Session, first: Option<&Request>) -> Value {
+        let Some(first) = first else {
+            return json!({ "method": "none", "items": [] });
+        };
+        let instructions = (session.client == Client::Codex)
+            .then(|| crate::startup::core_instructions(&self.sources.codex, Client::Codex))
+            .flatten();
+        let sample = crate::startup::from_session(session, first, instructions.as_deref())
+            .ok()
+            .flatten();
+        match sample {
+            Some(sample) => json!({
+                "method": "estimate",
+                "coldStart": sample.cold_start,
+                "items": sample.snapshot.categories.iter()
+                    .filter(|category| !category.deferred && category.tokens > 0)
+                    .map(|category| json!({ "name": category.name, "tokens": category.tokens }))
+                    .collect::<Vec<_>>(),
+            }),
+            None => json!({ "method": "first-request", "items": [] }),
+        }
+    }
+}
+
+fn cache_share(session: &Session) -> Option<f64> {
+    (session.input_with_cache_counts > 0)
+        .then(|| session.cached as f64 / session.input_with_cache_counts as f64)
+}
+
+fn span(session: &Session) -> Option<i64> {
+    Some(session.ended? - session.started?).filter(|span| *span >= 0)
+}
+
+/// Numbers of the last request before each compaction that has requests on
+/// both sides.
+fn compaction_points(requests: &[Request], compactions: &[i64]) -> Vec<usize> {
+    let mut points: Vec<usize> = compactions
+        .iter()
+        .map(|marker| requests.partition_point(|request| request.offset < *marker))
+        .filter(|after| *after > 0 && *after < requests.len())
+        .collect();
+    points.dedup();
+    points
+}
+
+/// Keeps the largest input in each bucket so a sparkline still shows peaks.
+fn downsample(inputs: &[i64], points: usize) -> Vec<i64> {
+    if inputs.len() <= points {
+        return inputs.to_vec();
+    }
+    (0..points)
+        .map(|bucket| {
+            let start = bucket * inputs.len() / points;
+            let end = ((bucket + 1) * inputs.len() / points).max(start + 1);
+            inputs[start..end].iter().copied().max().unwrap_or(0)
+        })
+        .collect()
+}
+
+fn parse_query(query: &str) -> HashMap<String, String> {
+    query
+        .split('&')
+        .filter_map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (!key.is_empty()).then(|| (decode(key), decode(value)))
+        })
+        .collect()
+}
+
+fn decode(value: &str) -> String {
+    let hex = |byte: u8| (byte as char).to_digit(16).map(|digit| digit as u8);
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = (bytes[i] == b'%')
+            .then(|| Some(hex(*bytes.get(i + 1)?)? << 4 | hex(*bytes.get(i + 2)?)?))
+            .flatten();
+        match (bytes[i], escaped) {
+            (_, Some(byte)) => {
+                decoded.push(byte);
+                i += 2;
+            }
+            (b'+', None) => decoded.push(b' '),
+            (byte, None) => decoded.push(byte),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_values_are_percent_decoded() {
+        let query = parse_query("id=claude%3Aabc&period=7d&x=a+b&bad=%zz");
+        assert_eq!(query["id"], "claude:abc");
+        assert_eq!(query["period"], "7d");
+        assert_eq!(query["x"], "a b");
+        assert_eq!(query["bad"], "%zz");
+    }
+
+    #[test]
+    fn downsampling_keeps_each_bucket_peak() {
+        let inputs: Vec<i64> = (0..100).map(|i| if i == 37 { 1_000 } else { i }).collect();
+        let sampled = downsample(&inputs, 10);
+        assert_eq!(sampled.len(), 10);
+        assert!(sampled.contains(&1_000));
+        assert_eq!(downsample(&[1, 2], 10), vec![1, 2]);
+    }
+}

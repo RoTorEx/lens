@@ -8,10 +8,33 @@ and Codex sessions.
     lens watch
 
 Run `lens -- codex` or `lens -- claude` in a project to start a recorded session.
-Open `lens watch` in another terminal to explore sessions and recordings.
+Run `lens watch` to start the local dashboard and open the link it prints.
 Run `lens --help` for the command list, interactive workflows and key bindings.
 
-In Sessions, find a journal by name or project with /, switch between recent
+## Dashboard
+
+`lens watch` serves a web dashboard on `127.0.0.1` (port 7341, or a free port
+when it is taken) and prints its link. Press Ctrl+C to stop it. `--since 30d`
+or `--all` sets the initial period. The server answers only requests addressed
+to that loopback host and sends no cross-origin headers.
+
+- **Sessions** lists the indexed journals for a period and client, with a
+  search, a peak scatter against the 150k inspection threshold, the projects
+  with the most sessions and a sortable table. Click a row or a point to open
+  the session.
+- **Session** shows headline figures, input per request with compactions,
+  the peak and the largest comparable rise, the composition of the selected
+  request, a call tree of what each request added, the selected request's
+  linked results and the largest rises. Click the chart, a tree block or a rise
+  to select a request; use ← and → to step and Esc to zoom out of the tree.
+
+Refresh rereads the journals. The dashboard follows the system theme and has a
+light/dark toggle.
+
+## Terminal viewer
+
+`lens watch --tui` opens the interactive terminal viewer, as does `lens` with
+no command in a terminal. In Sessions, find a journal by name or project with /, switch between recent
 activity and peak input with p, or refresh with r. Click a row or move with
 the arrows. Enter opens Context. Click a linked result in Details to open its
 receiving request, or use Tab, the arrows, and Enter.
@@ -101,7 +124,7 @@ When the local iTerm `codex-file-links` launcher points to Homebrew Codex,
 the vendor identity during MCP credential access. The recorded terminal uses
 Codex's standard file links.
 
-In another terminal, run `lens watch`, select a session, and press `t` from Sessions
+In another terminal, run `lens watch --tui`, select a session, and press `t` from Sessions
 or Context. Use `r` to refresh its timing, `o` for the native timeline,
 `j` for the session timeline, and `a` for recorded approval requests.
 Press l to open recent recordings, including launches without session
@@ -294,7 +317,8 @@ make vibe-pull to refresh the local Vibecoding Kernel files when needed.
 
 ### Design board
 
-The proposed web dashboard is drawn in `design/dashboard/`. Run `make design`
+The dashboard is drawn in `design/dashboard/`; `lens watch` serves the same
+components with live data. Run `make design`
 with Node.js 22.12+ and npm, then open the
 [Lens board](http://127.0.0.1:5176/p/dashboard). The first run installs the
 pinned [Frameground](https://github.com/basta/frameground/tree/2a793cb792b27de277624fcd57fb64f5b4ff501a)

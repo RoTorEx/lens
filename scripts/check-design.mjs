@@ -58,7 +58,7 @@ for (const file of htmlFiles) {
   const html = read(file);
   const at = (needle) => html.indexOf(needle);
   assert.ok(at('href="tokens.css"') > 0 && at('href="components.css"') > at('href="tokens.css"'), `${file} must load tokens.css before components.css`);
-  assert.ok(at('src="lens.js"') > 0, `${file} must load lens.js`);
+  assert.ok(at('src="fixture.js"') > 0 && at('src="lens.js"') > at('src="fixture.js"'), `${file} must load fixture.js before lens.js`);
   for (const [, literal] of html.matchAll(/(#[0-9a-fA-F]{6}\b|rgba?\()/g)) problems.push(`${file}: raw colour ${literal}`);
 }
 
