@@ -745,7 +745,7 @@ fn watch_serves_the_dashboard_and_session_data_on_loopback() {
 
     let mut child = fixture
         .command()
-        .args(["watch", "--all"])
+        .args(["watch"])
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
@@ -760,7 +760,8 @@ fn watch_serves_the_dashboard_and_session_data_on_loopback() {
         .unwrap_or_else(|| panic!("unexpected first line: {line:?}"));
     let address = url.split('/').next().unwrap();
     let port: u16 = address.strip_prefix("127.0.0.1:").unwrap().parse().unwrap();
-    assert!(url.trim_end().ends_with("/?period=all"));
+    assert_eq!(url.trim_end(), format!("{address}/"));
+    assert!(!fixture.run(&["watch", "--all"]).status.success());
 
     let (status, page) = http_get(port, address, "/");
     assert_eq!(status, 200);

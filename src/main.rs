@@ -28,8 +28,8 @@ const WORKFLOW_HELP: &str = "\
 Workflows
   Analyze sessions   Run lens watch and open the printed link. Filter the
                      list, open a session, and follow its growth, composition
-                     and call tree. lens watch --tui opens the terminal viewer.
-  Find a session     In lens watch --tui, use / to search by name, project
+                     and call tree. lens with no command opens the terminal viewer.
+  Find a session     In the terminal viewer, use / to search by name, project
                      or ID. Press p to sort by peak, then Enter for Context.
                      Click a tool result in Details to open its request.
   Explain a rise     In Context, g jumps to the largest comparable rise and p
@@ -39,7 +39,7 @@ Workflows
                      In Baselines, c marks a comparison reference and v saves
                      the selected session if it is an eligible Codex control.
   Measure a launch   In the project directory, run lens -- codex or lens -- claude.
-                     Open lens watch --tui in another tab. Press l for recordings or
+                     Open lens in another tab. Press l for recordings or
                      t for session timing. In Time, j opens the session timeline,
                      o to OTLP and a to approvals when those are available.
   Review the week    Press w in Sessions. Click an example or use Tab and Enter
@@ -88,7 +88,7 @@ enum Command {
     #[command(hide = true)]
     Claude(AgentArgs),
     /// Serve the local web dashboard and print its link.
-    Watch(WatchArgs),
+    Watch,
     /// Print a table of sessions ranked by peak request input.
     List(ListArgs),
     /// Show requests and tool output estimates for one session.
@@ -142,16 +142,6 @@ struct AgentArgs {
         value_name = "AGENT_ARG"
     )]
     args: Vec<OsString>,
-}
-
-#[derive(Args)]
-struct WatchArgs {
-    #[command(flatten)]
-    list: ListArgs,
-
-    /// Open the interactive terminal viewer instead of the web dashboard.
-    #[arg(long)]
-    tui: bool,
 }
 
 #[derive(Args, Copy, Clone)]
@@ -285,28 +275,19 @@ fn run(cli: Cli) -> Result<u8> {
         telemetry::show_run(io::stdout().lock(), &db, run)?;
         return Ok(0);
     }
-    if let Some(Command::Watch(WatchArgs { list, tui: false })) = command {
-        let days = (!list.all).then(|| list.since.map_or(7, |since| since.num_days()));
+    if let Some(Command::Watch) = command {
         let sources = web::Sources {
             home,
             claude,
             codex,
         };
-        web::run(&db, sources, days, &mut io::stdout().lock())?;
+        web::run(&db, sources, &mut io::stdout().lock())?;
         return Ok(0);
     }
     let interactive = io::stdin().is_terminal()
         && io::stdout().is_terminal()
         && env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb"));
     match command {
-        Some(Command::Watch(args)) => {
-            ensure!(
-                interactive,
-                "lens watch --tui requires a terminal. Use 'lens list' for text output"
-            );
-            tui::run(db, home, claude, codex, args.list)?;
-            return Ok(0);
-        }
         None if interactive => {
             tui::run(db, home, claude, codex, cli.list)?;
             return Ok(0);
@@ -360,7 +341,7 @@ fn run(cli: Cli) -> Result<u8> {
         Command::Version
         | Command::Codex(_)
         | Command::Claude(_)
-        | Command::Watch(_)
+        | Command::Watch
         | Command::Update { .. }
         | Command::Startup { .. }
         | Command::Record { .. }

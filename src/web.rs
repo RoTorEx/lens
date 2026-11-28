@@ -35,20 +35,14 @@ pub struct Sources {
     pub codex: PathBuf,
 }
 
-pub fn run(db: &Path, sources: Sources, days: Option<i64>, out: &mut dyn Write) -> Result<()> {
+pub fn run(db: &Path, sources: Sources, out: &mut dyn Write) -> Result<()> {
     let index = Index::open(db)?;
     let listener = TcpListener::bind(("127.0.0.1", PORT))
         .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))
         .context("open a local port for the dashboard")?;
     let port = listener.local_addr()?.port();
     let server = Server::from_listener(listener, None).map_err(anyhow::Error::from_boxed)?;
-    let period = match days {
-        Some(1) => "?period=24h",
-        Some(30) => "?period=30d",
-        Some(_) => "",
-        None => "?period=all",
-    };
-    writeln!(out, "Lens dashboard: http://127.0.0.1:{port}/{period}")?;
+    writeln!(out, "Lens dashboard: http://127.0.0.1:{port}/")?;
     writeln!(
         out,
         "Serving local sessions on loopback. Press Ctrl+C to stop."

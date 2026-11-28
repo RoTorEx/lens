@@ -113,8 +113,9 @@ The [roadmap](ROADMAP.md) tracks the stage outcomes and acceptance checks.
 - `lens -- codex` and `lens -- claude` start recorded launches. The first
   `--` ends Lens option parsing. Other native programs launch without a
   recording. `lens watch` serves the local dashboard for existing journals;
-  `lens watch --tui` opens the terminal viewer, which also covers timing
-  recordings.
+  `lens` with no command opens the terminal viewer, which also covers
+  timing recordings. The dashboard takes no command options; the period,
+  client and session are chosen in the browser.
 - An opt-in launch uses the installed client's authentication, permissions and
   terminal. The ephemeral Lens receiver listens on loopback and persists
   metadata in a private local SQLite file. Receiver filtering discards prompt
