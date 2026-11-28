@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-11-28
+
 - Run native commands with `lens -- PROGRAM [ARG]...`. Lens records Codex and
   Claude Code and passes other installed programs through without recording.
 - Use the signed Homebrew Codex for recording when the iTerm file-links launcher
