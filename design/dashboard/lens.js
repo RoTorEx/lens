@@ -450,7 +450,7 @@
           <div class="lx-seg" data-role="mode"><button type="button" data-value="input">Input</button><button type="button" data-value="stack"${stackable ? '' : ' disabled title="This journal does not record which items each request contained"'}>Composition</button></div></div></div>
           <div data-role="chart"></div></div>
         <section class="lx-grid">
-          <div class="lx-card lx-span-7"><div class="lx-card-head"><h2>Iterations</h2><span class="lx-sub">Requests in order, with the tools each one called</span>
+          <div class="lx-card lx-span-7"><div class="lx-card-head"><h2>Iterations</h2><span class="lx-sub">Newest first, with the tools each request called in order</span>
             <div class="lx-card-head-end"><button class="lx-btn" type="button" data-action="expand">Expand all</button><button class="lx-btn" type="button" data-action="collapse">Collapse</button></div></div>
             <div class="lx-tree" data-role="tree"></div></div>
           <div class="lx-card lx-span-5" data-role="panel"></div>
@@ -584,7 +584,9 @@
     function renderTree() {
       const { s } = state;
       const comp = new Set(s.compactions);
-      const html = s.iterations.map((it) => {
+      // Newest first: iterations and their requests run from the latest down.
+      // Calls inside a request keep their execution order.
+      const html = [...s.iterations].reverse().map((it) => {
         const open = state.open.has(it.turn);
         const hasSel = it.requests.some((q) => q.n === state.req);
         const head = `<div class="lx-it${hasSel ? ' lx-it-sel' : ''}" data-turn="${it.turn}">
@@ -595,7 +597,7 @@
             <span class="lx-num">${tok(it.peak)}</span>
             <span class="lx-num lx-right">${it.growth == null ? '<span class="lx-muted">n/c</span>' : signed(it.growth)}</span></div>`;
         if (!open) return head;
-        const rows = it.requests.map((q) => {
+        const rows = [...it.requests].reverse().map((q) => {
           const ropen = state.openReq.has(q.n);
           const cut = q.segmentStart ? `<div class="lx-cut"><span>compacted · ${tok(s.requests[q.n - 2].input)} → ${tok(q.input)}</span></div>` : '';
           const calls = ropen ? (q.issued.length ? q.issued.map((c, i) => `<div class="lx-call"><span class="lx-num lx-muted">${i + 1}</span>
@@ -603,13 +605,13 @@
               <span class="lx-num lx-right">${c.value == null ? `<span class="lx-muted">${c.attach ? 'image' : '—'}</span>` : `~${tok(c.value)}`}</span>
               <span class="lx-num lx-muted">${c.to ? `→ #${c.to}` : c.state === 'unlinked' ? 'no link' : 'no result'}</span></div>`).join('')
             : '<div class="lx-call lx-muted"><span></span><span>No tool calls: the request answered with text</span></div>') : '';
-          return `${cut}<div class="lx-rq${q.n === state.req ? ' lx-rq-sel' : ''}" data-req="${q.n}">
+          return `<div class="lx-rq${q.n === state.req ? ' lx-rq-sel' : ''}" data-req="${q.n}">
               <span class="lx-caret">${q.issued.length ? (ropen ? '▾' : '▸') : ''}</span>
               <span class="lx-num">#${q.n}</span><span class="lx-num lx-muted">${clock(q.at)}</span>
               <span class="lx-num">${tok(q.input)}</span>
               <span class="lx-num lx-muted">${q.segmentStart ? 'reset' : q.modelChanged ? '<span title="Model changed">n/c</span>' : signed(q.delta)}</span>
               <span class="lx-muted lx-ellipsis">${q.issued.length ? q.issued.map((c) => esc(c.tool)).join(' · ') : 'text'}</span>
-              <span class="lx-num lx-muted lx-right">out ${tok(q.output)}</span></div>${calls}`;
+              <span class="lx-num lx-muted lx-right">out ${tok(q.output)}</span></div>${calls}${cut}`;
         }).join('');
         const after = comp.has(it.last.n) ? '' : '';
         return head + `<div class="lx-it-body">${rows}${after}</div>`;
