@@ -203,3 +203,40 @@ a { color: var(--colors-accent); text-decoration: none; }
 .lx-tooltip b { font-weight: var(--weight-semibold); }
 .lx-tooltip .lx-tt-row { display: flex; justify-content: space-between; gap: var(--spacing-4); font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: var(--text-xs); }
 .lx-tooltip .lx-tt-muted { color: var(--colors-tooltip-muted); }
+
+/* Session v2: stepped chart, context panel, iteration tree */
+.lx-chart .lx-band { fill: var(--colors-sunken); }
+.lx-chart .lx-band-odd { fill: var(--colors-surface); }
+.lx-chart .lx-step { stroke: var(--colors-ink-muted); stroke-width: 1; }
+.lx-chart .lx-cut-line { stroke: var(--colors-ink-secondary); stroke-width: 3; }
+.lx-chart .lx-cut-label { fill: var(--colors-ink-secondary); font-family: var(--font-sans); font-size: var(--text-xs); font-weight: var(--weight-semibold); letter-spacing: 1px; text-transform: uppercase; }
+.lx-sticky { position: sticky; top: 64px; align-self: start; }
+.lx-ctx-top { display: flex; gap: var(--spacing-4); align-items: flex-start; margin-bottom: var(--spacing-3); }
+.lx-cells { display: grid; grid-template-columns: repeat(10, 16px); gap: 3px; flex: none; }
+.lx-cell { width: 16px; height: 16px; border-radius: var(--rounded-xs); }
+.lx-cell-free { border: 1px dashed var(--colors-border-strong); background: transparent; }
+.lx-cell-hatch { background: repeating-linear-gradient(45deg, var(--colors-hatch) 0 2px, var(--colors-structure1) 2px 5px); }
+.lx-ctx-summary { min-width: 0; font-size: var(--text-sm); }
+.lx-ctx-list { display: flex; flex-direction: column; }
+.lx-ctx-row { display: grid; grid-template-columns: 14px 1fr 70px 44px; gap: var(--spacing-2); align-items: center; padding: 5px 0; border-bottom: 1px solid var(--colors-border); font-size: var(--text-sm); }
+.lx-ctx-row.lx-expandable { cursor: pointer; }
+.lx-ctx-row.lx-expandable:hover { background: var(--colors-hover); }
+.lx-ctx-sub { padding-left: var(--spacing-4); color: var(--colors-ink-secondary); border-bottom-style: dotted; }
+.lx-ctx-sub2 { padding-left: var(--spacing-8); color: var(--colors-ink-muted); font-size: var(--text-xs); border-bottom: 0; }
+.lx-caret { color: var(--colors-ink-muted); font-size: var(--text-xs); text-align: center; }
+.lx-ellipsis { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.lx-tree { display: flex; flex-direction: column; font-size: var(--text-sm); }
+.lx-it { display: grid; grid-template-columns: 14px minmax(0, 1fr) 90px 52px 56px 64px; gap: var(--spacing-2); align-items: center; padding: var(--spacing-2) var(--spacing-1); border-bottom: 1px solid var(--colors-border); cursor: pointer; }
+.lx-it:hover { background: var(--colors-hover); }
+.lx-it-sel { background: var(--colors-accent-soft); }
+.lx-it-title { display: flex; gap: var(--spacing-2); min-width: 0; }
+.lx-it-title b { font-weight: var(--weight-semibold); white-space: nowrap; }
+.lx-it-body { border-left: 2px solid var(--colors-border-strong); margin-left: 7px; }
+.lx-rq { display: grid; grid-template-columns: 14px 44px 44px 56px 56px minmax(0, 1fr) 64px; gap: var(--spacing-2); align-items: center; padding: 4px var(--spacing-1) 4px var(--spacing-3); cursor: pointer; }
+.lx-rq:hover { background: var(--colors-hover); }
+.lx-rq-sel { background: var(--colors-selected); box-shadow: inset 2px 0 0 var(--colors-accent); }
+.lx-call { display: grid; grid-template-columns: 24px minmax(0, 1fr) 64px 60px; gap: var(--spacing-2); align-items: center; padding: 3px var(--spacing-1) 3px 52px; font-size: var(--text-xs); color: var(--colors-ink-secondary); }
+.lx-cut { display: flex; align-items: center; gap: var(--spacing-2); margin: var(--spacing-1) 0; padding-left: var(--spacing-3); color: var(--colors-ink-secondary); font-size: var(--text-xs); font-weight: var(--weight-semibold); text-transform: uppercase; letter-spacing: 1px; }
+.lx-cut::before, .lx-cut::after { content: ""; height: 3px; background: var(--colors-ink-secondary); flex: 1; }
+.lx-cut::before { flex: 0 0 12px; }
+.lx-seg button:disabled { opacity: 0.45; cursor: not-allowed; }

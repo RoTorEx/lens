@@ -19,6 +19,9 @@
   --colors-series2: #f47230;
   --colors-series3: #00b894;
   --colors-series4: #f2a600;
+  --colors-series5: #ee7fac;
+  --colors-series6: #008a17;
+  --colors-series7: #6a4ce2;
   --colors-structure1: #e4e8eb;
   --colors-structure2: #d3d9de;
   --colors-hatch: #8c969e;
@@ -78,6 +81,9 @@
   --colors-series2: #e76624;
   --colors-series3: #00a888;
   --colors-series4: #d28e05;
+  --colors-series5: #e24d8b;
+  --colors-series6: #0aac23;
+  --colors-series7: #9887ef;
   --colors-structure1: #2a2e33;
   --colors-structure2: #363b41;
   --colors-hatch: #6b747c;
@@ -111,6 +117,9 @@
     --colors-series2: #e76624;
     --colors-series3: #00a888;
     --colors-series4: #d28e05;
+    --colors-series5: #e24d8b;
+    --colors-series6: #0aac23;
+    --colors-series7: #9887ef;
     --colors-structure1: #2a2e33;
     --colors-structure2: #363b41;
     --colors-hatch: #6b747c;

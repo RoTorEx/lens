@@ -23,6 +23,8 @@ stored here.
 | sessions-dark | The same in the dark theme |
 | session | Light theme, the largest session with the peak request selected |
 | session-dark | The same in the dark theme |
+| session-v2 | Proposal: iterations as bands on a stepped input chart with explicit compaction resets, a /context-style panel for the selected request and the iteration tree (iteration → request → ordered tool calls) |
+| session-v2-dark | The same in the dark theme, Composition mode |
 
 Every frame is interactive. On Sessions: search, period, client and sort
 controls; hover the scatter; click a project to filter; click a row or point

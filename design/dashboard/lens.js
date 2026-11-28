@@ -734,5 +734,371 @@
       : '<div class="lx-empty">No tool results in this scope</div>';
   }
 
-  window.Lens = { sessions: sessionsPage, session: sessionPage };
+  // ---------------------------------------------------------------- session page v2
+  // Iterations, a stepped input chart, a /context-style panel and the
+  // iteration tree. Board-only until the API serves the version 2 payload.
+  const CTX = {
+    startup: { label: 'Startup', fill: 'var(--colors-series1)', note: 'System prompt, tools, MCP, memory files and skills' },
+    result: { label: 'Tool results', fill: 'var(--colors-series2)', note: 'Estimated visible text of tool results' },
+    prompt: { label: 'User prompts', fill: 'var(--colors-series3)', note: 'Estimated text of user messages' },
+    attachment: { label: 'Attachments', fill: 'var(--colors-series4)', note: 'Images and documents; size unavailable' },
+    call: { label: 'Tool calls', fill: 'var(--colors-series5)', note: 'Estimated call arguments' },
+    thinking: { label: 'Thinking', fill: 'var(--colors-series6)', note: 'Sized only where the journal keeps the text' },
+    assistant: { label: 'Assistant text', fill: 'var(--colors-series7)', note: 'Estimated visible assistant text' },
+    unattr: { label: 'Unattributed', fill: 'hatch', note: 'Reported input not covered by the estimates: hidden context, summaries, unsized blocks and estimation error' },
+    free: { label: 'Free space', fill: 'free', note: 'Window minus reported input; reserves are not split out' },
+  };
+  const CTX_ORDER = ['startup', 'result', 'prompt', 'attachment', 'call', 'thinking', 'assistant'];
+  const ctxSwatch = (cat) => (CTX[cat].fill === 'hatch' ? swatch('unattr')
+    : CTX[cat].fill === 'free' ? '<span class="lx-swatch lx-cell-free"></span>'
+      : `<span class="lx-swatch" style="background:${CTX[cat].fill}"></span>`);
+
+  function hydrateV2(d) {
+    const turnPrompt = (t) => (t > 0 && d.turns[t - 1] ? d.turns[t - 1].prompt : 'Before the first recorded prompt');
+    const startupTotal = sum(d.startup.groups, (g) => sum(g.items, (x) => x.tokens));
+    const byRequest = new Map();
+    for (const m of d.messages) {
+      if (!byRequest.has(m.n)) byRequest.set(m.n, []);
+      byRequest.get(m.n).push(m);
+    }
+    let sums = null;
+    let seg = 1;
+    const reqs = d.requests.map((q) => {
+      if (!sums || q.segmentStart) { sums = Object.fromEntries(CTX_ORDER.map((c) => [c, 0])); sums.unsized = 0; sums.opaque = 0; seg = q.n; }
+      for (const m of byRequest.get(q.n) || []) {
+        if (m.kind === 'summary') sums.opaque += 1;
+        else if (m.tokens == null) sums.unsized += 1;
+        else sums[m.kind] += m.tokens;
+      }
+      const comp = { ...sums, startup: startupTotal };
+      const known = sum(CTX_ORDER, (c) => comp[c]);
+      const window = q.window ?? d.capacity?.tokens ?? null;
+      return {
+        ...q, prompt: turnPrompt(q.turn), seg, comp, remainder: q.input - known, window,
+        windowSource: q.window ? 'journal' : d.capacity?.source || null,
+      };
+    });
+    const peak = reqs.reduce((a, b) => (b.input > a.input ? b : a));
+    const iterations = [];
+    for (const q of reqs) {
+      let it = iterations[iterations.length - 1];
+      if (!it || it.turn !== q.turn) { it = { turn: q.turn, prompt: q.prompt, requests: [] }; iterations.push(it); }
+      it.requests.push(q);
+    }
+    for (const it of iterations) {
+      it.first = it.requests[0];
+      it.last = it.requests[it.requests.length - 1];
+      it.peak = Math.max(...it.requests.map((q) => q.input));
+      const before = reqs[it.first.n - 2];
+      it.growth = it.requests.some((q) => q.segmentStart) || !before ? null : it.last.input - before.input;
+    }
+    return { ...d, requests: reqs, peak, iterations, startupTotal, byRequest };
+  }
+
+  function sessionPageV2(root) {
+    applyTheme();
+    const id = params.get('id') || '';
+    root.innerHTML = `${topbar(`<a href="${link('sessions.html')}">Sessions</a><span>/</span><span class="lx-current" data-role="crumb">${esc(id)}</span>`)}
+      <main class="lx-page" data-role="body">${loading('the session')}</main>`;
+    const body = root.querySelector('[data-role="body"]');
+    let state = null;
+
+    async function load() {
+      status(root, 'Reading the journal…');
+      try {
+        const raw = window.LensFixture?.sessionV2 ? window.LensFixture.sessionV2(id) : await fetchJson(`/api/session?${new URLSearchParams({ id, version: 2 })}`);
+        const s = hydrateV2(raw);
+        NOW = s.now || Date.now();
+        const req = state && s.requests[state.req - 1] ? state.req : s.peak.n;
+        const it = s.requests[req - 1].turn;
+        state = { s, req, mode: state?.mode || 'input', open: new Set([it]), openReq: new Set([req]), expanded: new Set(['result']) };
+        status(root, `Journal read · ${clock(NOW)}`);
+        document.title = `Lens · ${s.name}`;
+        render();
+      } catch (error) {
+        status(root, 'Load failed', false);
+        body.innerHTML = failure(error);
+      }
+    }
+    bindTopbar(root, load);
+
+    function render() {
+      const { s } = state;
+      root.querySelector('[data-role="crumb"]').textContent = s.name;
+      const cap = s.capacity?.tokens;
+      const stackable = s.membership === 'snapshot';
+      body.innerHTML = `<div class="lx-header"><div>
+          <h1>${esc(s.name)}</h1>
+          <div class="lx-meta">${clientBadge(s.client)}
+            <span class="lx-badge">${s.recorded ? 'Recorded' : 'Journal only'}</span>
+            <span class="lx-mono">${esc(s.model || '—')}</span>
+            <span><span class="lx-label">Project</span><span class="lx-mono">${esc(s.project)}</span></span>
+            <span><span class="lx-label">ID</span><span class="lx-mono">${esc(s.short)}</span></span>
+            <span><span class="lx-label">Created</span>${stamp(s.created)}</span>
+          </div></div>
+          <div class="lx-header-end"><button class="lx-btn" type="button" data-action="copy">${ICON.copy}Copy ID</button></div>
+        </div>
+        <section class="lx-kpis" style="grid-template-columns:repeat(5,1fr)">
+          ${kpi('Peak input', tok(s.peak.input), `request #${s.peak.n}${s.peak.window ? ` · ${pct(s.peak.input / s.peak.window)} of window` : ''}`)}
+          ${kpi('Iterations', s.iterations.length, `${s.requests.length} requests`)}
+          ${kpi('Compactions', s.compactions.length, s.compactions.length ? `after #${s.compactions.join(', #')}` : 'none observed')}
+          ${kpi('Window', cap ? tok(cap) : '—', cap ? (s.capacity.source === 'journal' ? 'recorded in the journal' : 'reference from a startup baseline') : 'not recorded')}
+          ${kpi('Journal span', duration(s.span), s.recorded ? 'timing recorded by Lens' : 'first to last activity')}
+        </section>
+        <div class="lx-card"><div class="lx-card-head"><h2>Context by request</h2><span class="lx-sub">Shaded bands are iterations: one user message and everything until the next</span>
+          <div class="lx-card-head-end"><div class="lx-legend" data-role="chart-legend"></div>
+          <div class="lx-seg" data-role="mode"><button type="button" data-value="input">Input</button><button type="button" data-value="stack"${stackable ? '' : ' disabled title="Codex does not record which items a request contained"'}>Composition</button></div></div></div>
+          <div data-role="chart"></div></div>
+        <section class="lx-grid">
+          <div class="lx-card lx-span-7"><div class="lx-card-head"><h2>Iterations</h2><span class="lx-sub">Requests in order, with the tools each one called</span>
+            <div class="lx-card-head-end"><button class="lx-btn" type="button" data-action="expand">Expand all</button><button class="lx-btn" type="button" data-action="collapse">Collapse</button></div></div>
+            <div class="lx-tree" data-role="tree"></div></div>
+          <div class="lx-card lx-span-5" data-role="panel"></div>
+        </section>`;
+      body.querySelector('[data-action="copy"]').addEventListener('click', () => navigator.clipboard?.writeText(s.id));
+      body.querySelectorAll('[data-role="mode"] button').forEach((b) => b.addEventListener('click', () => { if (b.disabled) return; state.mode = b.dataset.value; renderChart(); }));
+      body.querySelector('[data-action="expand"]').addEventListener('click', () => { s.iterations.forEach((it) => state.open.add(it.turn)); renderTree(); });
+      body.querySelector('[data-action="collapse"]').addEventListener('click', () => { state.open.clear(); state.openReq.clear(); renderTree(); });
+      renderAll();
+    }
+
+    const select = (n, reveal = true) => {
+      state.req = n;
+      const it = state.s.requests[n - 1].turn;
+      state.open.add(it);
+      state.openReq.add(n);
+      renderAll(reveal);
+    };
+
+    function renderAll(reveal = false) {
+      renderChart();
+      renderPanel();
+      renderTree();
+      if (reveal) body.querySelector(`[data-req="${state.req}"]`)?.scrollIntoView({ block: 'nearest' });
+    }
+
+    function renderChart() {
+      const { s } = state;
+      body.querySelectorAll('[data-role="mode"] button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.value === state.mode));
+      const stack = state.mode === 'stack';
+      body.querySelector('[data-role="chart-legend"]').innerHTML = stack
+        ? [...CTX_ORDER, 'unattr'].map((c) => `<span>${ctxSwatch(c)}${CTX[c].label}</span>`).join('')
+        : `<span><span class="lx-swatch" style="background:var(--colors-series1)"></span>Reported input</span>${s.capacity ? `<span><span class="lx-swatch-line" style="border-color:var(--colors-ink-muted)"></span>Window</span>` : ''}`;
+      stepChart(body.querySelector('[data-role="chart"]'), s, state.req, stack, select);
+    }
+
+    function renderPanel() {
+      const { s } = state;
+      const q = s.requests[state.req - 1];
+      const window = q.window;
+      const denominator = window || q.input;
+      const parts = [...CTX_ORDER.map((c) => ({ cat: c, value: q.comp[c] })), { cat: 'unattr', value: Math.max(0, q.remainder) }];
+      if (window) parts.push({ cat: 'free', value: Math.max(0, window - q.input) });
+      const cells = allocate(parts, denominator, 100);
+      const items = (cat) => {
+        if (cat === 'startup') return s.startup.groups.map((g) => ({ label: g.group, value: sum(g.items, (x) => x.tokens), children: g.items.map((x) => ({ label: x.name, value: x.tokens })) }));
+        const list = [];
+        for (let n = q.seg; n <= q.n; n++) for (const m of s.byRequest.get(n) || []) if (m.kind === cat) list.push(m);
+        if (cat === 'result' || cat === 'call') {
+          const byTool = new Map();
+          for (const m of list) {
+            const t = byTool.get(m.tool) || { label: m.tool, value: 0, children: new Map() };
+            t.value += m.tokens || 0;
+            const c = t.children.get(m.label) || { label: m.label, value: 0, count: 0 };
+            c.value += m.tokens || 0; c.count += 1; t.children.set(m.label, c);
+            byTool.set(m.tool, t);
+          }
+          return [...byTool.values()].sort((a, b) => b.value - a.value).slice(0, 6).map((t) => ({ ...t, children: [...t.children.values()].sort((a, b) => b.value - a.value).slice(0, 4).map((c) => ({ ...c, label: c.count > 1 ? `${c.label} ×${c.count}` : c.label })) }));
+        }
+        if (cat === 'prompt') return list.map((m) => ({ label: m.label, value: m.tokens }));
+        return [];
+      };
+      const unsizedThinking = (() => { let n = 0; let total = 0; for (let i = q.seg; i <= q.n; i++) for (const m of s.byRequest.get(i) || []) if (m.kind === 'thinking') { total += 1; if (m.tokens == null) n += 1; } return { n, total }; })();
+      const attachments = (() => { let n = 0; for (let i = q.seg; i <= q.n; i++) for (const m of s.byRequest.get(i) || []) if (m.kind === 'attachment') n += 1; return n; })();
+      const messagesKnown = sum(['result', 'prompt', 'call', 'thinking', 'assistant'], (c) => q.comp[c]);
+      const topTool = items('result')[0];
+      const rows = parts.filter((p) => p.value > 0 || (p.cat === 'attachment' && attachments) || (p.cat === 'thinking' && unsizedThinking.total)).map((p) => {
+        const sub = state.expanded.has(p.cat) ? items(p.cat) : [];
+        const expandable = ['startup', 'result', 'call', 'prompt'].includes(p.cat);
+        const est = ['result', 'prompt', 'call', 'thinking', 'assistant'].includes(p.cat) ? '~' : '';
+        const extra = p.cat === 'thinking' && unsizedThinking.n ? ` <span class="lx-muted">${unsizedThinking.n} of ${unsizedThinking.total} blocks unsized</span>`
+          : p.cat === 'attachment' ? ` <span class="lx-muted">${attachments} · size unavailable</span>` : '';
+        return `<div class="lx-ctx-row${expandable ? ' lx-expandable' : ''}" data-cat="${p.cat}" title="${esc(CTX[p.cat].note)}">
+            <span class="lx-caret">${expandable ? (state.expanded.has(p.cat) ? '▾' : '▸') : ''}</span>
+            <span class="lx-cat">${ctxSwatch(p.cat)}${CTX[p.cat].label}${extra}</span>
+            <span class="lx-num lx-right">${p.value ? est + tok(p.value) : '—'}</span>
+            <span class="lx-num lx-right lx-muted">${p.value ? pct(p.value / denominator) : ''}</span></div>
+          ${sub.map((x) => `<div class="lx-ctx-row lx-ctx-sub"><span></span><span class="lx-ellipsis">${esc(x.label)}</span><span class="lx-num lx-right">${est}${tok(x.value)}</span><span></span></div>
+            ${(x.children || []).map((c) => `<div class="lx-ctx-row lx-ctx-sub2"><span></span><span class="lx-ellipsis lx-mono">${esc(c.label)}</span><span class="lx-num lx-right lx-muted">${est}${tok(c.value)}</span><span></span></div>`).join('')}`).join('')}`;
+      }).join('');
+      body.querySelector('[data-role="panel"]').innerHTML = `<div class="lx-card-head"><h2>Context at request #${q.n}</h2><span class="lx-sub">${esc(q.model || s.model || '')}</span></div>
+        <div class="lx-ctx-top">
+          <div class="lx-cells" role="img" aria-label="Context window fill">${cells.map((c) => `<span class="lx-cell${c === 'free' ? ' lx-cell-free' : c === 'unattr' ? ' lx-cell-hatch' : ''}"${c !== 'free' && c !== 'unattr' ? ` style="background:${CTX[c].fill}"` : ''} title="${CTX[c].label}"></span>`).join('')}</div>
+          <div class="lx-ctx-summary"><div class="lx-req-figure">${tok(q.input)}${window ? `<span class="lx-muted"> / ${tok(window)}</span>` : ''}</div>
+            <div class="lx-secondary">${window ? `${pct(q.input / window)} of the window${q.windowSource === 'baseline' ? ' (reference)' : ''}` : 'Share of reported input; window not recorded'}</div>
+            <div class="lx-muted" style="margin-top:var(--spacing-2)">${q.seg === 1 ? 'Since the session start' : `Since the compaction before #${q.seg}`}${s.membership === 'snapshot' ? '' : ' · Codex membership estimated from journal order'}</div></div>
+        </div>
+        <div class="lx-ctx-list">${rows}</div>
+        ${q.remainder < 0 ? `<div class="lx-gap-note">The estimates exceed the reported input by ${tok(-q.remainder)}.</div>` : ''}
+        ${topTool && messagesKnown ? `<div class="lx-gap-note">${ICON.warn}<div><b>${esc(topTool.label)} results are ~${pct(topTool.value / messagesKnown)} of estimated message tokens</b> (~${tok(topTool.value)} of ~${tok(messagesKnown)}${unsizedThinking.n ? `; ${unsizedThinking.n} thinking blocks unsized` : ''}). Open the largest results below the list or in the tree.</div></div>` : ''}`;
+      body.querySelectorAll('[data-role="panel"] .lx-expandable').forEach((row) => row.addEventListener('click', () => {
+        const c = row.dataset.cat;
+        if (state.expanded.has(c)) state.expanded.delete(c); else state.expanded.add(c);
+        renderPanel();
+      }));
+    }
+
+    function renderTree() {
+      const { s } = state;
+      const comp = new Set(s.compactions);
+      const html = s.iterations.map((it) => {
+        const open = state.open.has(it.turn);
+        const hasSel = it.requests.some((q) => q.n === state.req);
+        const head = `<div class="lx-it${hasSel ? ' lx-it-sel' : ''}" data-turn="${it.turn}">
+            <span class="lx-caret">${open ? '▾' : '▸'}</span>
+            <span class="lx-it-title"><b>${it.turn ? `Iteration ${it.turn}` : 'Before the first prompt'}</b> <span class="lx-ellipsis">“${esc(it.prompt)}”</span></span>
+            <span class="lx-num lx-muted">#${it.first.n}${it.last.n !== it.first.n ? `–#${it.last.n}` : ''}</span>
+            <span class="lx-num lx-muted">${it.requests.length} req</span>
+            <span class="lx-num">${tok(it.peak)}</span>
+            <span class="lx-num lx-right">${it.growth == null ? '<span class="lx-muted">n/c</span>' : signed(it.growth)}</span></div>`;
+        if (!open) return head;
+        const rows = it.requests.map((q) => {
+          const ropen = state.openReq.has(q.n);
+          const cut = q.segmentStart ? `<div class="lx-cut"><span>compacted · ${tok(s.requests[q.n - 2].input)} → ${tok(q.input)}</span></div>` : '';
+          const calls = ropen ? (q.issued.length ? q.issued.map((c, i) => `<div class="lx-call"><span class="lx-num lx-muted">${i + 1}</span>
+              <span class="lx-cat">${ctxSwatch(c.attach ? 'attachment' : 'result')}<span class="lx-mono lx-ellipsis">${esc(c.description)}</span></span>
+              <span class="lx-num lx-right">${c.value == null ? '<span class="lx-muted">—</span>' : `~${tok(c.value)}`}</span>
+              <span class="lx-num lx-muted">${c.to ? `→ #${c.to}` : c.state === 'unlinked' ? 'no link' : 'no result'}</span></div>`).join('')
+            : '<div class="lx-call lx-muted"><span></span><span>No tool calls: the request answered with text</span></div>') : '';
+          return `${cut}<div class="lx-rq${q.n === state.req ? ' lx-rq-sel' : ''}" data-req="${q.n}">
+              <span class="lx-caret">${q.issued.length ? (ropen ? '▾' : '▸') : ''}</span>
+              <span class="lx-num">#${q.n}</span><span class="lx-num lx-muted">${clock(q.at)}</span>
+              <span class="lx-num">${tok(q.input)}</span>
+              <span class="lx-num lx-muted">${q.segmentStart ? 'reset' : signed(q.delta)}</span>
+              <span class="lx-muted lx-ellipsis">${q.issued.length ? q.issued.map((c) => esc(c.tool)).join(' · ') : 'text'}</span>
+              <span class="lx-num lx-muted lx-right">out ${tok(q.output)}</span></div>${calls}`;
+        }).join('');
+        const after = comp.has(it.last.n) ? '' : '';
+        return head + `<div class="lx-it-body">${rows}${after}</div>`;
+      }).join('');
+      const tree = body.querySelector('[data-role="tree"]');
+      tree.innerHTML = html;
+      tree.querySelectorAll('.lx-it').forEach((el) => el.addEventListener('click', () => {
+        const t = Number(el.dataset.turn);
+        if (state.open.has(t)) state.open.delete(t); else state.open.add(t);
+        renderTree();
+      }));
+      tree.querySelectorAll('.lx-rq').forEach((el) => el.addEventListener('click', () => {
+        const n = Number(el.dataset.req);
+        if (state.req === n && state.openReq.has(n)) { state.openReq.delete(n); renderTree(); return; }
+        select(n, false);
+      }));
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if (!state || e.target.closest?.('input')) return;
+      if (e.key === 'ArrowRight' && state.req < state.s.requests.length) select(state.req + 1);
+      if (e.key === 'ArrowLeft' && state.req > 1) select(state.req - 1);
+    });
+    window.addEventListener('resize', () => state && renderChart());
+    load();
+  }
+
+  // Largest-remainder allocation of `slots` cells to parts of `total`.
+  function allocate(parts, total, slots) {
+    const raw = parts.map((p) => ({ cat: p.cat, exact: total > 0 ? (p.value / total) * slots : 0 }));
+    const cells = raw.map((r) => ({ cat: r.cat, n: Math.floor(r.exact), rest: r.exact - Math.floor(r.exact) }));
+    let left = Math.min(slots, Math.round(raw.reduce((t, r) => t + r.exact, 0))) - cells.reduce((t, c) => t + c.n, 0);
+    for (const c of [...cells].sort((a, b) => b.rest - a.rest)) { if (left <= 0) break; c.n += 1; left -= 1; }
+    const out = cells.flatMap((c) => Array(c.n).fill(c.cat));
+    while (out.length < slots) out.push('free');
+    return out.slice(0, slots);
+  }
+
+  function stepChart(host, s, selected, stack, onSelect) {
+    const W = host.clientWidth || 1360;
+    const H = 320;
+    const m = { l: 56, r: 16, t: 30, b: 30 };
+    const reqs = s.requests;
+    const N = Math.max(2, reqs.length);
+    const ceiling = Math.max(...reqs.map((q) => q.window || 0));
+    const yMax = niceCeil(Math.max(s.peak.input * 1.08, ceiling && ceiling < s.peak.input * 3 ? ceiling * 1.02 : 0));
+    const band = (W - m.l - m.r) / N;
+    const x = (i) => m.l + band * (i + 0.5);
+    const y = (v) => m.t + (1 - v / yMax) * (H - m.t - m.b);
+    const grid = [0, 0.25, 0.5, 0.75, 1].map((f) => f * yMax).map((v) => `<line class="lx-grid-line" x1="${m.l}" x2="${W - m.r}" y1="${y(v)}" y2="${y(v)}"/><text x="${m.l - 8}" y="${y(v) + 4}" text-anchor="end">${tok(v)}</text>`).join('');
+    const bands = s.iterations.map((it, k) => {
+      const x0 = m.l + band * (it.first.n - 1);
+      const x1 = m.l + band * it.last.n;
+      const label = x1 - x0 > 22 ? `<text x="${(x0 + x1) / 2}" y="${m.t - 10}" text-anchor="middle" class="lx-annot">${it.turn || '·'}</text>` : '';
+      return `<rect class="lx-band${k % 2 ? ' lx-band-odd' : ''}" data-turn="${it.turn}" x="${x0}" y="${m.t}" width="${x1 - x0}" height="${y(0) - m.t}"/>${label}<line class="lx-step" x1="${x0}" x2="${x0}" y1="${y(0)}" y2="${y(0) + 6}"/>`;
+    }).join('');
+    // Segments break at compactions.
+    const segments = [];
+    for (const q of reqs) { if (!segments.length || q.segmentStart) segments.push([]); segments[segments.length - 1].push(q); }
+    const stepPath = (seg, value) => seg.map((q, i) => {
+      const xa = m.l + band * (q.n - 1);
+      const xb = m.l + band * q.n;
+      return `${i ? 'L' : 'M'}${xa.toFixed(1)} ${y(value(q)).toFixed(1)} L${xb.toFixed(1)} ${y(value(q)).toFixed(1)}`;
+    }).join(' ');
+    let marks = '';
+    if (stack) {
+      const hid = 'hatch-step';
+      for (const seg of segments) {
+        let lower = () => 0;
+        const layers = [...CTX_ORDER, 'unattr'];
+        for (const cat of layers) {
+          const v = cat === 'unattr' ? (q) => Math.max(0, q.remainder) : (q) => q.comp[cat];
+          const lo = lower;
+          const hi = (q) => lo(q) + v(q);
+          const top = stepPath(seg, hi);
+          const bottom = [...seg].reverse().map((q) => `L${(m.l + band * q.n).toFixed(1)} ${y(lo(q)).toFixed(1)} L${(m.l + band * (q.n - 1)).toFixed(1)} ${y(lo(q)).toFixed(1)}`).join(' ');
+          marks += `<path d="${top} ${bottom} Z" style="fill:${cat === 'unattr' ? `url(#${hid})` : CTX[cat].fill}"/>`;
+          lower = hi;
+        }
+      }
+      marks = hatchDefs(hid) + marks;
+    } else {
+      for (const seg of segments) {
+        const top = stepPath(seg, (q) => q.input);
+        const first = seg[0];
+        const lastQ = seg[seg.length - 1];
+        marks += `<path d="${top} L${(m.l + band * lastQ.n).toFixed(1)} ${y(0)} L${(m.l + band * (first.n - 1)).toFixed(1)} ${y(0)} Z" style="fill:var(--colors-chart-area)"/><path d="${top}" style="fill:none;stroke:var(--colors-series1);stroke-width:2"/>`;
+      }
+    }
+    const windows = segments.map((seg) => (seg.some((q) => q.window) ? `<path d="${stepPath(seg.filter((q) => q.window), (q) => q.window)}" style="fill:none;stroke:var(--colors-ink-muted);stroke-width:1.5;stroke-dasharray:6 4"/>` : '')).join('')
+      + (!ceiling && s.capacity?.tokens && s.capacity.tokens <= yMax ? `<line x1="${m.l}" x2="${W - m.r}" y1="${y(s.capacity.tokens)}" y2="${y(s.capacity.tokens)}" style="stroke:var(--colors-ink-muted);stroke-width:1.5;stroke-dasharray:6 4"/><text x="${W - m.r}" y="${y(s.capacity.tokens) - 6}" text-anchor="end" class="lx-annot">reference window ${tok(s.capacity.tokens)}</text>` : '')
+      + (ceiling ? `<text x="${W - m.r}" y="${y(ceiling) - 6}" text-anchor="end" class="lx-annot">window ${tok(ceiling)}</text>` : '');
+    const cuts = s.compactions.map((after) => {
+      const cx = m.l + band * after;
+      return `<line class="lx-cut-line" x1="${cx}" x2="${cx}" y1="${m.t - 4}" y2="${y(0)}"/><text class="lx-cut-label" transform="translate(${cx - 6} ${m.t + 8}) rotate(-90)" text-anchor="end">compacted</text>`;
+    }).join('');
+    const every = Math.max(1, Math.ceil(reqs.length / 12));
+    const xTicks = reqs.filter((_, i) => i % every === 0).map((q) => `<text x="${x(q.n - 1)}" y="${H - 8}" text-anchor="middle">#${q.n}</text>`).join('');
+    const sel = reqs[selected - 1];
+    host.innerHTML = `<svg class="lx-chart" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Context by request">
+      ${bands}${grid}${marks}${windows}${cuts}
+      <rect x="${m.l + band * (sel.n - 1)}" y="${m.t}" width="${Math.max(2, band)}" height="${y(0) - m.t}" style="fill:none;stroke:var(--colors-accent);stroke-width:2"/>
+      <line class="lx-axis-line" x1="${m.l}" x2="${W - m.r}" y1="${y(0)}" y2="${y(0)}"/>${xTicks}
+      <line class="lx-crosshair" data-role="cross" x1="0" x2="0" y1="${m.t}" y2="${y(0)}" style="display:none"/>
+      <rect class="lx-hit" x="${m.l}" y="${m.t}" width="${W - m.l - m.r}" height="${y(0) - m.t}"/>
+    </svg>`;
+    const svg = host.querySelector('svg');
+    const cross = svg.querySelector('[data-role="cross"]');
+    const at = (ev) => {
+      const box = svg.getBoundingClientRect();
+      const px = ((ev.clientX - box.left) / box.width) * W;
+      return Math.max(0, Math.min(reqs.length - 1, Math.floor((px - m.l) / band)));
+    };
+    const hit = svg.querySelector('.lx-hit');
+    hit.addEventListener('mousemove', (ev) => {
+      const q = reqs[at(ev)];
+      cross.setAttribute('x1', x(q.n - 1)); cross.setAttribute('x2', x(q.n - 1)); cross.style.display = '';
+      tooltip(`<b>Request #${q.n}</b> · iteration ${q.turn || '—'}<div class="lx-tt-muted">${esc(clip(q.prompt, 52))}</div>${ttRow('input', tok(q.input))}${q.window ? ttRow('window', `${pct(q.input / q.window)} of ${tok(q.window)}`) : ''}${ttRow('change', q.segmentStart ? 'after compaction' : signed(q.delta))}${ttRow('tool calls', q.issued.length ? q.issued.map((c) => c.tool).join(', ') : 'none')}${ttRow('time', clock(q.at))}`, ev);
+    });
+    hit.addEventListener('mouseleave', () => { cross.style.display = 'none'; tooltip(null); });
+    hit.addEventListener('click', (ev) => onSelect(reqs[at(ev)].n));
+  }
+
+  window.Lens = { sessions: sessionsPage, session: sessionPage, sessionV2: sessionPageV2 };
 })();

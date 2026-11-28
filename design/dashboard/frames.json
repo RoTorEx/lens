@@ -1,8 +1,34 @@
 {
   "frames": [
-    { "id": "sessions", "name": "Sessions · light", "file": "sessions.html" },
-    { "id": "sessions-dark", "name": "Sessions · dark", "file": "sessions-dark.html" },
-    { "id": "session", "name": "Session · peak request", "file": "session.html" },
-    { "id": "session-dark", "name": "Session · dark", "file": "session-dark.html" }
+    {
+      "id": "sessions",
+      "name": "Sessions \u00b7 light",
+      "file": "sessions.html"
+    },
+    {
+      "id": "sessions-dark",
+      "name": "Sessions \u00b7 dark",
+      "file": "sessions-dark.html"
+    },
+    {
+      "id": "session",
+      "name": "Session \u00b7 peak request",
+      "file": "session.html"
+    },
+    {
+      "id": "session-dark",
+      "name": "Session \u00b7 dark",
+      "file": "session-dark.html"
+    },
+    {
+      "id": "session-v2",
+      "name": "Session v2 \u00b7 iterations",
+      "file": "session-v2.html"
+    },
+    {
+      "id": "session-v2-dark",
+      "name": "Session v2 \u00b7 dark",
+      "file": "session-v2-dark.html"
+    }
   ]
 }

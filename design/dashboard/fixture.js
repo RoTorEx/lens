@@ -164,6 +164,101 @@
     };
   };
 
+  // Version 2 payload: what the session page needs for the iteration tree,
+  // the /context-style panel and the composition chart. Messages are listed
+  // once with the request whose input first includes them.
+  const STARTUP_GROUPS = {
+    claude: [
+      ['System prompt', [['System prompt', 4500]]],
+      ['System tools', [['Built-in tool definitions', 21700]]],
+      ['MCP tools', [['claude-in-chrome', 316], ['linear', 1240]]],
+      ['MCP server instructions', [['claude-in-chrome', 1700]]],
+      ['Memory files', [['~/.claude/CLAUDE.md', 7300], ['AGENTS.md', 535]]],
+      ['Skills', [['develop-create-personal-repository', 120], ['admin-jdg', 110], ['dataviz', 480], ['code-review', 410], ['claude-api', 390], ['Other 31 skills', 4500]]],
+    ],
+    codex: [
+      ['Instructions', [['Base instructions', 3100], ['AGENTS.md', 2100]]],
+      ['Tool schemas', [['Built-in tools', 6100], ['MCP: linear', 1300]]],
+      ['Skills', [['Skill catalog', 1900]]],
+    ],
+  };
+
+  function buildV2(row) {
+    const [id, name, project, client, model, ageMin, durMin, size] = row;
+    const r = rng(hash(`${id}:v2`));
+    const last = NOW - ageMin * MIN;
+    const created = last - durMin * MIN;
+    const groups = STARTUP_GROUPS[client].map(([group, items]) => ({ group, items: items.map(([n, tokens]) => ({ name: n, tokens })) }));
+    const startup = groups.reduce((t, g) => t + g.items.reduce((u, x) => u + x.tokens, 0), 0);
+    const window = client === 'codex' ? 475000 : 1000000;
+    const compactAt = client === 'codex' ? 440000 : 230000;
+    const tiny = size === 0;
+    const turnCount = tiny ? 1 : Math.max(2, Math.round((5 + r() * 7) * size));
+    const requests = [];
+    const messages = [];
+    const turns = [];
+    const compactions = [];
+    let context = startup;
+    let carry = [];
+    for (let t = 0; t < turnCount; t++) {
+      const prompt = tiny ? 'hi' : PROMPTS[(hash(id) + t * 5) % PROMPTS.length];
+      turns.push({ n: t + 1, prompt });
+      const count = tiny ? 1 : 3 + Math.floor(r() * 10 * Math.min(size, 1.3));
+      for (let k = 0; k < count; k++) {
+        const n = requests.length + 1;
+        const arriving = [...carry];
+        carry = [];
+        if (k === 0) arriving.push({ kind: 'prompt', label: prompt, tokens: tiny ? 4 : between(r, [40, 1600]) });
+        let segmentStart = false;
+        if (compactions.length && compactions[compactions.length - 1] === n - 1) {
+          segmentStart = true;
+          context = startup;
+          arriving.push({ kind: 'summary', label: 'Compaction summary', tokens: null });
+        }
+        const visible = arriving.reduce((u, m) => u + (m.tokens ?? 0), 0);
+        const hidden = segmentStart ? between(r, [9000, 16000]) : Math.max(0, Math.round((r() - 0.35) * 700));
+        context += visible + hidden;
+        for (const m of arriving) messages.push({ ...m, n });
+        const issued = [];
+        const callCount = tiny ? 0 : (k === count - 1 ? 0 : 1 + Math.floor(r() * 3.4));
+        for (let c = 0; c < callCount; c++) {
+          const tool = weighted(r, TOOLS[client]);
+          const target = pick(r, tool[3]);
+          const value = between(r, tool[2]);
+          const description = `${tool[0]} · ${target}${tool[4] ? ' · 1 image' : ''}`;
+          const lost = r() < 0.03;
+          issued.push({ tool: tool[0], description, value: lost ? null : value, to: lost ? null : n + 1, state: lost ? 'unlinked' : 'linked', attach: !!tool[4] });
+          carry.push({ kind: 'call', tool: tool[0], label: description, tokens: between(r, [30, 260]) });
+          if (!lost) carry.push({ kind: tool[4] ? 'attachment' : 'result', tool: tool[0], label: description, tokens: tool[4] ? null : value });
+        }
+        const output = tiny ? 9 : between(r, [120, 1500]);
+        const text = Math.round(output * (0.3 + r() * 0.4));
+        carry.push({ kind: 'assistant', label: 'Assistant text', tokens: text });
+        const sized = r() < 0.25;
+        carry.push({ kind: 'thinking', label: 'Thinking', tokens: sized ? output - text : null });
+        const previous = requests[requests.length - 1];
+        const delta = previous ? context - previous.input : null;
+        requests.push({
+          n, at: 0, model, input: context, output, cached: Math.round(context * 0.94), window: client === 'codex' ? window : null,
+          delta, comparable: !!previous && !segmentStart && delta > 0, segmentStart, modelChanged: false, turn: t + 1, issued,
+        });
+        if (context > compactAt) compactions.push(n);
+      }
+    }
+    requests.forEach((q, i) => { q.at = Math.round(created + ((i + 0.5) / requests.length) * (last - created)); });
+    return {
+      now: NOW, version: 2, id: `${client}:${id}`, short: id, name, client, model, created, last,
+      project: `~/Documents/WorkSpace/Development/personal/projects/${project}`,
+      recorded: hash(id) % 3 === 0, span: last - created,
+      capacity: client === 'codex' ? { tokens: window, source: 'journal' } : { tokens: window, source: 'baseline' },
+      startup: { source: client === 'codex' ? 'estimate' : 'baseline', groups },
+      requests, compactions, turns, messages,
+      membership: client === 'claude' ? 'snapshot' : 'journal-order',
+    };
+  }
+
+  const DETAILS_V2 = ROWS.map(buildV2);
+
   window.LensFixture = {
     sessions({ period = '7d', client = 'all', state } = {}) {
       const days = { '24h': 1, '7d': 7, '30d': 30, all: Infinity }[period] ?? 7;
@@ -171,6 +266,9 @@
         .filter((d) => (NOW - d.last) / (1440 * MIN) <= days && (client === 'all' || d.client === client))
         .map(summary);
       return { now: NOW, sessions, empty: 0, unreadable: 0, roots: 2 };
+    },
+    sessionV2(id) {
+      return DETAILS_V2.find((d) => d.id === id || d.short === id) || DETAILS_V2[0];
     },
     session(id) {
       const found = DETAILS.find((d) => d.id === id || d.short === id) || DETAILS[0];
