@@ -95,6 +95,11 @@ sets the Lens index, and `lens -- codex --help` opens the native Codex help.
 Other installed programs run directly and Lens reports that recording is
 unavailable for them.
 
+When the local iTerm `codex-file-links` launcher points to Homebrew Codex,
+`lens -- codex` starts the signed Homebrew client. This lets Keychain recognize
+the vendor identity during MCP credential access. The recorded terminal uses
+Codex's standard file links.
+
 In another terminal, run `lens watch`, select a session, and press `t` from Sessions
 or Context. Use `r` to refresh its timing, `o` for the native timeline,
 `j` for the journal timeline, and `a` for recorded approval requests.

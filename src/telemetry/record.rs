@@ -3,8 +3,9 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -50,6 +51,12 @@ pub fn launch(
         );
     }
 
+    let upstream = if client == Client::Codex && program == "codex" {
+        env::var_os("PATH").and_then(|path| homebrew_codex_after_file_links(&path))
+    } else {
+        None
+    };
+    let program = upstream.as_deref().map_or(program, Path::as_os_str);
     let version = client_version(program);
     let harness = harness_version(&config_dir.join(if client == Client::Codex {
         "AGENTS.md"
@@ -523,6 +530,28 @@ fn option_value<'a>(args: &'a [OsString], long: &str, short: &str) -> Option<&'a
     None
 }
 
+fn homebrew_codex_after_file_links(path: &OsStr) -> Option<PathBuf> {
+    let mut codex_paths = env::split_paths(path).filter_map(|directory| {
+        let candidate = directory.join("codex");
+        let metadata = candidate.metadata().ok()?;
+        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+            return None;
+        }
+        candidate.canonicalize().ok()
+    });
+    let launcher = codex_paths.next()?;
+    if !launcher.ends_with("codex-file-links/bin/codex") {
+        return None;
+    }
+
+    // The iTerm launcher uses an ad-hoc signed build on a TTY. Start the
+    // matching Homebrew client with its vendor identity for Keychain access.
+    let upstream = codex_paths.find(|path| path != &launcher)?;
+    let bin = upstream.parent()?;
+    let cask = bin.parent()?.parent()?;
+    (bin.ends_with("bin") && cask.ends_with("Caskroom/codex")).then_some(upstream)
+}
+
 fn client_version(program: &OsStr) -> Option<String> {
     let output = Command::new(program).arg("--version").output().ok()?;
     let stdout = std::str::from_utf8(&output.stdout).ok()?;
@@ -734,6 +763,35 @@ fn read_body(request: &mut Request) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn recording_resolves_homebrew_codex_behind_the_file_links_launcher() {
+        let temp = tempfile::tempdir().unwrap();
+        let launcher = temp.path().join("codex-file-links/bin/codex");
+        let homebrew = temp.path().join("Caskroom/codex/0.172.0/bin/codex");
+        let other = temp.path().join("custom/bin/codex");
+        for executable in [&launcher, &homebrew, &other] {
+            fs::create_dir_all(executable.parent().unwrap()).unwrap();
+            fs::write(executable, "").unwrap();
+            fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let brew_bin = temp.path().join("brew/bin");
+        fs::create_dir_all(&brew_bin).unwrap();
+        symlink(&homebrew, brew_bin.join("codex")).unwrap();
+
+        let launcher_bin = launcher.parent().unwrap();
+        let other_bin = other.parent().unwrap();
+        let resolve =
+            |directories| homebrew_codex_after_file_links(&env::join_paths(directories).unwrap());
+        assert_eq!(
+            resolve([launcher_bin, launcher_bin, &brew_bin]),
+            Some(homebrew.canonicalize().unwrap())
+        );
+        assert_eq!(resolve([other_bin, launcher_bin, &brew_bin]), None);
+        assert_eq!(resolve([launcher_bin, other_bin, &brew_bin]), None);
+    }
 
     #[test]
     fn exact_resume_targets_skip_forks_and_literals() {
