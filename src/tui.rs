@@ -872,7 +872,7 @@ impl LinkReport {
 
 fn recording_rows(recordings: Vec<telemetry::Recording>) -> Vec<Row> {
     if recordings.is_empty() {
-        return vec![Line::raw("No recordings yet. Start a measured launch with lens record codex or lens record claude.").into()];
+        return vec![Line::raw("No recordings yet. Start with lens codex or lens claude.").into()];
     }
     recordings
         .into_iter()

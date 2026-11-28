@@ -374,6 +374,61 @@ fn weekly_review_requires_retained_logs_for_a_decision_count() {
 }
 
 #[test]
+fn claude_shorthand_preserves_native_arguments_and_records_the_session() {
+    let fixture = Fixture::new();
+    let launcher = fixture.0.join("claude");
+    fs::write(
+        &launcher,
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'claude 0.0.0'; else printf '%s\\n' \"$@\"; fi\n",
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let session = "12345678-9012-3456-7890-123456789012";
+    let native_args = [
+        "--session-id",
+        session,
+        "--model",
+        "fixture",
+        "Prompt with spaces",
+    ];
+    for prefix in [
+        &["claude"][..],
+        &["claude", "--"],
+        &["record", "claude", "--"],
+    ] {
+        let output = fixture
+            .command()
+            .env("PATH", &fixture.0)
+            .env("CLAUDE_CODE_ENABLE_TELEMETRY", "0")
+            .args(prefix)
+            .args(native_args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{:?}: {}",
+            prefix,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{}\n", native_args.join("\n"))
+        );
+    }
+
+    let timing = Connection::open(fixture.0.join(".toolbelt/lens/index.sqlite3.time")).unwrap();
+    let count: i64 = timing
+        .query_row(
+            "SELECT count(*) FROM time_runs WHERE client = 'claude' AND native_session = ?1 AND exit_code = 0",
+            [session],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 3);
+}
+
+#[test]
 fn version_and_update_help_work_without_opening_the_index() {
     let fixture = Fixture::new();
     let version = format!("lens {}\n", env!("CARGO_PKG_VERSION"));

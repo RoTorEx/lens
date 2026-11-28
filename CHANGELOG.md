@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Launch recorded native sessions with `lens codex` or `lens claude`. Open the
+  interactive session dashboard with `lens watch`.
+
 ## [0.3.1] - 2026-11-26
 
 - Show interactive workflows, key bindings and text command examples in

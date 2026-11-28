@@ -24,7 +24,7 @@ use journal::{Client, Discovery};
 
 const WORKFLOW_HELP: &str = "\
 Workflows
-  Find a session     Run lens in a terminal. Use / to search by name, project
+  Find a session     Run lens watch. Use / to search by name, project
                      or ID. Press p to sort by peak, then Enter for Context.
                      Click a tool result in Details to open its request.
   Explain a rise     In Context, g jumps to the largest comparable rise and p
@@ -33,8 +33,8 @@ Workflows
   Check startup      Use s for the first request and b for saved baselines.
                      In Baselines, c marks a comparison reference and v saves
                      the selected session if it is an eligible Codex control.
-  Measure a launch   Use lens record codex or lens record claude in the project.
-                     Run lens in a second terminal. Press l for recordings or
+  Measure a launch   Run lens codex or lens claude from the project directory.
+                     Run lens watch in another tab. Press l for recordings or
                      t for session timing. In Time, j jumps to the journal,
                      o to OTLP and a to approvals when those are available.
   Review the week    Press w in Sessions. Click an example or use Tab and Enter
@@ -67,6 +67,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Launch Codex with local recording.
+    Codex(AgentArgs),
+    /// Launch Claude Code with local recording.
+    Claude(AgentArgs),
+    /// Open the interactive session dashboard.
+    Watch(ListArgs),
     /// Print a table of sessions ranked by peak request input.
     List(ListArgs),
     /// Show requests and tool output estimates for one session.
@@ -83,6 +89,7 @@ enum Command {
         command: Option<startup::Command>,
     },
     /// Launch a native coding agent with local OpenTelemetry recording.
+    #[command(hide = true)]
     Record {
         #[arg(value_enum)]
         client: Client,
@@ -108,6 +115,17 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+}
+
+#[derive(Args)]
+struct AgentArgs {
+    /// Arguments for the native client. Use -- to forward a flag such as --help.
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "AGENT_ARG"
+    )]
+    args: Vec<OsString>,
 }
 
 #[derive(Args, Copy, Clone)]
@@ -174,15 +192,26 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run(cli: Cli) -> Result<u8> {
+    let command = cli.command.map(|command| match command {
+        Command::Codex(AgentArgs { args }) => Command::Record {
+            client: Client::Codex,
+            args,
+        },
+        Command::Claude(AgentArgs { args }) => Command::Record {
+            client: Client::Claude,
+            args,
+        },
+        other => other,
+    });
     ensure!(
-        cli.command.is_none()
+        command.is_none()
             || !(cli.list.all
                 || cli.list.since.is_some()
                 || cli.list.client.is_some()
                 || cli.list.limit.is_some()),
-        "use terminal UI options without a subcommand; pass text filters after 'lens list'"
+        "pass filters after 'lens watch' or 'lens list'"
     );
-    match cli.command {
+    match command {
         Some(Command::Version) => {
             writeln!(io::stdout().lock(), "lens {}", env!("CARGO_PKG_VERSION"))?;
             return Ok(0);
@@ -197,7 +226,7 @@ fn run(cli: Cli) -> Result<u8> {
     let db = cli
         .db
         .unwrap_or_else(|| home.join(".toolbelt/lens/index.sqlite3"));
-    if let Some(Command::Record { client, args }) = cli.command {
+    if let Some(Command::Record { client, args }) = command {
         let config_dir = if client == Client::Claude {
             &claude
         } else {
@@ -205,19 +234,30 @@ fn run(cli: Cli) -> Result<u8> {
         };
         return telemetry::record::launch(&db, custom_db, client, args, config_dir);
     }
-    if let Some(Command::Time { id: None, run }) = cli.command {
+    if let Some(Command::Time { id: None, run }) = command {
         telemetry::show_run(io::stdout().lock(), &db, run)?;
         return Ok(0);
     }
     let interactive = io::stdin().is_terminal()
         && io::stdout().is_terminal()
         && env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb"));
-    if cli.command.is_none() && interactive {
-        tui::run(db, home, claude, codex, cli.list)?;
-        return Ok(0);
+    match command {
+        Some(Command::Watch(args)) => {
+            ensure!(
+                interactive,
+                "lens watch requires a terminal. Use 'lens list' for text output"
+            );
+            tui::run(db, home, claude, codex, args)?;
+            return Ok(0);
+        }
+        None if interactive => {
+            tui::run(db, home, claude, codex, cli.list)?;
+            return Ok(0);
+        }
+        _ => {}
     }
     let mut index = Index::open(&db)?;
-    if let Some(Command::Startup { command }) = cli.command {
+    if let Some(Command::Startup { command }) = command {
         return startup::run(command, &mut index, &claude, &codex, interactive).map(|()| 0);
     }
     let sources = Discovery::read(&claude, &codex);
@@ -237,7 +277,7 @@ fn run(cli: Cli) -> Result<u8> {
     }
 
     let mut out = BufWriter::new(io::stdout().lock());
-    match cli.command.unwrap_or(Command::List(cli.list)) {
+    match command.unwrap_or(Command::List(cli.list)) {
         Command::List(args) => {
             list(
                 &mut out,
@@ -261,6 +301,9 @@ fn run(cli: Cli) -> Result<u8> {
             review::show(&mut out, &index, &db, &sources, &refresh, args)?;
         }
         Command::Version
+        | Command::Codex(_)
+        | Command::Claude(_)
+        | Command::Watch(_)
         | Command::Update { .. }
         | Command::Startup { .. }
         | Command::Record { .. }

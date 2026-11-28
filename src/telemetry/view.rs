@@ -141,7 +141,7 @@ fn show_recent(mut out: impl Write, runs: Vec<Recording>) -> Result<()> {
     if runs.is_empty() {
         writeln!(
             out,
-            "No Lens recordings. Start with lens record codex or lens record claude."
+            "No Lens recordings. Start with lens codex or lens claude."
         )?;
         return Ok(());
     }
