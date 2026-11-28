@@ -17,6 +17,7 @@ Lens helps the operator explain context growth and timing in local subscription 
 | Verified | Stage 5 · Pre-release workflow | Find a session, open its exact receiving request, and browse recordings, startup controls and weekly examples in one terminal. The local candidate passed 50 automated tests and independent terminal acceptance. |
 | Implemented | Session timeline | Inspect model requests, retained harness events and observed check outcomes in Time. [VPM-51](https://linear.app/posaas-labs/issue/VPM-51) |
 | Planned | Next minor release | Check the release artifacts through the project release workflow. |
+| Proposed | Web dashboard | Browse sessions and explain one session in a local browser page. The [design board](design/README.md) awaits operator review. |
 | Proposed | Harness A/B profiles | Test a per-launch profile switch and compare two configurations on each machine. [P-017](https://github.com/RoTorEx/config/blob/1338b95/dotfiles/agents/shared/PROPOSALS.md#L33) |
 
 ## Stage 5 acceptance
