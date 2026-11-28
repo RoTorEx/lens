@@ -59,16 +59,28 @@ from the size of incoming tool results.
   activity span and a downsampled input series. Tool attribution is read per
   session when it is opened, because a journal scan per listed session is too
   slow for hundreds of sessions.
-- The composition of a request covers its compaction segment. Its parts are
-  the input of the segment's first request, linked tool result estimates,
-  the reported output of earlier requests in the segment, and the signed
-  remainder of the reported input. Reported output can include thinking that
-  is not resent, so the remainder can be negative; it is then shown as a note.
-- The call tree adds, per request, its linked results, the previous request's
-  output and the positive unattributed rest. A segment start contributes its
-  whole input. Widths therefore count compacted context again.
-- The activity span runs from the first to the last journal activity.
-  Recorded timing and approval waits stay in the terminal viewer.
+- An iteration is one recorded user prompt and every request until the
+  next prompt. Requests before the first recorded prompt form their own group.
+- A request lists the calls it issued in journal order, each with the
+  estimated visible size of its linked result and the request that received
+  it, or the reason no result is linked.
+- The context of a request covers its compaction segment: the startup groups
+  plus every message that first reached a request since the segment began. A
+  message reaches the next request whose usage is recorded after it. Messages
+  are user-role text, assistant text, call arguments, thinking, tool results,
+  attachments and compaction summaries; their text is tokenized in memory
+  with o200k and dropped. The first request's input is reported as a whole.
+- Startup groups come from the Codex journal estimate, or from the newest
+  saved Claude baseline of the same model as a labelled reference; otherwise
+  the first request input is one block. The rest of the reported input is
+  unattributed. Unsized thinking, attachments and opaque summaries are
+  counted, not sized. Codex request membership follows journal order, so the
+  stacked chart mode is offered only for Claude.
+- The window is Codex's recorded `model_context_window` per request, or the
+  Claude baseline's window as a reference. A compaction resets the chart.
+- A session is Recorded when a Lens recording observed its exact client and
+  native ID. The journal span runs from the first to the last journal
+  activity; recorded timing stays in the terminal viewer for now.
 
 ## Decisions
 
@@ -226,6 +238,7 @@ where the provider reports those separately.
 - src/review.rs projects dated evidence for the harness supervisor.
 - src/main.rs owns the terminal entry point and session list.
 - src/titles.rs reads client titles and derives display previews in memory.
+- src/messages.rs estimates per-message context for the dashboard in memory.
 - src/web.rs serves the loopback dashboard and its JSON API; its pages and
   components come from design/dashboard.
 - src/tui.rs handles navigation and the layout. Modules under src/tui own the

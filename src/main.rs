@@ -2,6 +2,7 @@ mod detail;
 mod evidence;
 mod index;
 mod journal;
+mod messages;
 mod review;
 mod startup;
 mod telemetry;

@@ -17,7 +17,6 @@
     unattr: { label: 'Unattributed', fill: 'hatch', note: 'Reported input not explained by the parts above' },
   };
   const CAT_ORDER = ['startup', 'tools', 'conv', 'attach', 'unattr'];
-  const ESTIMATED = new Set(['tools', 'attach']);
   const CLIENTS = {
     claude: { label: 'Claude Code', fill: 'var(--colors-series2)' },
     codex: { label: 'Codex', fill: 'var(--colors-series1)' },
@@ -39,87 +38,6 @@
     };
 
   const sum = (list, f) => list.reduce((t, x) => t + f(x), 0);
-
-  // Turns the session API payload into the structure the page renders:
-  // per-request composition, the call tree, rises and tool totals.
-  function hydrate(d) {
-    const turnPrompt = (t) => (t > 0 && d.turns[t - 1] ? d.turns[t - 1].prompt : 'Before the first recorded prompt');
-    const reqs = d.requests.map((q) => ({
-      ...q,
-      prompt: turnPrompt(q.turn),
-      calls: q.results.map((x) => ({ tool: x.tool, cat: x.attach ? 'attach' : 'tools', target: x.description, value: x.value ?? 0, known: x.value != null, from: x.from, partial: x.partial })),
-      issued: q.calls,
-    }));
-    let seg = 0;
-    reqs.forEach((q, i) => {
-      if (i === 0 || q.segmentStart) seg = i;
-      q.seg = seg;
-      const base = reqs[seg].input;
-      const span = reqs.slice(seg + 1, i + 1);
-      const tools = sum(span, (x) => sum(x.calls.filter((c) => c.cat === 'tools'), (c) => c.value));
-      const attach = sum(span, (x) => sum(x.calls.filter((c) => c.cat === 'attach'), (c) => c.value));
-      const conv = sum(reqs.slice(seg, i), (x) => x.output);
-      const remainder = q.input - base - tools - attach - conv;
-      q.comp = { startup: base, tools, conv, attach, unattr: Math.max(0, remainder) };
-      q.remainder = remainder;
-      q.baseLabel = seg === 0 ? 'First request' : 'After compaction';
-    });
-
-    const startupItems = d.startup.items || [];
-    const first = reqs[0];
-    const outside = first.input - sum(startupItems, (x) => x.tokens);
-    const startupChildren = startupItems.length
-      ? [...startupItems.map((x) => ({ kind: 'leaf', name: x.name, cat: 'startup', value: x.tokens, estimated: true })),
-        ...(outside > 0 ? [{ kind: 'leaf', name: 'Outside the estimate', cat: 'unattr', value: outside }] : [])]
-      : [{ kind: 'leaf', name: 'First request input', cat: 'startup', value: first.input }];
-    const turnNodes = new Map();
-    reqs.forEach((q, i) => {
-      if (i === 0) return;
-      let children;
-      if (q.segmentStart) children = [{ kind: 'leaf', name: 'Input after compaction', cat: 'startup', value: q.input, req: q.n }];
-      else {
-        const previous = reqs[i - 1];
-        const linked = sum(q.calls, (c) => c.value);
-        const growthTokens = q.delta ?? 0;
-        const rest = growthTokens - linked - previous.output;
-        children = [
-          ...q.calls.filter((c) => c.value > 0).map((c) => ({ kind: 'leaf', name: c.tool, detail: c.target, cat: c.cat, value: c.value, req: q.n, estimated: true })),
-          ...(previous.output > 0 && growthTokens > 0 ? [{ kind: 'leaf', name: `Output of #${previous.n}`, cat: 'conv', value: previous.output, req: q.n }] : []),
-          ...(rest > 0 ? [{ kind: 'leaf', name: 'Unattributed', cat: 'unattr', value: rest, req: q.n }] : []),
-        ];
-      }
-      if (!children.length) return;
-      if (!turnNodes.has(q.turn)) turnNodes.set(q.turn, { kind: 'turn', turn: q.turn, name: q.prompt, children: [] });
-      turnNodes.get(q.turn).children.push({ kind: 'request', name: `#${q.n}`, req: q.n, children });
-    });
-    const root = {
-      kind: 'session', name: d.name,
-      children: [{ kind: 'startup', name: startupItems.length ? 'Startup estimate' : 'First request', cat: 'startup', children: startupChildren }, ...turnNodes.values()],
-    };
-    sumTree(root, null);
-
-    const toolTotals = new Map();
-    for (const q of reqs) for (const c of q.calls) {
-      const t = toolTotals.get(c.tool) || { name: c.tool, cat: c.cat, value: 0, calls: 0 };
-      t.value += c.value; t.calls += 1; toolTotals.set(c.tool, t);
-    }
-    const tools = [...toolTotals.values()].sort((a, b) => b.value - a.value);
-    const peak = reqs.reduce((a, b) => (b.input > a.input ? b : a));
-    const rises = reqs.filter((q) => q.comparable && q.delta > 0).sort((a, b) => b.delta - a.delta).slice(0, 5);
-    return {
-      ...d, requests: reqs, compactions: d.compactions.map((after) => ({ after })), turnCount: d.turns.length,
-      root, tools, toolEst: sum(tools, (t) => t.value), calls: sum(tools, (t) => t.calls), peak, rise: rises[0] || null, rises,
-    };
-  }
-
-  function sumTree(node, parent) {
-    node.parent = parent;
-    if (node.children) {
-      node.children = node.children.filter((c) => sumTree(c, node) > 0);
-      node.value = sum(node.children, (c) => c.value);
-    }
-    return node.value;
-  }
 
   // ---------------------------------------------------------------- format
   const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -226,52 +144,6 @@
 
   function kpi(label, value, note) {
     return `<div class="lx-kpi"><div class="lx-kpi-label">${label}</div><div class="lx-kpi-value">${value}</div><div class="lx-kpi-note">${note}</div></div>`;
-  }
-
-  // ---------------------------------------------------------------- donut
-  function donut(host, comp, center, options = {}) {
-    const labels = { ...Object.fromEntries(CAT_ORDER.map((c) => [c, CATS[c].label])), ...(options.labels || {}) };
-    const entries = CAT_ORDER.map((cat) => ({ cat, value: comp[cat] })).filter((e) => e.value > 0);
-    const total = sum(entries, (e) => e.value);
-    const size = 200;
-    const R = 92;
-    const r0 = 62;
-    const hid = `hatch-${Math.random().toString(36).slice(2, 8)}`;
-    let a = -Math.PI / 2;
-    const p = (rad, ang) => `${(size / 2 + rad * Math.cos(ang)).toFixed(2)} ${(size / 2 + rad * Math.sin(ang)).toFixed(2)}`;
-    const arcs = entries.map((e) => {
-      const sweep = (e.value / total) * Math.PI * 2;
-      const a0 = a;
-      const a1 = a + sweep;
-      a = a1;
-      const large = sweep > Math.PI ? 1 : 0;
-      const d = sweep >= Math.PI * 2 - 1e-6
-        ? `M${p(R, 0)} A${R} ${R} 0 1 1 ${p(R, Math.PI)} A${R} ${R} 0 1 1 ${p(R, 0)} M${p(r0, 0)} A${r0} ${r0} 0 1 0 ${p(r0, Math.PI)} A${r0} ${r0} 0 1 0 ${p(r0, 0)}Z`
-        : `M${p(R, a0)} A${R} ${R} 0 ${large} 1 ${p(R, a1)} L${p(r0, a1)} A${r0} ${r0} 0 ${large} 0 ${p(r0, a0)}Z`;
-      return `<path data-cat="${e.cat}" d="${d}" style="fill:${catFill(e.cat, hid)}"/>`;
-    }).join('');
-    host.innerHTML = `<div class="lx-donut-wrap">
-      <svg class="lx-donut" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" role="img" aria-label="Context composition">
-        ${hatchDefs(hid)}${arcs}
-        <text class="lx-donut-total" x="100" y="100" text-anchor="middle">${center.value}</text>
-        <text class="lx-donut-label" x="100" y="120" text-anchor="middle">${esc(center.label)}</text>
-      </svg>
-      <table class="lx-breakdown">${entries.map((e) => `<tr data-cat="${e.cat}">
-        <td><span class="lx-cat">${swatch(e.cat)}${esc(labels[e.cat])}</span></td>
-        <td class="lx-right">${ESTIMATED.has(e.cat) ? '~' : ''}${tok(e.value)}</td>
-        <td class="lx-right lx-pct">${pct(e.value / total)}</td></tr>`).join('')}</table>
-    </div>`;
-    const svg = host.querySelector('svg');
-    const set = (cat) => {
-      svg.classList.toggle('lx-dim', !!cat);
-      host.querySelectorAll('[data-cat]').forEach((el) => el.classList.toggle('lx-on', el.dataset.cat === cat));
-    };
-    host.querySelectorAll('[data-cat]').forEach((el) => {
-      const e = entries.find((x) => x.cat === el.dataset.cat);
-      el.addEventListener('mouseenter', () => set(e.cat));
-      el.addEventListener('mousemove', (ev) => tooltip(`<b>${esc(labels[e.cat])}</b><div class="lx-tt-muted">${esc((options.notes || {})[e.cat] || CATS[e.cat].note)}</div>${ttRow('tokens', (ESTIMATED.has(e.cat) ? '~' : '') + tok(e.value))}${ttRow('share', pct(e.value / total))}`, ev));
-      el.addEventListener('mouseleave', () => { set(null); tooltip(null); });
-    });
   }
 
   // ---------------------------------------------------------------- sessions page
@@ -462,278 +334,6 @@
     });
   }
 
-  // ---------------------------------------------------------------- session page
-  function sessionPage(root) {
-    applyTheme();
-    const id = params.get('id') || '';
-    root.innerHTML = `${topbar(`<a href="${link('sessions.html')}">Sessions</a><span>/</span><span class="lx-current" data-role="crumb">${esc(id)}</span>`)}
-      <main class="lx-page" data-role="body">${loading('the session')}</main>`;
-    const body = root.querySelector('[data-role="body"]');
-    let state = null;
-
-    async function load() {
-      status(root, 'Reading the journal…');
-      try {
-        const s = hydrate(await source.session(id));
-        NOW = s.now || Date.now();
-        const keep = state && s.requests[state.req - 1] ? state.req : s.peak.n;
-        state = { s, req: keep, zoom: s.root, view: state?.view || 'tree' };
-        status(root, `Journal read · ${clock(NOW)}`);
-        document.title = `Lens · ${s.name}`;
-        render();
-      } catch (error) {
-        status(root, 'Load failed', false);
-        body.innerHTML = failure(error);
-      }
-    }
-    bindTopbar(root, load);
-
-    function render() {
-      const { s } = state;
-      const lastComp = s.compactions[s.compactions.length - 1];
-      const top = s.tools[0];
-      root.querySelector('[data-role="crumb"]').textContent = s.name;
-      body.innerHTML = `<div class="lx-header"><div>
-          <h1>${esc(s.name)}</h1>
-          <div class="lx-meta">${clientBadge(s.client)}
-            <span class="lx-mono">${esc(s.model || '—')}</span>
-            <span><span class="lx-label">Project</span><span class="lx-mono">${esc(s.project)}</span></span>
-            <span><span class="lx-label">ID</span><span class="lx-mono">${esc(s.short)}</span></span>
-            <span><span class="lx-label">Created</span>${stamp(s.created)}</span>
-            <span><span class="lx-label">Last request</span>${stamp(s.last)} · ${ago(s.last)}</span>
-          </div></div>
-          <div class="lx-header-end"><button class="lx-btn" type="button" data-action="copy">${ICON.copy}Copy ID</button></div>
-        </div>
-        <section class="lx-kpis">
-          ${kpi('Peak input', `${tok(s.peak.input)}`, `${overFlag(s.peak.input)} request #${s.peak.n}`)}
-          ${kpi('Requests', s.requests.length.toLocaleString('en-US'), `${s.turnCount} ${s.turnCount === 1 ? 'prompt' : 'prompts'} recorded`)}
-          ${kpi('Compactions', s.compactions.length, lastComp ? `last after #${lastComp.after}` : 'none observed')}
-          ${kpi('Input processed', tok(s.sumInput), s.cacheShare != null ? `${pct(s.cacheShare)} cache reads` : 'no cache value')}
-          ${kpi('Tool results', s.toolEst ? `~${tok(s.toolEst)}` : '—', top ? `${s.calls} linked · ${esc(top.name)} ${pct(top.value / Math.max(1, s.toolEst))}` : 'no linked results')}
-          ${kpi('Active span', duration(s.span), 'first to last journal activity')}
-        </section>
-        <section class="lx-grid">
-          <div class="lx-card lx-span-8"><div class="lx-card-head"><h2>Context growth</h2><span class="lx-sub">Input per request, including cache</span>
-            <div class="lx-card-head-end lx-legend"><span><span class="lx-swatch" style="background:var(--colors-series1)"></span>Input</span><span><span class="lx-swatch-line"></span>150k threshold</span><span><span class="lx-swatch-ring"></span>Largest rise</span></div></div>
-            <div data-role="growth"></div>
-            <div class="lx-footnote">Click a request to inspect it, or use ← and →. Dotted lines mark observed compactions; a rise across a compaction or model change is not comparable.</div></div>
-          <div class="lx-card lx-span-4"><div class="lx-card-head"><h2>Context at <span data-role="donut-title"></span></h2></div><div data-role="donut"></div>
-            <div class="lx-footnote" data-role="donut-note"></div></div>
-          <div class="lx-card lx-span-12"><div class="lx-card-head"><h2>Where the tokens went</h2><span class="lx-sub">What each request added, sized by tokens</span>
-            <div class="lx-card-head-end"><div class="lx-legend">${CAT_ORDER.map((c) => `<span>${swatch(c)}${c === 'startup' ? 'Start of segment' : CATS[c].label}</span>`).join('')}</div>
-            <div class="lx-seg" data-role="view"><button type="button" data-value="tree">Call tree</button><button type="button" data-value="tools">By tool</button></div></div></div>
-            <div class="lx-tree-crumbs" data-role="crumbs"></div>
-            <div data-role="tree"></div>
-            <div class="lx-footnote" data-role="tree-note"></div></div>
-          <div class="lx-card lx-span-7" data-role="detail"></div>
-          <div class="lx-card lx-span-5"><div class="lx-card-head"><h2>Largest rises</h2><span class="lx-sub">Comparable requests within a segment</span></div><table class="lx-table" data-role="rises"></table></div>
-        </section>`;
-      body.querySelector('[data-action="copy"]').addEventListener('click', () => navigator.clipboard?.writeText(s.id));
-      body.querySelectorAll('[data-role="view"] button').forEach((b) => b.addEventListener('click', () => { state.view = b.dataset.value; renderTree(); }));
-      renderSelection();
-    }
-
-    const select = (n) => { state.req = n; renderSelection(); };
-
-    function renderSelection() {
-      const { s } = state;
-      const q = s.requests[state.req - 1];
-      growth(body.querySelector('[data-role="growth"]'), s, state.req, select);
-      body.querySelector('[data-role="donut-title"]').textContent = `request #${q.n}`;
-      donut(body.querySelector('[data-role="donut"]'), q.comp, { value: tok(q.input), label: `input · #${q.n}` }, {
-        labels: { startup: q.baseLabel },
-        notes: { startup: q.seg === 0 ? 'Input of the first request: startup context and the first prompt' : `Input of request #${s.requests[q.seg].n}, the first after a compaction` },
-      });
-      body.querySelector('[data-role="donut-note"]').innerHTML = `Since ${q.seg === 0 ? 'the first request' : `the compaction before #${s.requests[q.seg].n}`}. Assistant output is the reported output of earlier requests; unattributed is the rest of the reported input${q.remainder < 0 ? `. The parts exceed the reported input by ${tok(-q.remainder)}, for example when thinking is not resent` : ''}.`;
-      renderTree();
-      renderDetail(q);
-      renderRises();
-    }
-
-    function renderTree() {
-      body.querySelectorAll('[data-role="view"] button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.value === state.view));
-      const path = [];
-      for (let n = state.zoom; n; n = n.parent) path.unshift(n);
-      body.querySelector('[data-role="crumbs"]').innerHTML = path.map((n, i) => (i === path.length - 1
-        ? `<span class="lx-current">${esc(nodeLabel(n))} <span class="lx-mono lx-muted">${tok(n.value)}</span></span>`
-        : `<button type="button" data-depth="${i}">${esc(clip(nodeLabel(n), 40))}</button><span>›</span>`)).join('');
-      body.querySelectorAll('[data-role="crumbs"] button').forEach((b) => b.addEventListener('click', () => { state.zoom = path[Number(b.dataset.depth)]; renderTree(); }));
-      const host = body.querySelector('[data-role="tree"]');
-      const note = body.querySelector('[data-role="tree-note"]');
-      if (state.view === 'tree') {
-        icicle(host, state, {
-          zoom: (node) => { state.zoom = node; if (node.req) state.req = node.req; renderSelection(); },
-          select,
-        });
-        note.textContent = 'Session › turn › request › what it added: linked tool results, the previous output and the unattributed rest. Click a block to zoom in, a breadcrumb or Esc to go back. Compacted context still counts here.';
-      } else {
-        byTool(host, state.zoom);
-        note.textContent = 'Linked tool results inside the current scope, summed by tool. Sizes estimate visible result text.';
-      }
-    }
-
-    function renderDetail(q) {
-      const { s } = state;
-      const inTurn = s.requests.filter((r) => r.turn === q.turn);
-      const linked = sum(q.calls, (c) => c.value);
-      const previous = s.requests[q.n - 2];
-      const nc = q.segmentStart ? 'after a compaction' : q.modelChanged ? 'after a model change' : null;
-      body.querySelector('[data-role="detail"]').innerHTML = `<div class="lx-card-head"><h2>Request #${q.n}</h2><span class="lx-sub">${q.turn ? `Turn ${q.turn} of ${s.turnCount}` : 'Before the first prompt'} · ${clock(q.at)} · ${esc(q.model || s.model || '—')}</span>
-          <div class="lx-card-head-end"><button class="lx-btn" type="button" data-step="-1"${q.n === 1 ? ' disabled' : ''}>←</button><button class="lx-btn" type="button" data-step="1"${q.n === s.requests.length ? ' disabled' : ''}>→</button></div></div>
-        <div class="lx-secondary" style="margin-bottom:var(--spacing-3)">“${esc(q.prompt)}” · request ${inTurn.indexOf(q) + 1} of ${inTurn.length} in this turn</div>
-        <div class="lx-req-head">
-          <div><div class="lx-kpi-label">Input</div><div class="lx-req-figure">${tok(q.input)}</div></div>
-          <div><div class="lx-kpi-label">Change</div><div class="lx-req-figure">${nc ? `<span class="lx-muted" title="Not comparable ${nc}">n/c</span>` : signed(q.delta)}</div></div>
-          <div><div class="lx-kpi-label">Linked results</div><div class="lx-req-figure">${linked ? `~${tok(linked)}` : '—'}</div></div>
-          <div><div class="lx-kpi-label">Previous output</div><div class="lx-req-figure">${previous ? tok(previous.output) : '—'}</div></div>
-          <div><div class="lx-kpi-label">Cached</div><div class="lx-req-figure">${tok(q.cached)}</div></div>
-        </div>
-        <table class="lx-table lx-static"><thead><tr><th>Linked result</th><th class="lx-right">Estimate</th><th>Route</th></tr></thead><tbody>
-          ${q.calls.length ? q.calls.map((c) => `<tr><td><span class="lx-share">${swatch(c.cat)}<span class="lx-mono" style="font-size:var(--text-xs);white-space:normal">${esc(c.target)}</span></span></td><td class="lx-num lx-right">${c.known ? `~${tok(c.value)}` : '<span class="lx-muted">—</span>'}</td><td class="lx-num lx-muted">${c.from ? `#${c.from} → #${q.n}` : `— → #${q.n}`}</td></tr>`).join('')
-            : '<tr><td colspan="3" class="lx-muted">No tool result is linked to this input.</td></tr>'}
-        </tbody></table>
-        ${q.issued ? `<div class="lx-footnote" style="font-size:var(--text-sm)"><span class="lx-muted">Calls issued by this request:</span> <span class="lx-mono" style="font-size:var(--text-xs)">${esc(q.issued)}</span></div>` : ''}
-        ${q.unattributed != null ? `<div class="lx-gap-note">${swatch('unattr')}<div><b>Unattributed ${signed(q.unattributed)}</b> — the reported rise minus linked estimates. It includes the previous assistant output, the prompt, and sources the journal cannot attribute.</div></div>` : ''}`;
-      body.querySelectorAll('[data-step]').forEach((b) => b.addEventListener('click', () => select(q.n + Number(b.dataset.step))));
-    }
-
-    function renderRises() {
-      const { s } = state;
-      const t = body.querySelector('[data-role="rises"]');
-      t.innerHTML = `<thead><tr><th>Request</th><th>Prompt</th><th class="lx-right">Change</th><th>Largest result</th></tr></thead><tbody>${s.rises.length ? s.rises.map((q) => {
-        const big = [...q.calls].sort((a, b) => b.value - a.value)[0];
-        return `<tr data-n="${q.n}"${q.n === state.req ? ' class="lx-hot"' : ''}><td class="lx-num">#${q.n}</td><td><div class="lx-name" style="max-width:200px">${esc(q.prompt)}</div></td><td class="lx-num lx-right">${signed(q.delta)}</td><td>${big && big.value ? `<span class="lx-share">${swatch(big.cat)}${esc(big.tool)} <span class="lx-num lx-muted">~${tok(big.value)}</span></span>` : '<span class="lx-muted">no linked result</span>'}</td></tr>`;
-      }).join('') : '<tr><td colspan="4" class="lx-muted">No comparable rise in this session.</td></tr>'}</tbody>`;
-      t.querySelectorAll('tr[data-n]').forEach((tr) => tr.addEventListener('click', () => select(Number(tr.dataset.n))));
-    }
-
-    document.addEventListener('keydown', (e) => {
-      if (!state || e.target.closest?.('input')) return;
-      if (e.key === 'Escape' && state.zoom.parent) { state.zoom = state.zoom.parent; renderTree(); }
-      if (e.key === 'ArrowRight' && state.req < state.s.requests.length) select(state.req + 1);
-      if (e.key === 'ArrowLeft' && state.req > 1) select(state.req - 1);
-    });
-    window.addEventListener('resize', () => state && renderSelection());
-    load();
-  }
-
-  const nodeLabel = (n) => (n.kind === 'turn' ? (n.turn ? `Turn ${n.turn} · ${n.name}` : n.name) : n.kind === 'request' ? `Request ${n.name}` : n.detail || n.name);
-
-  function growth(host, s, selected, onSelect) {
-    const W = host.clientWidth || 880;
-    const H = 280;
-    const m = { l: 52, r: 16, t: 24, b: 28 };
-    const reqs = s.requests;
-    const N = Math.max(2, reqs.length);
-    const yMax = niceCeil(Math.max(s.peak.input, s.peak.input > 100000 ? THRESHOLD : 0) * 1.08);
-    const x = (i) => m.l + (reqs.length === 1 ? 0 : (i / (N - 1)) * (W - m.l - m.r));
-    const y = (v) => m.t + (1 - v / yMax) * (H - m.t - m.b);
-    const grid = [0, 0.25, 0.5, 0.75, 1].map((f) => f * yMax).map((v) => `<line class="lx-grid-line" x1="${m.l}" x2="${W - m.r}" y1="${y(v)}" y2="${y(v)}"/><text x="${m.l - 8}" y="${y(v) + 4}" text-anchor="end">${tok(v)}</text>`).join('');
-    const line = reqs.map((q, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)} ${y(q.input).toFixed(1)}`).join(' ');
-    const area = `${line} L${x(reqs.length - 1).toFixed(1)} ${y(0)} L${x(0).toFixed(1)} ${y(0)} Z`;
-    const every = Math.max(1, Math.ceil(reqs.length / 10));
-    const xTicks = [];
-    for (let i = 0; i < reqs.length; i += every) xTicks.push(`<text x="${x(i)}" y="${H - 8}" text-anchor="middle">#${reqs[i].n}</text>`);
-    const comps = s.compactions.map((c) => { const cx = (x(c.after - 1) + x(c.after)) / 2; return `<line class="lx-compaction" x1="${cx}" x2="${cx}" y1="${m.t - 8}" y2="${y(0)}"/>`; }).join('')
-      + (s.compactions.length ? `<text x="${(x(s.compactions[0].after - 1) + x(s.compactions[0].after)) / 2 + 4}" y="${m.t - 10}" class="lx-annot">compacted${s.compactions.length > 1 ? ` ×${s.compactions.length}` : ''}</text>` : '');
-    const pi = s.peak.n - 1;
-    const peakLabelRight = x(pi) < W * 0.7;
-    const rise = s.rise;
-    const sel = selected - 1;
-    const threshold = yMax >= THRESHOLD ? `<line class="lx-threshold" x1="${m.l}" x2="${W - m.r}" y1="${y(THRESHOLD)}" y2="${y(THRESHOLD)}"/>` : '';
-    host.innerHTML = `<svg class="lx-chart" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Input per request">
-      ${grid}<line class="lx-axis-line" x1="${m.l}" x2="${W - m.r}" y1="${y(0)}" y2="${y(0)}"/>
-      ${threshold}${comps}
-      <path d="${area}" style="fill:var(--colors-chart-area)"/>
-      <path d="${line}" style="fill:none;stroke:var(--colors-series1);stroke-width:2;stroke-linejoin:round"/>
-      ${rise ? `<circle cx="${x(rise.n - 1)}" cy="${y(rise.input)}" r="6" style="fill:var(--colors-surface);stroke:var(--colors-ink-secondary);stroke-width:2"/><text x="${x(rise.n - 1)}" y="${y(rise.input) - 12}" text-anchor="${x(rise.n - 1) < m.l + 40 ? 'start' : x(rise.n - 1) > W - m.r - 40 ? 'end' : 'middle'}" class="lx-annot">rise ${signed(rise.delta)}</text>` : ''}
-      <circle cx="${x(pi)}" cy="${y(s.peak.input)}" r="5" style="fill:var(--colors-series1);stroke:var(--colors-surface);stroke-width:2"/>
-      <text x="${x(pi) + (peakLabelRight ? 10 : -10)}" y="${y(s.peak.input) - 8}" text-anchor="${peakLabelRight ? 'start' : 'end'}" class="lx-annot">peak ${tok(s.peak.input)} · #${s.peak.n}</text>
-      <line class="lx-selected-line" x1="${x(sel)}" x2="${x(sel)}" y1="${m.t}" y2="${y(0)}"/>
-      <circle cx="${x(sel)}" cy="${y(reqs[sel].input)}" r="5" style="fill:var(--colors-accent);stroke:var(--colors-surface);stroke-width:2"/>
-      <line class="lx-crosshair" data-role="cross" x1="0" x2="0" y1="${m.t}" y2="${y(0)}" style="display:none"/>
-      ${xTicks.join('')}
-      <rect class="lx-hit" x="${m.l}" y="${m.t}" width="${W - m.l - m.r}" height="${y(0) - m.t}"/>
-    </svg>`;
-    const svg = host.querySelector('svg');
-    const cross = svg.querySelector('[data-role="cross"]');
-    const at = (ev) => {
-      const box = svg.getBoundingClientRect();
-      const px = ((ev.clientX - box.left) / box.width) * W;
-      return Math.max(0, Math.min(reqs.length - 1, Math.round(((px - m.l) / (W - m.l - m.r)) * (N - 1))));
-    };
-    const hit = svg.querySelector('.lx-hit');
-    hit.addEventListener('mousemove', (ev) => {
-      const i = at(ev);
-      const q = reqs[i];
-      cross.setAttribute('x1', x(i)); cross.setAttribute('x2', x(i)); cross.style.display = '';
-      const linked = sum(q.calls, (c) => c.value);
-      tooltip(`<b>Request #${q.n}</b><div class="lx-tt-muted">${esc(clip(q.prompt, 48))}</div>${ttRow('input', tok(q.input))}${ttRow('change', q.segmentStart ? 'after compaction' : signed(q.delta))}${ttRow('linked results', linked ? `~${tok(linked)} · ${q.calls.length}` : '—')}${ttRow('time', clock(q.at))}`, ev);
-    });
-    hit.addEventListener('mouseleave', () => { cross.style.display = 'none'; tooltip(null); });
-    hit.addEventListener('click', (ev) => onSelect(reqs[at(ev)].n));
-  }
-
-  function icicle(host, state, on) {
-    const W = host.clientWidth || 1360;
-    const rowH = 32;
-    const cells = [];
-    const lay = (node, x0, x1, depth) => {
-      if (x1 - x0 < 0.6) return;
-      cells.push({ node, x0, x1, depth });
-      if (!node.children) return;
-      let x = x0;
-      const k = (x1 - x0) / node.value;
-      for (const c of node.children) { const w = c.value * k; lay(c, x, x + w, depth + 1); x += w; }
-    };
-    lay(state.zoom, 0, W, 0);
-    const depth = Math.max(...cells.map((c) => c.depth)) + 1;
-    const H = depth * rowH;
-    const hid = 'hatch-tree';
-    const fill = (n) => (n.cat ? catFill(n.cat, hid) : n.kind === 'request' ? 'var(--colors-structure2)' : 'var(--colors-structure1)');
-    const html = cells.map((c, i) => {
-      const n = c.node;
-      const w = c.x1 - c.x0;
-      const chars = Math.floor((w - 12) / 6.4);
-      const est = n.estimated ? '~' : '';
-      const text = chars >= 4 ? clip(`${nodeLabel(n)}  ${est}${tok(n.value)}`, chars) : '';
-      const onSeries = n.cat && n.cat !== 'unattr';
-      const cls = n.req && n.req === state.req && n.kind !== 'turn' ? 'lx-node-selected' : '';
-      return `<g data-i="${i}" class="${cls}"><rect x="${c.x0.toFixed(1)}" y="${c.depth * rowH}" width="${w.toFixed(1)}" height="${rowH - 2}" rx="3" style="fill:${fill(n)}"/>${text ? `<text x="${(c.x0 + 6).toFixed(1)}" y="${c.depth * rowH + 19}" class="${onSeries ? 'lx-on-series' : 'lx-on-structure'}">${esc(text)}</text>` : ''}</g>`;
-    });
-    host.innerHTML = `<svg class="lx-icicle" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Call tree">${hatchDefs(hid)}${html.join('')}</svg>`;
-    let top = state.zoom;
-    while (top.parent) top = top.parent;
-    host.querySelectorAll('g[data-i]').forEach((g) => {
-      const { node: n } = cells[Number(g.dataset.i)];
-      g.addEventListener('mousemove', (ev) => {
-        const est = n.estimated ? '~' : '';
-        tooltip(`<b>${esc(nodeLabel(n))}</b>${n.cat ? `<div class="lx-tt-muted">${n.cat === 'startup' ? 'Start of segment' : CATS[n.cat].label}</div>` : ''}${ttRow('tokens', est + tok(n.value))}${n.parent ? ttRow('of parent', pct(n.value / n.parent.value)) : ''}${ttRow('of scope', pct(n.value / state.zoom.value))}${ttRow('of session', pct(n.value / top.value))}${n.req ? ttRow('request', `#${n.req}`) : ''}${n.children ? '<div class="lx-tt-muted" style="margin-top:4px">Click to zoom</div>' : ''}`, ev);
-      });
-      g.addEventListener('mouseleave', () => tooltip(null));
-      g.addEventListener('click', () => { tooltip(null); if (n.children && n !== state.zoom) on.zoom(n); else if (n.req) on.select(n.req); });
-    });
-  }
-
-  function byTool(host, scope) {
-    const sums = new Map();
-    const walk = (n) => {
-      if (n.children) { n.children.forEach(walk); return; }
-      if (n.cat !== 'tools' && n.cat !== 'attach') return;
-      const t = sums.get(n.name) || { name: n.name, cat: n.cat, value: 0, calls: 0 };
-      t.value += n.value; t.calls += 1; sums.set(n.name, t);
-    };
-    walk(scope);
-    const rows = [...sums.values()].sort((a, b) => b.value - a.value);
-    const max = rows[0]?.value || 1;
-    const total = sum(rows, (r) => r.value);
-    host.innerHTML = rows.length ? `<div class="lx-tools">${rows.map((r) => `<div class="lx-tool-row">
-        <span class="lx-share">${swatch(r.cat)}<b style="font-weight:var(--weight-medium)">${esc(r.name)}</b><span class="lx-muted">${r.calls} ${r.calls === 1 ? 'result' : 'results'}</span></span>
-        <span class="lx-bar"><span style="width:${(r.value / max) * 100}%;background:${CATS[r.cat].fill}"></span></span>
-        <span class="lx-num lx-right">~${tok(r.value)}</span><span class="lx-num lx-right lx-muted">${pct(r.value / total)}</span></div>`).join('')}</div>`
-      : '<div class="lx-empty">No tool results in this scope</div>';
-  }
-
   // ---------------------------------------------------------------- session page v2
   // Iterations, a stepped input chart, a /context-style panel and the
   // iteration tree. Board-only until the API serves the version 2 payload.
@@ -745,16 +345,18 @@
     call: { label: 'Tool calls', fill: 'var(--colors-series5)', note: 'Estimated call arguments' },
     thinking: { label: 'Thinking', fill: 'var(--colors-series6)', note: 'Sized only where the journal keeps the text' },
     assistant: { label: 'Assistant text', fill: 'var(--colors-series7)', note: 'Estimated visible assistant text' },
+    summary: { label: 'Compaction summary', fill: 'var(--colors-structure2)', note: 'Estimated text of the summary that replaced earlier context' },
     unattr: { label: 'Unattributed', fill: 'hatch', note: 'Reported input not covered by the estimates: hidden context, summaries, unsized blocks and estimation error' },
     free: { label: 'Free space', fill: 'free', note: 'Window minus reported input; reserves are not split out' },
   };
-  const CTX_ORDER = ['startup', 'result', 'prompt', 'attachment', 'call', 'thinking', 'assistant'];
+  const CTX_ORDER = ['startup', 'result', 'prompt', 'attachment', 'call', 'thinking', 'assistant', 'summary'];
   const ctxSwatch = (cat) => (CTX[cat].fill === 'hatch' ? swatch('unattr')
     : CTX[cat].fill === 'free' ? '<span class="lx-swatch lx-cell-free"></span>'
       : `<span class="lx-swatch" style="background:${CTX[cat].fill}"></span>`);
 
   function hydrateV2(d) {
     const turnPrompt = (t) => (t > 0 && d.turns[t - 1] ? d.turns[t - 1].prompt : 'Before the first recorded prompt');
+    if (!d.startup.groups.length) d.startup.groups = [{ group: 'First request', items: [{ name: 'Startup context and the first prompt', tokens: d.requests[0].input }] }];
     const startupTotal = sum(d.startup.groups, (g) => sum(g.items, (x) => x.tokens));
     const byRequest = new Map();
     for (const m of d.messages) {
@@ -806,7 +408,7 @@
     async function load() {
       status(root, 'Reading the journal…');
       try {
-        const raw = window.LensFixture?.sessionV2 ? window.LensFixture.sessionV2(id) : await fetchJson(`/api/session?${new URLSearchParams({ id, version: 2 })}`);
+        const raw = await source.session(id);
         const s = hydrateV2(raw);
         NOW = s.now || Date.now();
         const req = state && s.requests[state.req - 1] ? state.req : s.peak.n;
@@ -825,7 +427,7 @@
     function render() {
       const { s } = state;
       root.querySelector('[data-role="crumb"]').textContent = s.name;
-      const cap = s.capacity?.tokens;
+      const cap = s.peak.window ?? s.capacity?.tokens;
       const stackable = s.membership === 'snapshot';
       body.innerHTML = `<div class="lx-header"><div>
           <h1>${esc(s.name)}</h1>
@@ -842,7 +444,7 @@
           ${kpi('Peak input', tok(s.peak.input), `request #${s.peak.n}${s.peak.window ? ` · ${pct(s.peak.input / s.peak.window)} of window` : ''}`)}
           ${kpi('Iterations', s.iterations.length, `${s.requests.length} requests`)}
           ${kpi('Compactions', s.compactions.length, s.compactions.length ? `after #${s.compactions.join(', #')}` : 'none observed')}
-          ${kpi('Window', cap ? tok(cap) : '—', cap ? (s.capacity.source === 'journal' ? 'recorded in the journal' : 'reference from a startup baseline') : 'not recorded')}
+          ${kpi('Window', cap ? tok(cap) : '—', cap ? (s.peak.windowSource === 'journal' ? 'recorded in the journal' : 'reference from a startup baseline') : 'not recorded')}
           ${kpi('Journal span', duration(s.span), s.recorded ? 'timing recorded by Lens' : 'first to last activity')}
         </section>
         <div class="lx-card"><div class="lx-card-head"><h2>Context by request</h2><span class="lx-sub">Shaded bands are iterations: one user message and everything until the next</span>
@@ -1100,5 +702,5 @@
     hit.addEventListener('click', (ev) => onSelect(reqs[at(ev)].n));
   }
 
-  window.Lens = { sessions: sessionsPage, session: sessionPage, sessionV2: sessionPageV2 };
+  window.Lens = { sessions: sessionsPage, session: sessionPageV2 };
 })();

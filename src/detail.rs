@@ -46,6 +46,9 @@ pub struct Output {
 pub struct ToolCall {
     pub tool: Tool,
     pub result: ResultState,
+    /// Estimated visible text of the linked result, when measured.
+    pub estimate: Option<i64>,
+    pub attachments: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,6 +284,8 @@ impl Collector<'_> {
             calls.push(ToolCall {
                 tool: tool.clone(),
                 result: ResultState::Unobserved,
+                estimate: None,
+                attachments: false,
             });
             Some((issuer, slot))
         } else {
@@ -323,10 +328,13 @@ impl Collector<'_> {
         }
         let estimate = (measure.complete() || measure.tokens > 0).then_some(measure.tokens);
         if let Some((issuer, slot)) = call.location {
-            self.data.calls_by_request[issuer][slot].result = ResultState::Linked {
+            let call = &mut self.data.calls_by_request[issuer][slot];
+            call.result = ResultState::Linked {
                 request,
                 missing_text: estimate.is_none() && measure.missing_text,
             };
+            call.estimate = estimate;
+            call.attachments = !measure.attachments.is_empty();
         }
         self.data.by_request[request].push(Output {
             tool: call.tool.clone(),
