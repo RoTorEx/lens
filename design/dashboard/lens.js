@@ -19,8 +19,8 @@
   const CAT_ORDER = ['startup', 'tools', 'conv', 'attach', 'unattr'];
   const ESTIMATED = new Set(['tools', 'attach']);
   const CLIENTS = {
-    claude: { label: 'Claude Code', fill: 'var(--colors-series1)' },
-    codex: { label: 'Codex', fill: 'var(--colors-series2)' },
+    claude: { label: 'Claude Code', fill: 'var(--colors-series2)' },
+    codex: { label: 'Codex', fill: 'var(--colors-series1)' },
   };
 
   // ---------------------------------------------------------------- data
