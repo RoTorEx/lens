@@ -137,10 +137,13 @@ The [roadmap](ROADMAP.md) tracks the stage outcomes and acceptance checks.
   journal. Context uses the existing index and persists no new raw content.
 - Actions shows results linked by journal order and calls issued by the
   selected request. The call's result status can be linked, recorded without
-  a link, or unobserved. An estimate may be unavailable for a linked result.
+  a link, or unobserved. Recognized attachments carry the observed media type
+  and tool label. Attachment payloads have no text-token estimate.
 - Request evidence explains a selected pair inside one model and compaction
   segment. For Claude Code it joins exact request references to saved
   snapshots, compares message identities and estimates visible changes.
+  It counts added and removed attachments and thinking blocks independently
+  of the token estimates. The request total is a provider counter.
   For Codex it estimates typed input entries between the two usage samples.
   Exact membership of those Codex entries in the selected request is
   unavailable. Unknown snapshots, missing message records and opaque blocks

@@ -54,16 +54,17 @@ no visible prompt remain selectable.
 A snapshot puts the reported input and its change above the actions and
 metadata. Actions distinguishes results linked to the selected input from
 calls issued by the selected request. Its size estimates count visible journal
-text. Entries with missing text or an unavailable result link show their
-recorded status. Select a compaction to compare the nearest recorded inputs
-in the segments on either side.
+text. For linked images and documents, Actions identifies the attachment type
+next to the tool and file name when recorded. Select a compaction to compare
+the nearest recorded inputs in the segments on either side.
 
 Request evidence compares a usage sample with the preceding sample in the same
 model and context segment. Claude Code can save both request snapshots. Lens
 checks their recorded system and tool definitions and estimates the visible
-text and arguments in added or removed messages. A missing message or opaque
-block is flagged. Remaining change is the reported input change minus the net
-visible estimates. It includes content the journal omits and estimation error.
+text and arguments in added or removed messages. It counts attachments and
+thinking blocks separately when present in the snapshots. Remaining change is
+the reported input change minus the net visible estimates. It includes content
+without a per-block token count, request framing and estimation error.
 Codex can label incoming journal entries such as workspace instructions,
 harness context and user input. Lens estimates those typed entries in journal
 order. Exact request membership and removals are unavailable from these entries.
