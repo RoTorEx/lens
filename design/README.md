@@ -14,6 +14,7 @@ missing or misleading before adding views.
 | Verified | Design bootstrap | Frameground board in `dashboard/`, tokens in DESIGN.md with light and dark themes, `make design` and `make check-design`. |
 | Verified | Sessions → Session proposal | Accepted by the operator on 28 November 2026. |
 | Done | `lens watch` serves the dashboard | Loopback server with embedded board components and live index data. Checked on 658 real sessions from seven days and a 777-request session; an integration test covers pages, API, Host check and redaction. Daily operator use is still due. |
+| Done | Data integrity | Claude requests rebuilt from snapshots, images and thinking sized, estimates calibrated, Codex reasoning and replacement history counted. Median unexplained share of peak input 38% → 5% on 30 real sessions, reviewed with a Codex adviser. |
 | Done | Session iterations | Served by `lens watch`: iteration bands, compaction resets, a /context-style panel and the iteration tree, from API version 2. Checked on a real 777-request Claude session and a 3614-request Codex session. Open questions are in [TASK.md](../TASK.md). |
 | Planned | States pass | Very long sessions in the call tree, Codex sessions with many automated reviews, model switches, sessions without prompts. |
 | Planned | Further views | Decide which of Time (approvals, slow tools, hooks), Baselines and Weekly review move from the terminal viewer. |

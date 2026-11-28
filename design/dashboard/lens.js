@@ -31,10 +31,11 @@
     return body;
   };
   const source = window.LensFixture
-    ? { sessions: async (q) => window.LensFixture.sessions(q), session: async (id) => window.LensFixture.session(id) }
+    ? { sessions: async (q) => window.LensFixture.sessions(q), session: async (id) => window.LensFixture.session(id), context: async (id, n) => window.LensFixture.context(id, n) }
     : {
       sessions: (q) => fetchJson(`/api/sessions?${new URLSearchParams({ period: q.period, client: q.client })}`),
       session: (id) => fetchJson(`/api/session?${new URLSearchParams({ id })}`),
+      context: (id, n) => fetchJson(`/api/context?${new URLSearchParams({ id, n })}`),
     };
 
   const sum = (list, f) => list.reduce((t, x) => t + f(x), 0);
@@ -334,52 +335,49 @@
     });
   }
 
-  // ---------------------------------------------------------------- session page v2
+  // ---------------------------------------------------------------- session page
   // Iterations, a stepped input chart, a /context-style panel and the
-  // iteration tree. Board-only until the API serves the version 2 payload.
+  // iteration tree.
   const CTX = {
-    startup: { label: 'Startup', fill: 'var(--colors-series1)', note: 'System prompt, tools, MCP, memory files and skills' },
+    startup: { label: 'Startup', fill: 'var(--colors-series1)', note: 'System prompt and tool definitions' },
+    system: { label: 'System reminders', fill: 'var(--colors-ink-muted)', note: 'Memory files, skill lists, hook output and other injected system text' },
     result: { label: 'Tool results', fill: 'var(--colors-series2)', note: 'Estimated visible text of tool results' },
-    prompt: { label: 'User prompts', fill: 'var(--colors-series3)', note: 'Estimated text of user messages' },
-    attachment: { label: 'Attachments', fill: 'var(--colors-series4)', note: 'Images and documents; size unavailable' },
-    call: { label: 'Tool calls', fill: 'var(--colors-series5)', note: 'Estimated call arguments' },
-    thinking: { label: 'Thinking', fill: 'var(--colors-series6)', note: 'Sized only where the journal keeps the text' },
-    assistant: { label: 'Assistant text', fill: 'var(--colors-series7)', note: 'Estimated visible assistant text' },
-    summary: { label: 'Compaction summary', fill: 'var(--colors-structure2)', note: 'Estimated text of the summary that replaced earlier context' },
-    unattr: { label: 'Unattributed', fill: 'hatch', note: 'Reported input not covered by the estimates: hidden context, summaries, unsized blocks and estimation error' },
+    prompt: { label: 'User prompts', fill: 'var(--colors-series3)', note: 'Text of user messages' },
+    attachment: { label: 'Attachments', fill: 'var(--colors-series4)', note: 'Images estimated from their pixel size; documents unsized' },
+    call: { label: 'Call arguments', fill: 'var(--colors-series5)', note: 'Arguments the model sent with its tool calls' },
+    thinking: { label: 'Thinking', fill: 'var(--colors-series6)', note: 'Visible thinking text, or the provider count when the text is hidden' },
+    assistant: { label: 'Assistant text', fill: 'var(--colors-series7)', note: 'Visible assistant text' },
+    summary: { label: 'Compaction summary', fill: 'var(--colors-structure2)', note: 'The summary and kept messages that replaced earlier context' },
+    unattr: { label: 'Unattributed', fill: 'hatch', note: 'Reported input that the estimates do not cover' },
     free: { label: 'Free space', fill: 'free', note: 'Window minus reported input; reserves are not split out' },
   };
-  const CTX_ORDER = ['startup', 'result', 'prompt', 'attachment', 'call', 'thinking', 'assistant', 'summary'];
+  const CTX_ORDER = ['startup', 'system', 'result', 'prompt', 'attachment', 'call', 'thinking', 'assistant', 'summary'];
   const ctxSwatch = (cat) => (CTX[cat].fill === 'hatch' ? swatch('unattr')
     : CTX[cat].fill === 'free' ? '<span class="lx-swatch lx-cell-free"></span>'
       : `<span class="lx-swatch" style="background:${CTX[cat].fill}"></span>`);
 
   function hydrateV2(d) {
     const turnPrompt = (t) => (t > 0 && d.turns[t - 1] ? d.turns[t - 1].prompt : 'Before the first recorded prompt');
-    if (!d.startup.groups.length) d.startup.groups = [{ group: 'First request', items: [{ name: 'Startup context and the first prompt', tokens: d.requests[0].input }] }];
-    const startupTotal = sum(d.startup.groups, (g) => sum(g.items, (x) => x.tokens));
-    const byRequest = new Map();
-    for (const m of d.messages) {
-      if (!byRequest.has(m.n)) byRequest.set(m.n, []);
-      byRequest.get(m.n).push(m);
-    }
-    let sums = null;
+    const groupsTotal = (groups) => sum(groups || [], (g) => sum(g.items, (x) => x.tokens));
+    const fallback = d.startup.groups.length ? groupsTotal(d.startup.groups) : null;
+    // Without a shape or estimate, the first request minus its messages stands
+    // for the startup; later segments leave it to the unattributed rest.
+    const firstStartup = d.requests[0].input - sum(Object.values(d.requests[0].ctx.tokens), (v) => v);
     let seg = 1;
     const reqs = d.requests.map((q) => {
-      if (!sums || q.segmentStart) { sums = Object.fromEntries(CTX_ORDER.map((c) => [c, 0])); sums.unsized = 0; sums.opaque = 0; seg = q.n; }
-      for (const m of byRequest.get(q.n) || []) {
-        if (m.kind === 'summary') sums.opaque += 1;
-        else if (m.tokens == null) sums.unsized += 1;
-        else sums[m.kind] += m.tokens;
-      }
-      const comp = { ...sums, startup: startupTotal };
-      const known = sum(CTX_ORDER, (c) => comp[c]);
+      if (q.segmentStart) seg = q.n;
+      const c = q.ctx;
+      const startup = c.startup ?? fallback ?? (seg === 1 ? firstStartup : 0);
+      const comp = { ...c.tokens, startup: Math.max(0, startup) };
+      const known = sum(CTX_ORDER, (k) => comp[k] || 0);
       const window = q.window ?? d.capacity?.tokens ?? null;
       return {
-        ...q, prompt: turnPrompt(q.turn), seg, comp, remainder: q.input - known, window,
-        windowSource: q.window ? 'journal' : d.capacity?.source || null,
+        ...q, prompt: turnPrompt(q.turn), seg, comp, known, unsized: c.unsized || {}, missing: c.missing || 0, exact: c.exact,
+        remainder: q.input - known, window, windowSource: q.window ? 'journal' : d.capacity?.source || null,
       };
     });
+    const first = reqs[0];
+    const inherited = first.remainder > Math.max(20000, first.input * 0.5);
     const peak = reqs.reduce((a, b) => (b.input > a.input ? b : a));
     const iterations = [];
     for (const q of reqs) {
@@ -392,9 +390,9 @@
       it.last = it.requests[it.requests.length - 1];
       it.peak = Math.max(...it.requests.map((q) => q.input));
       const before = reqs[it.first.n - 2];
-      it.growth = it.requests.some((q) => q.segmentStart) || !before ? null : it.last.input - before.input;
+      it.growth = it.requests.some((q) => q.segmentStart || q.modelChanged) || !before ? null : it.last.input - before.input;
     }
-    return { ...d, requests: reqs, peak, iterations, startupTotal, byRequest };
+    return { ...d, requests: reqs, peak, iterations, inherited, shapes: d.shapes || [] };
   }
 
   function sessionPageV2(root) {
@@ -413,7 +411,7 @@
         NOW = s.now || Date.now();
         const req = state && s.requests[state.req - 1] ? state.req : s.peak.n;
         const it = s.requests[req - 1].turn;
-        state = { s, req, mode: state?.mode || 'input', open: new Set([it]), openReq: new Set([req]), expanded: new Set(['result']) };
+        state = { s, req, mode: state?.mode || 'input', open: new Set([it]), openReq: new Set([req]), expanded: state?.expanded || new Set(['result']), items: new Map() };
         status(root, `Journal read · ${clock(NOW)}`);
         document.title = `Lens · ${s.name}`;
         render();
@@ -449,7 +447,7 @@
         </section>
         <div class="lx-card"><div class="lx-card-head"><h2>Context by request</h2><span class="lx-sub">Shaded bands are iterations: one user message and everything until the next</span>
           <div class="lx-card-head-end"><div class="lx-legend" data-role="chart-legend"></div>
-          <div class="lx-seg" data-role="mode"><button type="button" data-value="input">Input</button><button type="button" data-value="stack"${stackable ? '' : ' disabled title="Codex does not record which items a request contained"'}>Composition</button></div></div></div>
+          <div class="lx-seg" data-role="mode"><button type="button" data-value="input">Input</button><button type="button" data-value="stack"${stackable ? '' : ' disabled title="This journal does not record which items each request contained"'}>Composition</button></div></div></div>
           <div data-role="chart"></div></div>
         <section class="lx-grid">
           <div class="lx-card lx-span-7"><div class="lx-card-head"><h2>Iterations</h2><span class="lx-sub">Requests in order, with the tools each one called</span>
@@ -489,60 +487,93 @@
       stepChart(body.querySelector('[data-role="chart"]'), s, state.req, stack, select);
     }
 
+    function fetchItems(n) {
+      if (state.items.has(n)) return;
+      state.items.set(n, null);
+      source.context(state.s.id, n).then((r) => {
+        state.items.set(n, r.items);
+        if (state.req === n) renderPanel();
+      }).catch(() => state.items.delete(n));
+    }
+
     function renderPanel() {
       const { s } = state;
       const q = s.requests[state.req - 1];
       const window = q.window;
       const denominator = window || q.input;
-      const parts = [...CTX_ORDER.map((c) => ({ cat: c, value: q.comp[c] })), { cat: 'unattr', value: Math.max(0, q.remainder) }];
+      // When the estimates exceed the reported input, the grid shows their
+      // proportions within the reported input; the list keeps the estimates.
+      const fit = q.known > q.input ? q.input / q.known : 1;
+      const inherited = s.inherited && q.seg === 1;
+      const unattrLabel = inherited ? 'Resumed or forked history' : CTX.unattr.label;
+      const parts = [...CTX_ORDER.map((c) => ({ cat: c, value: q.comp[c] || 0 })), { cat: 'unattr', value: Math.max(0, q.remainder) }];
       if (window) parts.push({ cat: 'free', value: Math.max(0, window - q.input) });
-      const cells = allocate(parts, denominator, 100);
-      const items = (cat) => {
-        if (cat === 'startup') return s.startup.groups.map((g) => ({ label: g.group, value: sum(g.items, (x) => x.tokens), children: g.items.map((x) => ({ label: x.name, value: x.tokens })) }));
-        const list = [];
-        for (let n = q.seg; n <= q.n; n++) for (const m of s.byRequest.get(n) || []) if (m.kind === cat) list.push(m);
-        if (cat === 'result' || cat === 'call') {
-          const byTool = new Map();
-          for (const m of list) {
-            const t = byTool.get(m.tool) || { label: m.tool, value: 0, children: new Map() };
-            t.value += m.tokens || 0;
-            const c = t.children.get(m.label) || { label: m.label, value: 0, count: 0 };
-            c.value += m.tokens || 0; c.count += 1; t.children.set(m.label, c);
-            byTool.set(m.tool, t);
-          }
-          return [...byTool.values()].sort((a, b) => b.value - a.value).slice(0, 6).map((t) => ({ ...t, children: [...t.children.values()].sort((a, b) => b.value - a.value).slice(0, 4).map((c) => ({ ...c, label: c.count > 1 ? `${c.label} ×${c.count}` : c.label })) }));
+      const cells = allocate(parts.map((p) => (p.cat === 'free' || p.cat === 'unattr' ? p : { ...p, value: p.value * fit })), denominator, 100);
+      const loaded = state.items.get(q.n);
+      if (loaded === undefined && state.expanded.size) fetchItems(q.n);
+      const startupGroups = q.ctx.shape != null && s.shapes[q.ctx.shape] ? s.shapes[q.ctx.shape] : s.startup.groups;
+      const grouped = (cat) => {
+        if (cat === 'startup') {
+          if (!startupGroups.length) return [{ label: q.seg === 1 ? 'First request input' : 'Startup', value: q.comp.startup }];
+          return startupGroups.map((g) => ({ label: g.group, value: sum(g.items, (x) => x.tokens), children: [...g.items].sort((a, b) => b.tokens - a.tokens).slice(0, 8).map((x) => ({ label: x.name, value: x.tokens })) }));
         }
-        if (cat === 'prompt') return list.map((m) => ({ label: m.label, value: m.tokens }));
-        return [];
+        if (!loaded) return loaded === null ? [{ label: 'Loading…', value: null }] : [];
+        const list = loaded.filter((m) => m.kind === cat);
+        const byKey = (m) => (['result', 'call', 'attachment'].includes(cat) ? (m.tool || 'tool') : m.label);
+        const top = new Map();
+        for (const m of list) {
+          const t = top.get(byKey(m)) || { label: byKey(m), value: 0, count: 0, children: new Map() };
+          t.value += m.tokens || 0; t.count += 1;
+          const c = t.children.get(m.label) || { label: m.label, value: 0, count: 0 };
+          c.value += m.tokens || 0; c.count += 1; t.children.set(m.label, c);
+          top.set(byKey(m), t);
+        }
+        const nested = ['result', 'call', 'attachment'].includes(cat);
+        return [...top.values()].sort((a, b) => b.value - a.value).slice(0, 8).map((t) => ({
+          label: t.count > 1 ? `${t.label} ×${t.count}` : t.label, value: t.value,
+          children: nested ? [...t.children.values()].sort((a, b) => b.value - a.value).slice(0, 4).map((c) => ({ label: c.count > 1 ? `${c.label} ×${c.count}` : c.label, value: c.value })) : [],
+        }));
       };
-      const unsizedThinking = (() => { let n = 0; let total = 0; for (let i = q.seg; i <= q.n; i++) for (const m of s.byRequest.get(i) || []) if (m.kind === 'thinking') { total += 1; if (m.tokens == null) n += 1; } return { n, total }; })();
-      const attachments = (() => { let n = 0; for (let i = q.seg; i <= q.n; i++) for (const m of s.byRequest.get(i) || []) if (m.kind === 'attachment') n += 1; return n; })();
-      const messagesKnown = sum(['result', 'prompt', 'call', 'thinking', 'assistant'], (c) => q.comp[c]);
-      const topTool = items('result')[0];
-      const rows = parts.filter((p) => p.value > 0 || (p.cat === 'attachment' && attachments) || (p.cat === 'thinking' && unsizedThinking.total)).map((p) => {
-        const sub = state.expanded.has(p.cat) ? items(p.cat) : [];
-        const expandable = ['startup', 'result', 'call', 'prompt'].includes(p.cat);
-        const est = ['result', 'prompt', 'call', 'thinking', 'assistant'].includes(p.cat) ? '~' : '';
-        const extra = p.cat === 'thinking' && unsizedThinking.n ? ` <span class="lx-muted">${unsizedThinking.n} of ${unsizedThinking.total} blocks unsized</span>`
-          : p.cat === 'attachment' ? ` <span class="lx-muted">${attachments} · size unavailable</span>` : '';
+      const unsizedNote = (cat) => {
+        const n = q.unsized[cat];
+        if (!n) return '';
+        return ` <span class="lx-muted">${n} unsized</span>`;
+      };
+      const rows = parts.filter((p) => p.value > 0 || q.unsized[p.cat]).map((p) => {
+        const expandable = p.cat !== 'unattr' && p.cat !== 'free';
+        const sub = expandable && state.expanded.has(p.cat) ? grouped(p.cat) : [];
+        const est = p.cat === 'unattr' || p.cat === 'free' ? '' : '~';
+        const name = p.cat === 'unattr' ? unattrLabel : CTX[p.cat].label;
         return `<div class="lx-ctx-row${expandable ? ' lx-expandable' : ''}" data-cat="${p.cat}" title="${esc(CTX[p.cat].note)}">
             <span class="lx-caret">${expandable ? (state.expanded.has(p.cat) ? '▾' : '▸') : ''}</span>
-            <span class="lx-cat">${ctxSwatch(p.cat)}${CTX[p.cat].label}${extra}</span>
+            <span class="lx-cat">${ctxSwatch(p.cat)}${esc(name)}${unsizedNote(p.cat)}</span>
             <span class="lx-num lx-right">${p.value ? est + tok(p.value) : '—'}</span>
             <span class="lx-num lx-right lx-muted">${p.value ? pct(p.value / denominator) : ''}</span></div>
-          ${sub.map((x) => `<div class="lx-ctx-row lx-ctx-sub"><span></span><span class="lx-ellipsis">${esc(x.label)}</span><span class="lx-num lx-right">${est}${tok(x.value)}</span><span></span></div>
+          ${sub.map((x) => `<div class="lx-ctx-row lx-ctx-sub"><span></span><span class="lx-ellipsis">${esc(x.label)}</span><span class="lx-num lx-right">${x.value == null ? '' : est + tok(x.value)}</span><span></span></div>
             ${(x.children || []).map((c) => `<div class="lx-ctx-row lx-ctx-sub2"><span></span><span class="lx-ellipsis lx-mono">${esc(c.label)}</span><span class="lx-num lx-right lx-muted">${est}${tok(c.value)}</span><span></span></div>`).join('')}`).join('')}`;
       }).join('');
+      const notes = [];
+      notes.push(q.exact
+        ? (q.missing ? 'Rebuilt from the journal’s request snapshot; some bodies are missing.' : 'Exact request contents from the journal’s request snapshot.')
+        : `Contents follow journal order${s.client === 'codex' ? '; Codex does not record each request’s exact items' : ''}.`);
+      if (s.calibration && Math.abs(s.calibration - 1) > 0.05) notes.push(`Text estimates are scaled ×${s.calibration.toFixed(2)} to match this session’s provider output counts.`);
+      if (q.comp.attachment) notes.push('Images are sized at one token per 28×28 px patch, long edge up to 2576 px; provider deltas confirmed this scale.');
+      if (q.missing) notes.push(`${q.missing} message ${q.missing === 1 ? 'body is' : 'bodies are'} referenced but not stored in the journal.`);
+      if (inherited) notes.push('The first request carried history that this journal does not contain, for example from a resumed or forked thread.');
+      if (q.remainder < 0) notes.push(`The estimates exceed the reported input by ${tok(-q.remainder)} (${pct(-q.remainder / q.input)}).`);
+      const results = loaded ? grouped('result') : [];
+      const messagesKnown = q.known - q.comp.startup;
+      const topTool = results[0];
       body.querySelector('[data-role="panel"]').innerHTML = `<div class="lx-card-head"><h2>Context at request #${q.n}</h2><span class="lx-sub">${esc(q.model || s.model || '')}</span></div>
         <div class="lx-ctx-top">
-          <div class="lx-cells" role="img" aria-label="Context window fill">${cells.map((c) => `<span class="lx-cell${c === 'free' ? ' lx-cell-free' : c === 'unattr' ? ' lx-cell-hatch' : ''}"${c !== 'free' && c !== 'unattr' ? ` style="background:${CTX[c].fill}"` : ''} title="${CTX[c].label}"></span>`).join('')}</div>
+          <div class="lx-cells" role="img" aria-label="Context window fill">${cells.map((c) => `<span class="lx-cell${c === 'free' ? ' lx-cell-free' : c === 'unattr' ? ' lx-cell-hatch' : ''}"${c !== 'free' && c !== 'unattr' ? ` style="background:${CTX[c].fill}"` : ''} title="${c === 'unattr' ? unattrLabel : CTX[c].label}"></span>`).join('')}</div>
           <div class="lx-ctx-summary"><div class="lx-req-figure">${tok(q.input)}${window ? `<span class="lx-muted"> / ${tok(window)}</span>` : ''}</div>
             <div class="lx-secondary">${window ? `${pct(q.input / window)} of the window${q.windowSource === 'baseline' ? ' (reference)' : ''}` : 'Share of reported input; window not recorded'}</div>
-            <div class="lx-muted" style="margin-top:var(--spacing-2)">${q.seg === 1 ? 'Since the session start' : `Since the compaction before #${q.seg}`}${s.membership === 'snapshot' ? '' : ' · Codex membership estimated from journal order'}</div></div>
+            <div class="lx-secondary">${q.known > q.input ? `Estimates exceed the input by ${pct((q.known - q.input) / q.input)}` : `Explained ${pct(q.known / q.input)}`} · ${q.seg === 1 ? 'since the session start' : `since the compaction before #${q.seg}`}</div></div>
         </div>
         <div class="lx-ctx-list">${rows}</div>
-        ${q.remainder < 0 ? `<div class="lx-gap-note">The estimates exceed the reported input by ${tok(-q.remainder)}.</div>` : ''}
-        ${topTool && messagesKnown ? `<div class="lx-gap-note">${ICON.warn}<div><b>${esc(topTool.label)} results are ~${pct(topTool.value / messagesKnown)} of estimated message tokens</b> (~${tok(topTool.value)} of ~${tok(messagesKnown)}${unsizedThinking.n ? `; ${unsizedThinking.n} thinking blocks unsized` : ''}). Open the largest results below the list or in the tree.</div></div>` : ''}`;
+        ${topTool && messagesKnown > 0 ? `<div class="lx-gap-note">${ICON.warn}<div><b>${esc(topTool.label)} results are ~${pct(topTool.value / messagesKnown)} of the estimated messages</b> (~${tok(topTool.value)} of ~${tok(messagesKnown)}).</div></div>` : ''}
+        <div class="lx-footnote">${notes.map(esc).join(' ')}</div>`;
       body.querySelectorAll('[data-role="panel"] .lx-expandable').forEach((row) => row.addEventListener('click', () => {
         const c = row.dataset.cat;
         if (state.expanded.has(c)) state.expanded.delete(c); else state.expanded.add(c);
@@ -569,14 +600,14 @@
           const cut = q.segmentStart ? `<div class="lx-cut"><span>compacted · ${tok(s.requests[q.n - 2].input)} → ${tok(q.input)}</span></div>` : '';
           const calls = ropen ? (q.issued.length ? q.issued.map((c, i) => `<div class="lx-call"><span class="lx-num lx-muted">${i + 1}</span>
               <span class="lx-cat">${ctxSwatch(c.attach ? 'attachment' : 'result')}<span class="lx-mono lx-ellipsis">${esc(c.description)}</span></span>
-              <span class="lx-num lx-right">${c.value == null ? '<span class="lx-muted">—</span>' : `~${tok(c.value)}`}</span>
+              <span class="lx-num lx-right">${c.value == null ? `<span class="lx-muted">${c.attach ? 'image' : '—'}</span>` : `~${tok(c.value)}`}</span>
               <span class="lx-num lx-muted">${c.to ? `→ #${c.to}` : c.state === 'unlinked' ? 'no link' : 'no result'}</span></div>`).join('')
             : '<div class="lx-call lx-muted"><span></span><span>No tool calls: the request answered with text</span></div>') : '';
           return `${cut}<div class="lx-rq${q.n === state.req ? ' lx-rq-sel' : ''}" data-req="${q.n}">
               <span class="lx-caret">${q.issued.length ? (ropen ? '▾' : '▸') : ''}</span>
               <span class="lx-num">#${q.n}</span><span class="lx-num lx-muted">${clock(q.at)}</span>
               <span class="lx-num">${tok(q.input)}</span>
-              <span class="lx-num lx-muted">${q.segmentStart ? 'reset' : signed(q.delta)}</span>
+              <span class="lx-num lx-muted">${q.segmentStart ? 'reset' : q.modelChanged ? '<span title="Model changed">n/c</span>' : signed(q.delta)}</span>
               <span class="lx-muted lx-ellipsis">${q.issued.length ? q.issued.map((c) => esc(c.tool)).join(' · ') : 'text'}</span>
               <span class="lx-num lx-muted lx-right">out ${tok(q.output)}</span></div>${calls}`;
         }).join('');
@@ -649,8 +680,10 @@
       for (const seg of segments) {
         let lower = () => 0;
         const layers = [...CTX_ORDER, 'unattr'];
+        const fit = (q) => (q.known > q.input ? q.input / q.known : 1);
         for (const cat of layers) {
-          const v = cat === 'unattr' ? (q) => Math.max(0, q.remainder) : (q) => q.comp[cat];
+          // Requests without an exact snapshot are drawn as unattributed input.
+          const v = cat === 'unattr' ? (q) => (q.exact ? Math.max(0, q.remainder) : q.input) : (q) => (q.exact ? (q.comp[cat] || 0) * fit(q) : 0);
           const lo = lower;
           const hi = (q) => lo(q) + v(q);
           const top = stepPath(seg, hi);
@@ -696,7 +729,7 @@
     hit.addEventListener('mousemove', (ev) => {
       const q = reqs[at(ev)];
       cross.setAttribute('x1', x(q.n - 1)); cross.setAttribute('x2', x(q.n - 1)); cross.style.display = '';
-      tooltip(`<b>Request #${q.n}</b> · iteration ${q.turn || '—'}<div class="lx-tt-muted">${esc(clip(q.prompt, 52))}</div>${ttRow('input', tok(q.input))}${q.window ? ttRow('window', `${pct(q.input / q.window)} of ${tok(q.window)}`) : ''}${ttRow('change', q.segmentStart ? 'after compaction' : signed(q.delta))}${ttRow('tool calls', q.issued.length ? q.issued.map((c) => c.tool).join(', ') : 'none')}${ttRow('time', clock(q.at))}`, ev);
+      tooltip(`<b>Request #${q.n}</b> · iteration ${q.turn || '—'}<div class="lx-tt-muted">${esc(clip(q.prompt, 52))}</div>${ttRow('input', tok(q.input))}${q.window ? ttRow('window', `${pct(q.input / q.window)} of ${tok(q.window)}`) : ''}${ttRow('change', q.segmentStart ? 'after compaction' : q.modelChanged ? 'after model change' : signed(q.delta))}${ttRow('tool calls', q.issued.length ? q.issued.map((c) => c.tool).join(', ') : 'none')}${ttRow('time', clock(q.at))}`, ev);
     });
     hit.addEventListener('mouseleave', () => { cross.style.display = 'none'; tooltip(null); });
     hit.addEventListener('click', (ev) => onSelect(reqs[at(ev)].n));

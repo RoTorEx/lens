@@ -112,6 +112,8 @@
     ],
   };
 
+  const KINDS = ['prompt', 'system', 'assistant', 'call', 'thinking', 'result', 'attachment', 'summary'];
+
   function buildV2(row) {
     const [id, name, project, client, model, ageMin, durMin, size] = row;
     const r = rng(hash(`${id}:v2`));
@@ -175,7 +177,29 @@
       }
     }
     requests.forEach((q, i) => { q.at = Math.round(created + ((i + 0.5) / requests.length) * (last - created)); });
+    // Per-request context sums and item ranges, as the API computes them.
+    const ranges = [];
+    let running = null;
+    let start = 0;
+    let cursor = 0;
+    for (const q of requests) {
+      if (!running || q.segmentStart) {
+        running = { tokens: Object.fromEntries(KINDS.map((k) => [k, 0])), unsized: {} };
+        start = messages.findIndex((m) => m.n >= q.n);
+        if (start < 0) start = messages.length;
+        cursor = start;
+      }
+      while (cursor < messages.length && messages[cursor].n <= q.n) {
+        const m = messages[cursor];
+        if (m.tokens == null) running.unsized[m.kind] = (running.unsized[m.kind] || 0) + 1;
+        else running.tokens[m.kind] += m.tokens;
+        cursor += 1;
+      }
+      q.ctx = { tokens: { ...running.tokens }, unsized: { ...running.unsized }, missing: 0, exact: client === 'claude', startup: null };
+      ranges.push([start, cursor]);
+    }
     return {
+      ranges, messages,
       now: NOW, version: 2, id: `${client}:${id}`, short: id, name, client, model, created, last,
       project: `~/Documents/WorkSpace/Development/personal/projects/${project}`,
       recorded: hash(id) % 3 === 0, span: last - created, cacheShare: tiny ? null : 0.86 + r() * 0.11,
@@ -196,6 +220,11 @@
         .filter((d) => (NOW - d.last) / (1440 * MIN) <= days && (client === 'all' || d.client === client))
         .map(summary);
       return { now: NOW, sessions, empty: 0, unreadable: 0, roots: 2 };
+    },
+    context(id, n) {
+      const d = DETAILS_V2.find((x) => x.id === id || x.short === id) || DETAILS_V2[0];
+      const [from, to] = d.ranges[n - 1] || [0, 0];
+      return { n, items: d.messages.slice(from, to).map(({ kind, tool, label, tokens }) => ({ kind, tool, label, tokens })) };
     },
     session(id) {
       const found = DETAILS_V2.find((d) => d.id === id || d.short === id) || DETAILS_V2[0];
