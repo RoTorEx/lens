@@ -3,11 +3,12 @@
 Lens is a local Rust CLI for inspecting context growth and timing in Claude Code
 and Codex sessions.
 
-    lens
-    lens record codex
+    lens codex
+    lens claude
+    lens watch
 
-Run `lens` to inspect existing sessions. Use `lens record codex` or
-`lens record claude` in a project to measure a new launch.
+Run `lens codex` or `lens claude` in a project to start a recorded session.
+Open `lens watch` in another terminal to explore sessions and recordings.
 Run `lens --help` for the command list, interactive workflows and key bindings.
 
 In Sessions, find a journal by name or project with /, switch between recent
@@ -69,8 +70,8 @@ order. Exact request membership and removals are unavailable from these entries.
 Actions remains available for linked tool results and issued calls.
 
 Use the same native client launch for ordinary work. Both views analyze
-existing journals locally. Use `lens record` when you also want Lens to collect
-timing and native OpenTelemetry. See the [Stage 3 decision](business/stage-3.md)
+existing journals locally. Use `lens codex` or `lens claude` to collect timing
+and available native OpenTelemetry. See the [Stage 3 decision](business/stage-3.md)
 for the evidence and the decision on a continuous request proxy.
 
 ## Session timing
@@ -79,15 +80,15 @@ Start the installed agent through Lens in the project directory. Use its usual
 subscription sign-in. The client sends model requests directly to its provider
 and retains its terminal, permissions, and exit status.
 
-    lens record codex
-    lens record claude
-    lens record codex -- resume <session-id>
-    lens record codex -- exec --sandbox read-only "Summarize the README"
+    lens codex
+    lens claude
+    lens codex resume <session-id>
+    lens codex exec --sandbox read-only "Summarize the README"
     lens time
     lens time --run <recording-number>
     lens time <session-id>
 
-In another terminal, run `lens`, select a session, and press `t` from Sessions
+In another terminal, run `lens watch`, select a session, and press `t` from Sessions
 or Context. Use `r` to refresh its timing, `o` for the native timeline,
 `j` for the journal timeline, and `a` for recorded approval requests.
 Press l to open recent recordings, including launches without session
