@@ -683,6 +683,150 @@ fn reports_provider_counts_and_links_outputs_to_later_requests() {
     );
 }
 
+fn http_get(port: u16, host: &str, path: &str) -> (u16, String) {
+    use std::io::Read;
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, body.to_owned())
+}
+
+struct Server(std::process::Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn watch_serves_the_dashboard_and_session_data_on_loopback() {
+    use std::io::BufRead;
+    let fixture = Fixture::new();
+    fixture.journal(
+        ".codex/sessions/2026/07/20/rollout-demo-12345678-9012-3456-7890-123456789012.jsonl",
+        &[
+            codex("session_meta", json!({"cwd":"/fixtures/beta"})),
+            codex("turn_context", json!({"model":"codex-fixture"})),
+            codex_usage(20, 20),
+            codex(
+                "response_item",
+                json!({
+                    "type":"function_call","name":"exec_command","call_id":"one",
+                    "arguments":"{\"cmd\":\"npm test --password=fixture-secret\"}"
+                }),
+            ),
+            codex(
+                "response_item",
+                json!({
+                    "type":"function_call_output","call_id":"one",
+                    "output":[{"type":"input_text","text":"Hello world"}]
+                }),
+            ),
+            codex_usage(45, 25),
+            codex_usage(105, 60),
+            codex("compacted", json!({})),
+            codex("event_msg", json!({"type":"context_compacted"})),
+            codex_usage(120, 15),
+        ],
+    );
+    fixture.journal(
+        ".claude/projects/demo/abcd.jsonl",
+        &[claude_usage("initial", 20, 7)],
+    );
+
+    let mut child = fixture
+        .command()
+        .args(["watch", "--all"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let server = Server(child);
+    let mut line = String::new();
+    std::io::BufReader::new(stdout)
+        .read_line(&mut line)
+        .unwrap();
+    let url = line
+        .strip_prefix("Lens dashboard: http://")
+        .unwrap_or_else(|| panic!("unexpected first line: {line:?}"));
+    let address = url.split('/').next().unwrap();
+    let port: u16 = address.strip_prefix("127.0.0.1:").unwrap().parse().unwrap();
+    assert!(url.trim_end().ends_with("/?period=all"));
+
+    let (status, page) = http_get(port, address, "/");
+    assert_eq!(status, 200);
+    assert!(page.contains("Lens.sessions") && page.contains("/assets/lens.js"));
+    let (status, script) = http_get(port, address, "/assets/lens.js");
+    assert_eq!(status, 200);
+    assert!(script.contains("window.Lens"));
+    assert!(
+        !page.contains("fixture.js"),
+        "the served page must not load the board fixture"
+    );
+    assert_eq!(http_get(port, address, "/assets/fixture.js").0, 404);
+    assert_eq!(http_get(port, "evil.example", "/api/sessions").0, 403);
+    assert_eq!(http_get(port, address, "/missing").0, 404);
+
+    let (status, body) = http_get(port, address, "/api/sessions?period=all");
+    assert_eq!(status, 200, "{body}");
+    let list: Value = serde_json::from_str(&body).unwrap();
+    let sessions = list["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    let codex = sessions.iter().find(|s| s["client"] == "codex").unwrap();
+    assert_eq!(codex["requests"], 4);
+    assert_eq!(codex["peak"], 60);
+    assert_eq!(codex["peakRequest"], 3);
+    assert_eq!(codex["compactions"], 1);
+    assert_eq!(codex["growth"], json!([20, 25, 60, 15]));
+    assert_eq!(codex["sumInput"], 120);
+    let (_, claude_only) = http_get(port, address, "/api/sessions?period=all&client=claude");
+    let claude_only: Value = serde_json::from_str(&claude_only).unwrap();
+    assert_eq!(claude_only["sessions"].as_array().unwrap().len(), 1);
+
+    let id = codex["id"].as_str().unwrap().replace(':', "%3A");
+    let (status, body) = http_get(port, address, &format!("/api/session?id={id}"));
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("fixture-secret"));
+    let session: Value = serde_json::from_str(&body).unwrap();
+    let requests = session["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(session["compactions"], json!([3]));
+    assert_eq!(requests[3]["segmentStart"], true);
+    assert_eq!(requests[3]["comparable"], false);
+    let linked = requests
+        .iter()
+        .flat_map(|r| {
+            r["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(move |x| (r["n"].clone(), x))
+        })
+        .find(|(_, x)| x["tool"] == "exec_command")
+        .expect("the tool result is linked to a later request");
+    assert_eq!(linked.1["value"], 2);
+    assert!(
+        linked.1["description"]
+            .as_str()
+            .unwrap()
+            .contains("npm test")
+    );
+    assert!(linked.1["from"].as_u64().unwrap() < linked.0.as_u64().unwrap());
+    let (status, body) = http_get(port, address, "/api/session?id=nope");
+    assert_eq!(status, 500);
+    assert!(body.contains("was not found"));
+    drop(server);
+}
+
 #[test]
 fn a_codex_script_names_its_tools_and_keeps_one_estimate_for_the_result() {
     let fixture = Fixture::new();

@@ -329,15 +329,7 @@ pub fn summary(entry: &Entry, home: &Path) -> Vec<Row> {
     let session = &entry.session;
     let project = session.cwd.as_deref().map_or_else(
         || "—".to_owned(),
-        |directory| {
-            let path = project_directory(directory);
-            let visible = match path.strip_prefix(home) {
-                Ok(relative) if relative.as_os_str().is_empty() => "~".to_owned(),
-                Ok(relative) => format!("~/{}", relative.display()),
-                Err(_) => path.to_string_lossy().into_owned(),
-            };
-            label(&visible, 4096)
-        },
+        |directory| label(&visible_project(directory, home), 4096),
     );
     const TIMESTAMP: &str = "%Y-%m-%d %H:%M:%S";
     vec![
@@ -367,6 +359,17 @@ pub fn usage(session: &Session) -> [Row; 4] {
         ]),
         Line::default().into(),
     ]
+}
+
+/// The project path shown to the operator: the Git root when available,
+/// relative to the home directory.
+pub(crate) fn visible_project(directory: &str, home: &Path) -> String {
+    let path = project_directory(directory);
+    match path.strip_prefix(home) {
+        Ok(relative) if relative.as_os_str().is_empty() => "~".to_owned(),
+        Ok(relative) => format!("~/{}", relative.display()),
+        Err(_) => path.to_string_lossy().into_owned(),
+    }
 }
 
 fn project_directory(directory: &str) -> PathBuf {

@@ -346,6 +346,31 @@ impl Index {
         Ok(report)
     }
 
+    /// Recorded input of every request, in journal order, for the sessions an
+    /// overview with the same filters would list.
+    pub fn input_series(
+        &self,
+        since: Option<i64>,
+        client: Option<Client>,
+    ) -> Result<std::collections::HashMap<String, Vec<i64>>> {
+        let mut stmt = self.db.prepare(
+            "SELECT r.session, r.input
+               FROM requests r JOIN sessions s ON s.key = r.session
+              WHERE (?1 IS NULL OR coalesce(s.ended, s.mtime * 1000) >= ?1)
+                AND (?2 IS NULL OR s.client = ?2)
+              ORDER BY r.session, r.offset",
+        )?;
+        let rows = stmt.query_map(params![since, client.map(Client::id)], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut series = std::collections::HashMap::<String, Vec<i64>>::new();
+        for row in rows {
+            let (key, input) = row?;
+            series.entry(key).or_default().push(input);
+        }
+        Ok(series)
+    }
+
     pub fn session_keys(&self) -> Result<Vec<String>> {
         let mut stmt = self.db.prepare("SELECT key FROM sessions")?;
         let rows = stmt.query_map([], |row| row.get(0))?;

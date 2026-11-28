@@ -67,6 +67,10 @@ impl Output {
         !self.missing_text && self.attachments.is_empty()
     }
 
+    pub fn has_attachments(&self) -> bool {
+        !self.attachments.is_empty()
+    }
+
     pub fn description(&self) -> String {
         let mut description = self.tool.description.clone();
         if let Some(attachments) = self.attachments.summary() {

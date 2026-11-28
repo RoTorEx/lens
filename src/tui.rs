@@ -1,6 +1,6 @@
 mod context;
 mod list;
-mod reader;
+pub(crate) mod reader;
 pub mod startup;
 mod time;
 

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- `lens watch` now serves a local web dashboard and prints its link. Browse
+  sessions by period and client, open one to follow input per request, the
+  composition of a selected request and a call tree of what each request
+  added. The terminal viewer moves to `lens watch --tui`.
+
 - Identify images and documents in Context and request evidence, with names
   from linked tool results and token estimates limited to visible text.
 - Show the last model request and order retained harness events, requests,

@@ -24,13 +24,18 @@
 
 ## Draw and review on the board
 
+- `lens watch` compiles `tokens.css`, `components.css` and `lens.js` into
+  the binary, so a change here changes the product. Keep `lens.js` driven by
+  the API shape; the board-only `fixture.js` produces the same shape from
+  synthetic data. After changing the API, update both and the integration
+  test in `tests/cli.rs`.
 - One frame per state at 1440px wide. Write `<id>.html` in
-  `design/dashboard/`, load `tokens.css`, `components.css` and `lens.js`,
-  register it in `frames.json` and add its bounds to
-  `.opendesign/layout.json`. Fixture data lives in `lens.js` and stays
-  synthetic.
+  `design/dashboard/`, load `tokens.css`, `components.css`, `fixture.js` and
+  `lens.js`, register it in `frames.json` and add its bounds to
+  `.opendesign/layout.json`.
 - Check the frame in both themes, exercise the interaction it shows and
-  run `make check`. Screenshot what you claim to have checked.
+  run `make check`. Check a product change in `lens watch` on real journals
+  too. Screenshot what you claim to have checked.
 - A board is a proposal until the operator accepts it. Record accepted
   behavior in `BUSINESS.md` or `business/*`; the board stays the visual
   reference.

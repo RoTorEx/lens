@@ -8,7 +8,8 @@ Its first milestone implements [VPM-52](https://linear.app/posaas-labs/issue/VPM
 
 ## Workflows
 
-1. Find local sessions by recent activity, name, project or peak input.
+1. Find local sessions by recent activity, name, project or peak input in the
+   local dashboard, then explain one session's growth and composition.
 2. Open a tool result or a weekly example at its receiving request and refresh that session in place.
 3. Compare a later session after changing the workflow.
 4. Record a normal subscription session and inspect its timing, permission
@@ -48,6 +49,26 @@ from the size of incoming tool results.
 - Display names use client titles or compact first-message previews. Lens
   holds them in memory and preserves client records as read-only sources.
   Claude Code child journals and sidechain events are skipped.
+
+## Dashboard
+
+- The dashboard is served by the binary on loopback for the operator's own
+  browser. It reads the index and journals on request and persists nothing
+  new. Display names and prompt previews travel only to that page.
+- The list uses index data only: counters, peak, cache share, compactions,
+  activity span and a downsampled input series. Tool attribution is read per
+  session when it is opened, because a journal scan per listed session is too
+  slow for hundreds of sessions.
+- The composition of a request covers its compaction segment. Its parts are
+  the input of the segment's first request, linked tool result estimates,
+  the reported output of earlier requests in the segment, and the signed
+  remainder of the reported input. Reported output can include thinking that
+  is not resent, so the remainder can be negative; it is then shown as a note.
+- The call tree adds, per request, its linked results, the previous request's
+  output and the positive unattributed rest. A segment start contributes its
+  whole input. Widths therefore count compacted context again.
+- The activity span runs from the first to the last journal activity.
+  Recorded timing and approval waits stay in the terminal viewer.
 
 ## Decisions
 
@@ -91,8 +112,9 @@ The [roadmap](ROADMAP.md) tracks the stage outcomes and acceptance checks.
 
 - `lens -- codex` and `lens -- claude` start recorded launches. The first
   `--` ends Lens option parsing. Other native programs launch without a
-  recording. `lens watch` opens the interactive viewer for existing journals
-  and timing recordings.
+  recording. `lens watch` serves the local dashboard for existing journals;
+  `lens watch --tui` opens the terminal viewer, which also covers timing
+  recordings.
 - An opt-in launch uses the installed client's authentication, permissions and
   terminal. The ephemeral Lens receiver listens on loopback and persists
   metadata in a private local SQLite file. Receiver filtering discards prompt
@@ -203,5 +225,7 @@ where the provider reports those separately.
 - src/review.rs projects dated evidence for the harness supervisor.
 - src/main.rs owns the terminal entry point and session list.
 - src/titles.rs reads client titles and derives display previews in memory.
+- src/web.rs serves the loopback dashboard and its JSON API; its pages and
+  components come from design/dashboard.
 - src/tui.rs handles navigation and the layout. Modules under src/tui own the
   session grid, the sectioned reader and the context history.
