@@ -492,6 +492,32 @@ impl App {
                     issued.push(value);
                 }
             }
+            for output in outputs
+                .into_iter()
+                .flatten()
+                .filter(|output| output.background)
+            {
+                let from = output.issuer.filter(|&from| from < i);
+                incoming[i].push(LinkedCall {
+                    id: output.id().to_owned(),
+                    call: json!({
+                        "key": digest(output.id()),
+                        "background": true,
+                        "tool": output.tool.name(),
+                        "description": output.description(),
+                        "from": from.map(|from| from + 1),
+                        "fromKey": from.map(|from| &keys[from]),
+                        "argumentTokens": None::<i64>,
+                        "resultTokens": output.estimate,
+                        "value": output.estimate,
+                        "to": i + 1,
+                        "toKey": keys[i],
+                        "state": "linked",
+                        "resultMembership": "journal-order",
+                        "attach": false,
+                    }),
+                });
+            }
             rows.push(json!({
                 "n": i + 1,
                 "key": keys[i],
@@ -779,18 +805,27 @@ impl SessionDetail {
 
         let exact = before["ctx"]["exact"] == true && after["ctx"]["exact"] == true;
         let ordered = before["ctx"]["exact"] == false && after["ctx"]["exact"] == false;
+        let attachments = Kind::Attachment as usize;
         if let Some((added, removed)) = exact
             .then(|| self.snapshot.as_ref()?.changes(previous, index))
             .flatten()
         {
             change["membership"] = json!("snapshot");
             change["categoryDeltas"] = added.changes_from(&removed);
+            change["unsizedAttachmentDelta"] = json!(
+                i64::from(added.unmeasured[attachments])
+                    - i64::from(removed.unmeasured[attachments])
+            );
             change["added"] = added.json();
             change["removed"] = removed.json();
         } else if ordered {
             change["membership"] = json!("journal-order");
             change["categoryDeltas"] =
                 self.ordered.sums[index].changes_from(&self.ordered.sums[previous]);
+            change["unsizedAttachmentDelta"] = json!(
+                i64::from(self.ordered.sums[index].unmeasured[attachments])
+                    - i64::from(self.ordered.sums[previous].unmeasured[attachments])
+            );
         } else {
             change["membership"] = json!("mixed");
         }

@@ -151,6 +151,7 @@
     const messages = [];
     const turns = [];
     const compactions = [];
+    const background = [];
     const deferred = new Map();
     const evidenceCase = id === 'a3f9c1';
     let context = initialInput;
@@ -163,6 +164,13 @@
         const n = requests.length + 1;
         const arriving = [...carry, ...(deferred.get(n) || [])];
         carry = [];
+        if (client === 'qwen' && n === 3) {
+          const description = 'Background task output · run_shell_command';
+          const resultTokens = 840;
+          background.push({ from: 1, to: n, description, resultTokens });
+          arriving.push({ kind: 'result', tool: 'Background task output', label: description, tokens: resultTokens });
+          arriving.push(...Array.from({ length: 2 }, () => ({ kind: 'attachment', label: 'Attachment', tokens: null })));
+        }
         if (k === 0) arriving.push({ kind: 'prompt', label: prompt, tokens: tiny ? 4 : between(r, [40, 1600]) });
         let segmentStart = false;
         if (compactions.length && compactions[compactions.length - 1] === n - 1) {
@@ -268,7 +276,7 @@
       sumInput: requests.reduce((u, q) => u + q.input, 0),
       startup: client === 'codex' ? { source: 'estimate', groups } : { source: 'unavailable', groups: [] },
       shapes: client === 'claude' ? [groups] : [],
-      requests, compactions, observedCompactions: compactions.length, turns, messages,
+      requests, compactions, observedCompactions: compactions.length, turns, messages, background,
       largestRise: rise ? { n: rise.n, key: rise.key, delta: rise.delta } : null,
       followups: tiny ? [] : turns.slice(1, 3).map((t, k) => ({ n: requests.find((q) => q.turn === t.n + 1 - 1)?.n + 2 + k, text: k ? 'And keep the old layout as a fallback' : 'Also check the dark theme' })).filter((x) => x.n && x.n <= requests.length),
       membership: client === 'claude' ? 'snapshot' : 'journal-order',
@@ -344,6 +352,7 @@
         if (change.membership !== 'mixed') {
           change.categoryDeltas = Object.fromEntries(KINDS.map((kind) => [kind, q.ctx.tokens[kind] - before.ctx.tokens[kind]]));
           change.unattributedDelta = q.ctx.remainder - before.ctx.remainder;
+          change.unsizedAttachmentDelta = (q.ctx.unsized.attachment || 0) - (before.ctx.unsized.attachment || 0);
         }
       }
       return {
@@ -358,7 +367,12 @@
               snapshotResultTokens: call.attach ? null : call.resultTokens,
               snapshotAttachments: Number(call.attach),
             }),
-          })),
+          })).concat(d.background.filter((result) => result.to === n).map((result) => ({
+            ...result, key: q.key + '/background', background: true,
+            tool: 'Background task output', fromKey: d.requests[result.from - 1].key,
+            toKey: q.key, argumentTokens: null, value: result.resultTokens,
+            state: 'linked', resultMembership: 'journal-order', attach: false,
+          }))),
       };
     },
     session(id) {

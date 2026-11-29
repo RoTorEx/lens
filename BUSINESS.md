@@ -78,6 +78,10 @@ from the size of incoming tool results.
   first; calls keep their execution order.
 - A request lists the calls it issued in journal order, each with separate
   argument and result estimates and the linked request, when observed.
+  Qwen background task notifications are estimated as results. Their native
+  tool call IDs can link to the originating requests. Notifications
+  without a known source stay visible. The comparison also shows observed
+  changes in the number of unsized attachments separately from token totals.
   A Claude snapshot can confirm a result by its tool call identity. The
   comparison of two snapshots uses recorded message identities and keeps
   separate counts of additions, removals, and missing bodies. Journal-order
