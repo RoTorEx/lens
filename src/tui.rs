@@ -92,7 +92,7 @@ struct Sources {
 
 impl Sources {
     fn discover(&self) -> Discovery {
-        Discovery::read(&self.claude, &self.codex)
+        Discovery::read(&self.home, &self.claude, &self.codex)
     }
 
     fn catalog(&self, index: &mut Index) -> Result<Catalog> {

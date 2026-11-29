@@ -41,7 +41,9 @@ Workflows
   Check startup      Use s for the first request and b for saved baselines.
                      In Baselines, c marks a comparison reference and v saves
                      the selected session if it is an eligible Codex control.
-  Measure a launch   In the project directory, run lens -- codex or lens -- claude.
+  Measure a launch   Run lens -- codex, lens -- claude, lens -- qwen or
+                     lens -- kimi in the project directory. Add native flags
+                     after the client name.
                      Open lens in another tab. Press l for recordings or
                      t for session timing. In Time, j opens the session timeline,
                      o to OTLP and a to approvals when those are available.
@@ -74,7 +76,7 @@ struct Cli {
     #[command(flatten)]
     list: ListArgs,
 
-    /// Run a native command after --. Lens records Codex and Claude Code.
+    /// Record Codex, Claude Code, Qwen Code or Kimi Code after --.
     #[arg(last = true, value_name = "PROGRAM_AND_ARGS")]
     native: Vec<OsString>,
 
@@ -107,7 +109,7 @@ enum Command {
         #[command(subcommand)]
         command: Option<startup::Command>,
     },
-    /// Launch a native coding agent with local OpenTelemetry recording.
+    /// Launch a native coding agent with local recording.
     #[command(hide = true)]
     Record {
         #[arg(value_enum)]
@@ -222,14 +224,14 @@ fn run(cli: Cli) -> Result<u8> {
         "pass filters after 'lens watch' or 'lens list'"
     );
     let command = if let Some(program) = program.as_deref() {
-        let client = match Path::new(program).file_name().and_then(OsStr::to_str) {
-            Some("codex") => Client::Codex,
-            Some("claude") => Client::Claude,
-            _ => {
-                let _ = writeln!(io::stderr().lock(), "Lens: native launch without recording");
-                let error = std::process::Command::new(program).args(native).exec();
-                return Err(error).with_context(|| format!("run native command {program:?}"));
-            }
+        let Some(client) = Path::new(program)
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(Client::parse_id)
+        else {
+            let _ = writeln!(io::stderr().lock(), "Lens: native launch without recording");
+            let error = std::process::Command::new(program).args(native).exec();
+            return Err(error).with_context(|| format!("run native command {program:?}"));
         };
         Some(Command::Record {
             client,
@@ -264,15 +266,15 @@ fn run(cli: Cli) -> Result<u8> {
         .db
         .unwrap_or_else(|| home.join(".toolbelt/lens/index.sqlite3"));
     if let Some(Command::Record { client, args }) = command {
-        let config_dir = if client == Client::Claude {
-            &claude
-        } else {
-            &codex
+        let config_dir = match client {
+            Client::Claude => claude,
+            Client::Codex => codex,
+            Client::Qwen | Client::Kimi => client.config_dir(&home),
         };
         let program = program
             .as_deref()
             .unwrap_or_else(|| OsStr::new(client.id()));
-        return telemetry::record::launch(&db, custom_db, client, program, args, config_dir);
+        return telemetry::record::launch(&db, custom_db, client, program, args, &config_dir);
     }
     if let Some(Command::Time { id: None, run }) = command {
         telemetry::show_run(io::stdout().lock(), &db, run)?;
@@ -299,14 +301,14 @@ fn run(cli: Cli) -> Result<u8> {
     }
     let mut index = Index::open(&db)?;
     if let Some(Command::Startup { command }) = command {
-        return startup::run(command, &mut index, &claude, &codex, interactive).map(|()| 0);
+        return startup::run(command, &mut index, &home, &claude, &codex, interactive).map(|()| 0);
     }
-    let sources = Discovery::read(&claude, &codex);
+    let sources = Discovery::read(&home, &claude, &codex);
     let refresh = index.refresh(&sources)?;
     if sources.roots_found == 0 {
         writeln!(
             io::stderr().lock(),
-            "lens: no Claude Code or Codex journal directories found"
+            "lens: no supported agent journal directories found"
         )?;
     }
     if refresh.unreadable > 0 {

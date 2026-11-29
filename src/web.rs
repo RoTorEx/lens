@@ -237,7 +237,11 @@ impl App {
     }
 
     fn sessions(&mut self, query: &HashMap<String, String>) -> Result<Value> {
-        let discovery = Discovery::read(&self.sources.claude, &self.sources.codex);
+        let discovery = Discovery::read(
+            &self.sources.home,
+            &self.sources.claude,
+            &self.sources.codex,
+        );
         let refresh = self.index.refresh(&discovery)?;
         let now = Utc::now().timestamp_millis();
         let days = match query.get("period").map(String::as_str) {
@@ -248,8 +252,7 @@ impl App {
         };
         let cutoff = days.map(|days| now - days * DAY_MS);
         let client = match query.get("client").map(String::as_str) {
-            Some("claude") => Some(Client::Claude),
-            Some("codex") => Some(Client::Codex),
+            Some(client) => Client::parse_id(client),
             _ => None,
         };
         let (overview, series) = self.index.dashboard_input(cutoff, now, client)?;
@@ -591,8 +594,11 @@ impl App {
             Err(error) if error.is::<SessionLookupError>() => {}
             Err(error) => return Err(error),
         }
-        self.index
-            .refresh(&Discovery::read(&self.sources.claude, &self.sources.codex))?;
+        self.index.refresh(&Discovery::read(
+            &self.sources.home,
+            &self.sources.claude,
+            &self.sources.codex,
+        ))?;
         Ok(self.index.session(id)?.key)
     }
 

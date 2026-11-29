@@ -13,7 +13,7 @@ use tiktoken_rs::o200k_base_singleton;
 
 use crate::detail::{Attribution, estimate_text};
 use crate::index::{Request, Session};
-use crate::journal::{self, Client, Frame};
+use crate::journal::{self, Client, Frame, providers};
 use crate::titles;
 
 pub const KINDS: usize = 8;
@@ -129,7 +129,7 @@ pub struct Ordered {
     pub sums: Vec<Sums>,
     /// For each request, the item range that makes up its context.
     pub ranges: Vec<(usize, usize)>,
-    /// The model context window recorded with each request (Codex only).
+    /// The context window recorded by the client, when available.
     pub windows: Vec<Option<i64>>,
     /// Messages the user sent while the agent was working, by journal offset.
     pub followups: Vec<(i64, String)>,
@@ -155,6 +155,7 @@ pub fn ordered(
     // before that request's usage, so they reach the request after it.
     let next = |offset: i64| requests.partition_point(|request| request.offset <= offset) + 1;
     let codex = session.client == Client::Codex;
+    let native = matches!(session.client, Client::Qwen | Client::Kimi);
     let mut observed: Vec<(usize, i64, Item)> = Vec::new();
     let mut replacement_offsets = std::collections::HashMap::new();
     let mut seen_codex_items = std::collections::HashSet::new();
@@ -167,6 +168,10 @@ pub fn ordered(
     let mut reasoning_marks: Vec<(i64, i64)> = Vec::new();
     let mut early: Vec<(i64, Item)> = Vec::new();
     let mut followups: Vec<(i64, String)> = Vec::new();
+    // Kimi versions can place the metering before or after the model blocks.
+    let mut kimi_step = None::<String>;
+    let mut kimi_sample = None;
+    let mut kimi_output = Vec::new();
     // A Codex turn runs from `task_started` to `task_complete`; a user message
     // after the agent started working in it is a follow-up, not a new turn.
     let (mut turn_active, mut turn_worked) = (false, false);
@@ -182,8 +187,8 @@ pub fn ordered(
         // The first request is the startup context plus the first prompt.
         // Codex's startup estimate covers its user-role envelope; model output
         // that a forked thread replays still counts.
-        let first_ok =
-            !envelope && (codex || matches!(kind, Kind::Prompt | Kind::System | Kind::Summary));
+        let first_ok = !envelope
+            && (codex || native || matches!(kind, Kind::Prompt | Kind::System | Kind::Summary));
         if (request > 1 || (request == 1 && first_ok)) && request <= requests.len() {
             observed.push((
                 request,
@@ -204,13 +209,142 @@ pub fn ordered(
         0,
         session.offset,
         |offset, line| {
+            let n = next(offset);
+            if native {
+                let markers: &[&[u8]] = if session.client == Client::Qwen {
+                    &[b"\"user\"", b"\"assistant\"", b"\"chat_compression\""]
+                } else {
+                    &[
+                        b"\"context.append_message\"",
+                        b"\"step.begin\"",
+                        b"\"content.part\"",
+                        b"\"usage.record\"",
+                        b"\"context.apply_compaction\"",
+                        b"\"turn.steer\"",
+                    ]
+                };
+                let Some(record) = providers::read_record(line, markers) else {
+                    return Ok(());
+                };
+                let mut output_at = None;
+                let mut items = Vec::new();
+                match (session.client, record["type"].as_str()) {
+                    (Client::Qwen, Some("user")) => {
+                        items.extend(provider_inputs(session.client, &record));
+                    }
+                    (Client::Qwen, Some("assistant")) => {
+                        if let Ok(i) =
+                            requests.binary_search_by_key(&offset, |request| request.offset)
+                        {
+                            if let Some(window) = record["contextWindowSize"]
+                                .as_i64()
+                                .filter(|&value| value > 0)
+                            {
+                                window_marks.push((offset, window, requests[i].model.clone()));
+                            }
+                            output_at = Some(offset);
+                            items.extend(qwen_items(&record["message"], Kind::Assistant));
+                        }
+                    }
+                    (Client::Qwen, Some("system")) if record["subtype"] == "chat_compression" => {
+                        let payload = &record["systemPayload"];
+                        if let Some(history) = payload["compressedHistory"].as_array() {
+                            replacement_offsets.insert(n, offset);
+                            let summary_count =
+                                payload["summaryPrefixLength"].as_u64().unwrap_or(0);
+                            for (i, message) in history.iter().enumerate() {
+                                let kind = if (i as u64) < summary_count {
+                                    Kind::Summary
+                                } else if message["role"] == "model" {
+                                    Kind::Assistant
+                                } else {
+                                    Kind::Prompt
+                                };
+                                items.extend(qwen_items(message, kind));
+                            }
+                        }
+                    }
+                    (Client::Kimi, Some("context.append_message")) => {
+                        items.extend(provider_inputs(session.client, &record));
+                    }
+                    (Client::Kimi, Some("context.append_loop_event")) => {
+                        let event = &record["event"];
+                        match event["type"].as_str() {
+                            Some("step.begin") => {
+                                kimi_step = event["uuid"].as_str().map(str::to_owned);
+                                kimi_sample = None;
+                                kimi_output.clear();
+                            }
+                            Some("content.part")
+                                if event["stepUuid"]
+                                    .as_str()
+                                    .is_none_or(|id| Some(id) == kimi_step.as_deref()) =>
+                            {
+                                let item = kimi_item(&event["part"], Kind::Assistant);
+                                if kimi_sample.is_some() {
+                                    output_at = kimi_sample;
+                                    items.extend(item);
+                                } else {
+                                    kimi_output.extend(item);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    (Client::Kimi, Some("usage.record"))
+                        if requests
+                            .binary_search_by_key(&offset, |request| request.offset)
+                            .is_ok() =>
+                    {
+                        kimi_sample = Some(offset);
+                        output_at = Some(offset);
+                        items.append(&mut kimi_output);
+                    }
+                    (Client::Kimi, Some("context.apply_compaction")) => {
+                        replacement_offsets.insert(n, offset);
+                        kimi_step = None;
+                        kimi_sample = None;
+                        kimi_output.clear();
+                        if let Some(summary) = record["contextSummary"]
+                            .as_str()
+                            .or_else(|| record["summary"].as_str())
+                        {
+                            items.push(text_item(Kind::Summary, summary));
+                        }
+                    }
+                    (Client::Kimi, Some("turn.steer")) => {
+                        if let Some(label) = providers::prompt(session.client, &record) {
+                            followups.push((offset, label));
+                        }
+                    }
+                    _ => {}
+                }
+                let target = output_at.map_or(n, next);
+                if output_at.is_none_or(|sample| {
+                    requests
+                        .get(target - 1)
+                        .is_some_and(|request| epoch(request.offset) == epoch(sample))
+                }) {
+                    for item in items {
+                        push(
+                            target,
+                            offset,
+                            item.kind,
+                            item.tool,
+                            item.label,
+                            item.tokens,
+                            false,
+                        );
+                    }
+                }
+                return Ok(());
+            }
             let Ok(frame) = Frame::read(line) else {
                 return Ok(());
             };
             if frame.sidechain {
                 return Ok(());
             }
-            let n = next(offset);
             // Items before the first request are history that a resumed or forked
             // thread replays into it; later model output reaches the next request.
             let crosses =
@@ -594,6 +728,26 @@ pub fn ordered(
         }
     }
     if let Some(attribution) = attribution {
+        if native {
+            for (i, calls) in attribution.calls_by_request.iter().enumerate() {
+                if requests
+                    .get(i + 1)
+                    .is_some_and(|next| epoch(next.offset) == epoch(requests[i].offset))
+                {
+                    for call in calls {
+                        push(
+                            i + 2,
+                            requests[i].offset,
+                            Kind::Call,
+                            Some(call.tool.name().to_owned()),
+                            call.tool.description.clone(),
+                            call.argument_tokens,
+                            false,
+                        );
+                    }
+                }
+            }
+        }
         for (i, outputs) in attribution.by_request.iter().enumerate() {
             for output in outputs {
                 let kind = if output.has_attachments() {
@@ -694,6 +848,88 @@ pub fn ordered(
         windows,
         followups,
     })
+}
+
+fn text_item(kind: Kind, text: &str) -> Item {
+    let label = match kind {
+        Kind::Prompt => titles::user_preview(text).unwrap_or_else(|| "User prompt".into()),
+        Kind::System => "System or injected context".into(),
+        Kind::Assistant => "Assistant text".into(),
+        Kind::Thinking => "Thinking".into(),
+        Kind::Summary => "Compaction summary".into(),
+        _ => kind.id().into(),
+    };
+    Item {
+        kind,
+        tool: None,
+        label,
+        tokens: Some(estimate_text(text, o200k_base_singleton())),
+        call_id: None,
+    }
+}
+
+fn attachment_item() -> Item {
+    Item {
+        kind: Kind::Attachment,
+        tool: None,
+        label: "Attachment".into(),
+        tokens: None,
+        call_id: None,
+    }
+}
+
+fn qwen_items(message: &Value, kind: Kind) -> impl Iterator<Item = Item> {
+    providers::qwen_parts(message).filter_map(move |part| {
+        if providers::qwen_attachment(part).is_some() {
+            return Some(attachment_item());
+        }
+        let text = part["text"].as_str().filter(|text| !text.is_empty())?;
+        let kind = if part["thought"] == true {
+            Kind::Thinking
+        } else {
+            kind
+        };
+        Some(text_item(kind, text))
+    })
+}
+
+fn kimi_item(part: &Value, kind: Kind) -> Option<Item> {
+    match part["type"].as_str()? {
+        "text" => part["text"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(|text| text_item(kind, text)),
+        "think" => part["think"]
+            .as_str()
+            .map(|text| text_item(Kind::Thinking, text)),
+        "image_url" | "audio_url" | "video_url" | "document" => Some(attachment_item()),
+        _ => None,
+    }
+}
+
+pub(crate) fn provider_inputs(client: Client, record: &Value) -> Vec<Item> {
+    match (client, record["type"].as_str()) {
+        (Client::Qwen, Some("user")) => {
+            let kind = if providers::qwen_user(record) {
+                Kind::Prompt
+            } else {
+                Kind::System
+            };
+            qwen_items(&record["message"], kind).collect()
+        }
+        (Client::Kimi, Some("context.append_message")) => {
+            let message = &record["message"];
+            let kind = match (message["role"].as_str(), message["origin"]["kind"].as_str()) {
+                (Some("user"), Some("user") | None) => Kind::Prompt,
+                (Some("assistant"), _) => Kind::Assistant,
+                _ => Kind::System,
+            };
+            providers::kimi_contents(&message["content"])
+                .filter_map(|part| kimi_item(part, kind))
+                .collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn user_text(content: &Value) -> String {

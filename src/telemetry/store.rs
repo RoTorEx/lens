@@ -2,19 +2,18 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 
 use super::approval::{Approval, Resolution};
 use super::otlp::{Batch, Signal};
 use super::{Event, Run, now};
-use crate::index::open_local;
+use crate::index::{check_foreign_keys, open_local};
 use crate::journal::Client;
 
-const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS time_runs (
+const RUN_FIELDS: &str = "
     id INTEGER PRIMARY KEY,
-    client TEXT NOT NULL CHECK (client IN ('codex', 'claude')),
+    client TEXT NOT NULL CHECK (client IN ('codex', 'claude', 'qwen', 'kimi')),
     version TEXT,
     harness TEXT,
     kernel TEXT,
@@ -26,8 +25,9 @@ CREATE TABLE IF NOT EXISTS time_runs (
     capture INTEGER NOT NULL,
     logs INTEGER NOT NULL DEFAULT 0,
     spans INTEGER NOT NULL DEFAULT 0,
-    rejected INTEGER NOT NULL DEFAULT 0
-);
+    rejected INTEGER NOT NULL DEFAULT 0";
+
+const SCHEMA: &str = "
 CREATE INDEX IF NOT EXISTS time_run_session ON time_runs (client, native_session);
 CREATE TABLE IF NOT EXISTS time_events (
     run INTEGER NOT NULL REFERENCES time_runs(id) ON DELETE CASCADE,
@@ -89,9 +89,36 @@ impl Store {
     pub(super) fn open(index_path: &Path) -> Result<Self> {
         // Journal refresh takes a write lock while reading new records. Keep
         // capture on a different database so opening Lens cannot stall OTLP.
-        let db = open_local(&timing_path(index_path))?;
+        let mut db = open_local(&timing_path(index_path))?;
         db.busy_timeout(WRITE_TIMEOUT)?;
-        db.execute_batch(SCHEMA)?;
+        db.pragma_update(None, "foreign_keys", false)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        match tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? {
+            0 => {
+                let legacy: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'time_runs')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if legacy {
+                    tx.execute_batch(&format!("CREATE TABLE time_runs_new ({RUN_FIELDS});"))?;
+                    tx.execute_batch(
+                        "INSERT INTO time_runs_new SELECT * FROM time_runs;
+                         DROP TABLE time_runs;
+                         ALTER TABLE time_runs_new RENAME TO time_runs;",
+                    )?;
+                    check_foreign_keys(&tx)?;
+                } else {
+                    tx.execute_batch(&format!("CREATE TABLE time_runs ({RUN_FIELDS});"))?;
+                }
+                tx.execute_batch(SCHEMA)?;
+                tx.pragma_update(None, "user_version", 1)?;
+            }
+            1 => {}
+            version => bail!("unsupported Lens recording database version {version}"),
+        }
+        tx.commit()?;
+        db.pragma_update(None, "foreign_keys", true)?;
         Ok(Self { db })
     }
 

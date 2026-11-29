@@ -11,7 +11,8 @@ use tiktoken_rs::o200k_base_singleton;
 
 use crate::detail::{self, Attachments, ContentMeasure, estimate_text};
 use crate::index::{Request, Session};
-use crate::journal::{self, Client, FileStamp, Frame};
+use crate::journal::{self, Client, FileStamp, Frame, providers};
+use crate::messages::{self, Kind};
 use crate::{grouped, label, signed};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -98,6 +99,7 @@ impl Query {
         match self.client {
             Client::Claude => claude(self, true),
             Client::Codex => codex(self),
+            Client::Qwen | Client::Kimi => provider_inputs(self),
         }
         .unwrap_or_else(|_| Report::unavailable("The selected journal range could not be read."))
     }
@@ -682,6 +684,65 @@ fn codex(query: &Query) -> Result<Report> {
     }
     rows.push(Row::Note(
         "Estimates cover typed entries between samples. Exact request membership is unavailable.",
+    ));
+    Ok(Report {
+        rows,
+        show_linked_balance: true,
+        boundary: false,
+    })
+}
+
+fn provider_inputs(query: &Query) -> Result<Report> {
+    let markers: &[&[u8]] = if query.client == Client::Qwen {
+        &[b"\"user\""]
+    } else {
+        &[b"\"context.append_message\""]
+    };
+    let mut counts = BTreeMap::new();
+    let mut attachments = 0;
+    journal::scan(
+        &query.path,
+        query.stamp,
+        query.previous,
+        query.current,
+        |_, line| {
+            if let Some(record) = providers::read_record(line, markers) {
+                for item in messages::provider_inputs(query.client, &record) {
+                    let name = match item.kind {
+                        Kind::Prompt => "User input",
+                        Kind::System => "System or injected context",
+                        Kind::Assistant => "Assistant text",
+                        Kind::Attachment => {
+                            attachments += 1;
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    if let Some(tokens) = item.tokens {
+                        *counts.entry(name).or_insert(0) += tokens;
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
+    let mut rows = vec![Row::Fact(
+        "Source",
+        format!("{} journal order", query.client.name()),
+    )];
+    rows.extend(
+        counts
+            .into_iter()
+            .map(|(name, tokens)| Row::Fact(name, format!("~{}", grouped(tokens)))),
+    );
+    if attachments > 0 {
+        rows.push(Row::Fact(
+            "Attachments",
+            format!("{attachments} · token counts unavailable"),
+        ));
+    }
+    rows.push(Row::Note(
+        "Input and linked results are estimated from visible journal records.",
     ));
     Ok(Report {
         rows,

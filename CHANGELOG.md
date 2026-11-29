@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+- Record native Qwen Code and Kimi Code launches. Compare their provider
+  counters, journal-order context categories, tool calls and compactions
+  beside Codex and Claude Code in Sessions and Context.
+- Migrate local session and timing indexes to accept the new client IDs
+  while retaining existing controls and recordings.
+
 ## [0.4.0] - 2026-11-29
 
 - Keep the original native command running when recording storage or the

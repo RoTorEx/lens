@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Lens helps the operator of Claude Code and Codex see which sessions put the most
+Lens helps the operator of Codex, Claude Code, Qwen Code and Kimi Code see which sessions put the most
 pressure on the context window and identify concrete sources of large tool output.
 Its first milestone implements [VPM-52](https://linear.app/posaas-labs/issue/VPM-52/stage-0-list-sessions-and-per-request-token-growth-from-claude-code).
 
@@ -171,7 +171,7 @@ The [roadmap](ROADMAP.md) tracks the stage outcomes and acceptance checks.
 
 ## Session timing
 
-- `lens -- codex` and `lens -- claude` start recorded launches. The first
+- `lens -- codex`, `lens -- claude`, `lens -- qwen` and `lens -- kimi` start recorded launches. The first
   `--` ends Lens option parsing. Other native programs launch without a
   recording. `lens watch` serves the local dashboard for existing journals;
   `lens` with no command opens the terminal viewer, which also covers
@@ -181,6 +181,13 @@ The [roadmap](ROADMAP.md) tracks the stage outcomes and acceptance checks.
   terminal. The ephemeral Lens receiver listens on loopback and persists
   metadata in a private local SQLite file. Receiver filtering discards prompt
   and tool text, raw arguments, account identity and raw errors.
+- The same request categories and tool links apply across the four clients.
+  Qwen and Kimi use recorded prompt, output and tool records in journal order.
+  Their launch time and exit status are recorded locally, and an explicit native
+  session ID links the launch. Missing startup, telemetry or request membership
+  evidence remains visible as unavailable. Kimi turn usage includes cached
+  reads, cache creation and uncached input. Duplicate step and session totals
+  are excluded. Qwen output includes reasoning in the provider's candidate count.
 - If local recording setup fails, Lens prints the reason and starts the same
   selected native executable with the original arguments and environment.
   Explicit Codex OTLP overrides use this path and retain the operator's

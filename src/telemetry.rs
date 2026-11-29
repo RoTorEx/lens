@@ -347,7 +347,10 @@ fn reconcile_events(events: &mut Vec<Event>) {
 }
 
 fn question_tool(name: &str) -> bool {
-    matches!(name, "AskUserQuestion" | "request_user_input")
+    matches!(
+        name,
+        "AskUserQuestion" | "ask_user_question" | "request_user_input"
+    )
 }
 
 #[cfg(test)]

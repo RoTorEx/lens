@@ -1,3 +1,5 @@
+pub(crate) mod providers;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, File, Metadata};
@@ -17,6 +19,8 @@ use serde_json::value::RawValue;
 pub enum Client {
     Claude,
     Codex,
+    Qwen,
+    Kimi,
 }
 
 impl Client {
@@ -24,6 +28,8 @@ impl Client {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Qwen => "qwen",
+            Self::Kimi => "kimi",
         }
     }
 
@@ -31,16 +37,43 @@ impl Client {
         match self {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
+            Self::Qwen => "Qwen Code",
+            Self::Kimi => "Kimi Code",
         }
     }
 
     pub fn from_id(id: &str) -> Self {
+        Self::parse_id(id).expect("invalid client in the Lens index")
+    }
+
+    pub fn parse_id(id: &str) -> Option<Self> {
         match id {
-            "claude" => Self::Claude,
-            "codex" => Self::Codex,
-            _ => unreachable!("invalid client in the Lens index"),
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "qwen" => Some(Self::Qwen),
+            "kimi" => Some(Self::Kimi),
+            _ => None,
         }
     }
+
+    pub fn config_dir(self, home: &Path) -> PathBuf {
+        let (variable, default) = match self {
+            Self::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
+            Self::Codex => ("CODEX_HOME", ".codex"),
+            Self::Qwen => ("QWEN_HOME", ".qwen"),
+            Self::Kimi => ("KIMI_CODE_HOME", ".kimi-code"),
+        };
+        configured_path(variable, home).unwrap_or_else(|| home.join(default))
+    }
+}
+
+fn configured_path(variable: &str, home: &Path) -> Option<PathBuf> {
+    let path = std::env::var_os(variable).filter(|value| !value.is_empty())?;
+    let path = PathBuf::from(path);
+    Some(match path.strip_prefix("~") {
+        Ok(relative) => home.join(relative),
+        Err(_) => path,
+    })
 }
 
 #[derive(Debug)]
@@ -88,11 +121,17 @@ pub struct Discovery {
 }
 
 impl Discovery {
-    pub fn read(claude: &Path, codex: &Path) -> Self {
+    pub fn read(home: &Path, claude: &Path, codex: &Path) -> Self {
+        let qwen = Client::Qwen.config_dir(home);
+        let qwen = configured_path("QWEN_RUNTIME_DIR", home)
+            .or_else(|| providers::qwen_runtime_dir(&qwen, home))
+            .unwrap_or(qwen);
         let roots = [
             (Client::Claude, claude.join("projects")),
             (Client::Codex, codex.join("sessions")),
             (Client::Codex, codex.join("archived_sessions")),
+            (Client::Qwen, qwen.join("projects")),
+            (Client::Kimi, Client::Kimi.config_dir(home).join("sessions")),
         ];
         let mut discovery = Self {
             journals: Vec::new(),
@@ -104,7 +143,7 @@ impl Discovery {
             match fs::symlink_metadata(&root) {
                 Ok(meta) if meta.is_dir() => {
                     discovery.roots_found += 1;
-                    discovery.walk(client, &root, &mut journals);
+                    discovery.walk(client, &root, 0, &mut journals);
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -118,7 +157,13 @@ impl Discovery {
         discovery
     }
 
-    fn walk(&mut self, client: Client, root: &Path, journals: &mut HashMap<String, Journal>) {
+    fn walk(
+        &mut self,
+        client: Client,
+        root: &Path,
+        depth: usize,
+        journals: &mut HashMap<String, Journal>,
+    ) {
         let entries = match fs::read_dir(root) {
             Ok(entries) => entries,
             Err(_) => {
@@ -138,8 +183,17 @@ impl Discovery {
             let path = entry.path();
             if kind.is_dir() {
                 // Child journals have their own counters and may replay a parent transcript.
-                if client == Client::Codex || entry.file_name() != "subagents" {
-                    self.walk(client, &path, journals);
+                let name = entry.file_name();
+                let descend = match client {
+                    Client::Claude => name != "subagents",
+                    Client::Codex => true,
+                    Client::Qwen => depth == 0 || depth == 1 && name == "chats",
+                    Client::Kimi => {
+                        depth < 2 || depth == 2 && name == "agents" || depth == 3 && name == "main"
+                    }
+                };
+                if descend {
+                    self.walk(client, &path, depth + 1, journals);
                 }
                 continue;
             }
@@ -159,10 +213,22 @@ impl Discovery {
             {
                 continue;
             }
-            let native_id = name
-                .get(name.len().saturating_sub(36)..)
-                .filter(|id| is_uuid(id))
-                .unwrap_or(name);
+            let native_id = match client {
+                Client::Qwen if depth != 2 => continue,
+                Client::Kimi => {
+                    if depth != 4 || name != "wire" {
+                        continue;
+                    }
+                    let Some(id) = providers::kimi_session_id(&path) else {
+                        continue;
+                    };
+                    id
+                }
+                _ => name
+                    .get(name.len().saturating_sub(36)..)
+                    .filter(|id| is_uuid(id))
+                    .unwrap_or(name),
+            };
             let key = format!("{}:{native_id}", client.id());
             // The active root is read first. A duplicate archive is a second copy of that session.
             if journals.contains_key(&key) {
@@ -192,6 +258,23 @@ fn is_uuid(value: &str) -> bool {
             8 | 13 | 18 | 23 => byte == b'-',
             _ => byte.is_ascii_hexdigit(),
         })
+}
+
+pub fn indexing(
+    client: Client,
+    line: &[u8],
+    offset: i64,
+) -> serde_json::Result<Option<(Option<i64>, IndexEvent<'_>)>> {
+    if matches!(client, Client::Qwen | Client::Kimi) {
+        return providers::indexing(client, line, offset).map(Some);
+    }
+    let frame = Frame::read(line)?;
+    if frame.sidechain {
+        return Ok(None);
+    }
+    frame
+        .indexing(client, offset)
+        .map(|event| Some((frame.time(), event)))
 }
 
 pub fn scan(
@@ -277,8 +360,8 @@ pub struct Frame<'a> {
     pub message: Option<&'a RawValue>,
 }
 
-impl Frame<'_> {
-    pub fn read(bytes: &[u8]) -> serde_json::Result<Frame<'_>> {
+impl<'a> Frame<'a> {
+    pub fn read(bytes: &'a [u8]) -> serde_json::Result<Self> {
         serde_json::from_slice(bytes)
     }
 
@@ -296,7 +379,7 @@ impl Frame<'_> {
         }
     }
 
-    pub fn indexing(&self, client: Client, offset: i64) -> serde_json::Result<IndexEvent<'_>> {
+    fn indexing(&self, client: Client, offset: i64) -> serde_json::Result<IndexEvent<'a>> {
         let mut event = IndexEvent {
             cwd: self.cwd.clone(),
             ..IndexEvent::default()

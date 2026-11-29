@@ -43,7 +43,10 @@ impl Fixture {
         command
             .env("HOME", &self.0)
             .env_remove("CLAUDE_CONFIG_DIR")
-            .env_remove("CODEX_HOME");
+            .env_remove("CODEX_HOME")
+            .env_remove("QWEN_HOME")
+            .env_remove("QWEN_RUNTIME_DIR")
+            .env_remove("KIMI_CODE_HOME");
         command
     }
 
@@ -555,6 +558,73 @@ fn claude_launch_forms_preserve_native_arguments_and_record_the_session() {
 }
 
 #[test]
+fn qwen_and_kimi_launches_keep_native_flags_and_record_an_exact_link() {
+    let fixture = Fixture::new();
+    let timing_path = fixture.0.join(".toolbelt/lens/index.sqlite3.time");
+    fs::create_dir_all(timing_path.parent().unwrap()).unwrap();
+    let db = Connection::open(&timing_path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE time_runs (id INTEGER PRIMARY KEY,
+             client TEXT NOT NULL CHECK (client IN ('codex', 'claude')),
+             version TEXT, harness TEXT, kernel TEXT, native_session TEXT, started INTEGER,
+             heartbeat INTEGER, elapsed INTEGER, exit_code INTEGER,
+             capture INTEGER, logs INTEGER, spans INTEGER, rejected INTEGER);
+         CREATE TABLE time_events (
+             run INTEGER REFERENCES time_runs(id) ON DELETE CASCADE,
+             session TEXT, fingerprint TEXT, at INTEGER, event TEXT
+         );
+         INSERT INTO time_runs VALUES (1, 'claude', NULL, NULL, 'previous', 'prior-native-id', 0, 0, 100, 0, 1, 1, 0, 0);
+         INSERT INTO time_events VALUES (1, 'prior-native-id', 'old', 50, '{}');",
+    )
+    .unwrap();
+    drop(db);
+    for (client, flag, id) in [
+        ("qwen", "--resume", "12345678-9012-3456-7890-123456789012"),
+        ("kimi", "-S", "session_fixture"),
+    ] {
+        let launcher = fixture.0.join(client);
+        fs::write(
+            &launcher,
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '0.0.0'; exit 0; fi\nprintf '%s\\n' \"$OTEL_EXPORTER_OTLP_ENDPOINT\" \"$@\"\nexit 23\n",
+        )
+        .unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        let flags = [flag, id, "--model", "fixture", "--", "text with spaces", ""];
+        let output = fixture
+            .command()
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", "fixture-endpoint")
+            .arg("--")
+            .arg(launcher)
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(23));
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("fixture-endpoint\n{}\n", flags.join("\n")),
+        );
+        let timing = Connection::open(&timing_path).unwrap();
+        let row = timing.query_row(
+            "SELECT native_session, exit_code, capture, elapsed FROM time_runs WHERE client = ?1",
+            [client],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?, row.get::<_, Option<i64>>(3)?)),
+        )
+        .unwrap();
+        assert_eq!((&*row.0, row.1, row.2), (id, 23, 0));
+        assert!(row.3.is_some_and(|elapsed| elapsed >= 0));
+    }
+    let timing = Connection::open(timing_path).unwrap();
+    assert_eq!(
+        timing
+            .query_row("SELECT event FROM time_events WHERE run = 1", [], |row| row
+                .get::<_, String>(0))
+            .unwrap(),
+        "{}"
+    );
+}
+
+#[test]
 fn native_command_without_a_recorder_keeps_its_arguments_and_exit_status() {
     let fixture = Fixture::new();
     let launcher = fixture.0.join("other agent");
@@ -787,6 +857,176 @@ fn dashboard_json(port: u16, address: &str, url: &str) -> Value {
     let (status, body) = http_get(port, address, url);
     assert_eq!(status, 200, "{url}: {body}");
     serde_json::from_str(&body).unwrap()
+}
+
+#[test]
+fn watch_compares_the_same_request_and_tool_breakdown_across_four_clients() {
+    let fixture = Fixture::new();
+    let at = "2026-07-20T12:00:00Z";
+    let qwen = |uuid, input, cached, parts| {
+        json!({
+            "type":"assistant","uuid":uuid,"timestamp":at,"model":"qwen-fixture","contextWindowSize":8192,
+            "message":{"parts":parts},
+            "usageMetadata":{"promptTokenCount":input,"cachedContentTokenCount":cached,
+                "candidatesTokenCount":42,"thoughtsTokenCount":11,"totalTokenCount":input + 42}
+        })
+    };
+    fixture.journal(
+        ".qwen/projects/demo/chats/qwen-fixture.jsonl",
+        &[
+            json!({"type":"user","provenance":"real_user","cwd":"/fixtures/qwen","timestamp":at,
+                "message":{"parts":[{"text":"Read the README"}]}}),
+            qwen("q1", 1200, 500, json!([
+                {"text":"I should read it.","thought":true},
+                {"functionCall":{"id":"call","name":"read_file","args":{"file_path":"/fixtures/qwen/README.md"}}}
+            ])),
+            json!({"type":"tool_result","timestamp":at,"message":{"parts":[
+                {"functionResponse":{"id":"call","name":"read_file","response":{"output":"Hello world"}}}
+            ]}}),
+            qwen("q2", 1350, 900, json!([])),
+            json!({"type":"system","subtype":"chat_compression","timestamp":at,
+                "systemPayload":{"summaryPrefixLength":1,"compressedHistory":[{"role":"user","parts":[{"text":"Short summary"}]}]}}),
+            qwen("q3", 550, 0, json!([])),
+        ],
+    );
+    let kimi_time = 1784548800000_i64;
+    let kimi_usage = |uncached, cache_read, cache_write| {
+        json!({"type":"usage.record","usageScope":"turn","model":"kimi-fixture","time":kimi_time,
+            "usage":{"inputOther":uncached,"inputCacheRead":cache_read,"inputCacheCreation":cache_write,"output":42}})
+    };
+    let step = |event| json!({"type":"context.append_loop_event","time":kimi_time,"event":event});
+    let mut cumulative = kimi_usage(10000, 0, 0);
+    cumulative["usageScope"] = json!("session");
+    fixture.journal(
+        ".kimi-code/sessions/demo/session_fixture/agents/main/wire.jsonl",
+        &[
+            json!({"type":"turn.prompt","time":kimi_time,"origin":{"kind":"user"},"input":[{"type":"text","text":"Read the README"}]}),
+            json!({"type":"context.append_message","time":kimi_time,"message":{"role":"user","origin":{"kind":"user"},"content":[{"type":"text","text":"Read the README"}]}}),
+            step(json!({"type":"step.begin","step":1})),
+            step(json!({"type":"content.part","step":1,"part":{"type":"think","think":"I should read it."}})),
+            kimi_usage(600, 500, 100),
+            step(json!({"type":"content.part","step":1,"part":{"type":"text","text":"I will read it now."}})),
+            step(json!({"type":"tool.call","step":1,"toolCallId":"call","name":"ReadFile","args":{"path":"/fixtures/kimi/README.md"}})),
+            step(json!({"type":"tool.result","toolCallId":"call","result":{"output":"Hello world","isError":false}})),
+            step(json!({"type":"step.end","step":1,"usage":{"inputOther":600,"inputCacheRead":500,"inputCacheCreation":100,"output":42}})),
+            step(json!({"type":"step.begin","step":2})),
+            kimi_usage(450, 900, 0),
+            json!({"type":"context.apply_compaction","time":kimi_time,"contextSummary":"Short summary"}),
+            step(json!({"type":"step.begin","step":3})),
+            kimi_usage(550, 0, 0),
+            cumulative,
+        ],
+    );
+    fixture.journal(
+        ".kimi-code/sessions/demo/session_fixture/state.json",
+        &[json!({"cwd":"/fixtures/kimi","title":"Kimi fixture session"})],
+    );
+    fixture.journal(
+        ".kimi-code/sessions/demo/session_fixture/agents/child/wire.jsonl",
+        &[kimi_usage(10000, 10000, 0)],
+    );
+    let codex_usage = |total, input, cached| {
+        let mut record = codex_usage(total, input);
+        record["payload"]["info"]["last_token_usage"]["cached_input_tokens"] = json!(cached);
+        record["payload"]["info"]["last_token_usage"]["output_tokens"] = json!(42);
+        record
+    };
+    fixture.journal(".codex/sessions/rollout-codex-fixture.jsonl", &[
+        codex("session_meta", json!({"cwd":"/fixtures/codex"})),
+        codex("turn_context", json!({"model":"codex-fixture"})),
+        codex("response_item", json!({"type":"message","role":"user",
+            "content":[{"type":"input_text","text":"Read the README"}]})),
+        codex("response_item", json!({"type":"function_call","name":"read_file","call_id":"call","arguments":{"path":"README.md"}})),
+        codex_usage(1200, 1200, 500),
+        codex("response_item", json!({"type":"function_call_output","call_id":"call","output":"Hello world"})),
+        codex_usage(2550, 1350, 900),
+        codex("compacted", json!({})),
+        codex_usage(3100, 550, 0),
+    ]);
+    let claude_usage = |id, input: i64, cached: i64| {
+        let mut record = claude_usage(id, input - cached, 42);
+        record["message"]["usage"]["cache_read_input_tokens"] = json!(cached);
+        record["message"]["usage"]["cache_creation_input_tokens"] = json!(0);
+        record
+    };
+    let mut first = claude_usage("c1", 1200, 500);
+    first["message"]["content"] =
+        json!([{"type":"tool_use","id":"call","name":"Read","input":{"file_path":"README.md"}}]);
+    fixture.journal(".claude/projects/demo/claude-fixture.jsonl", &[
+        json!({"type":"user","timestamp":at,"message":{"content":"Read the README"}}),
+        first,
+        json!({"type":"user","timestamp":at,"message":{"content":[{"type":"tool_result","tool_use_id":"call","content":"Hello world"}]}}),
+        claude_usage("c2", 1350, 900),
+        json!({"type":"system","subtype":"compact_boundary","timestamp":at}),
+        claude_usage("c3", 550, 0),
+    ]);
+
+    let (_server, port, addr) = watch(&fixture);
+    for (client, id, expected_tool) in [
+        ("qwen", "qwen-fixture", "read_file"),
+        ("kimi", "session_fixture", "ReadFile"),
+        ("codex", "rollout-codex-fixture", "read_file"),
+        ("claude", "claude-fixture", "Read"),
+    ] {
+        let list = dashboard_json(
+            port,
+            &addr,
+            &format!("/api/sessions?period=all&client={client}"),
+        );
+        let sessions = list["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1, "{client}");
+        assert_eq!(sessions[0]["growth"], json!([1200, 1350, 550]), "{client}");
+        let session = dashboard_json(port, &addr, &format!("/api/session?id={id}"));
+        let first = &session["requests"][0];
+        let second = &session["requests"][1];
+        assert_eq!(first["input"], 1200);
+        assert_eq!(first["cached"], 500);
+        assert_eq!(first["output"], 42);
+        assert_eq!(first["ctx"]["tokens"]["result"], 0);
+        assert_eq!(second["delta"], 150);
+        assert_eq!(second["cached"], 900);
+        assert_eq!(session["requests"][2]["boundary"], "compaction");
+        assert_eq!(session["requests"][2]["ctx"]["tokens"]["result"], 0);
+        let context = dashboard_json(port, &addr, &format!("/api/context?id={id}&n=2"));
+        let tool = &context["incoming"][0];
+        assert_eq!(tool["tool"], expected_tool);
+        assert_eq!(tool["from"], 1);
+        assert_eq!(tool["to"], 2);
+        assert_eq!(tool["resultTokens"], 2);
+        assert!(
+            tool["argumentTokens"]
+                .as_i64()
+                .is_some_and(|tokens| tokens > 0)
+        );
+        assert!(tool["description"].as_str().unwrap().contains("README.md"));
+        assert_eq!(context["change"]["categoryDeltas"]["result"], 2);
+        assert_eq!(context["change"]["reportedDelta"], 150);
+        let timing = dashboard_json(port, &addr, &format!("/api/timing?id={id}"));
+        assert_eq!(timing["sources"]["journal"], true);
+        if matches!(client, "qwen" | "kimi") {
+            assert!(
+                session["requests"][2]["ctx"]["tokens"]["summary"]
+                    .as_i64()
+                    .unwrap()
+                    > 0
+            );
+            assert!(first["ctx"]["startup"].is_null());
+            assert!(second["ctx"]["tokens"]["thinking"].as_i64().unwrap() > 0);
+            assert!(
+                fixture
+                    .output(&["show", id, "--request", "2"])
+                    .contains("README.md")
+            );
+        }
+        if client == "qwen" {
+            assert_eq!(first["window"], 8192);
+        }
+        if client == "kimi" {
+            assert!(first["window"].is_null());
+            assert!(second["ctx"]["tokens"]["assistant"].as_i64().unwrap() > 0);
+            assert_eq!(session["name"], "Kimi fixture session");
+        }
+    }
 }
 
 #[test]
@@ -1740,7 +1980,8 @@ fn an_existing_index_gains_revision_stamps_and_keeps_saved_controls() {
     assert_eq!(indexed_count(&fixture), 1);
     let old = fixture.index();
     old.execute_batch(
-        "ALTER TABLE sessions DROP COLUMN changed_at_ns;
+        "PRAGMA user_version = 1;
+         ALTER TABLE sessions DROP COLUMN changed_at_ns;
          UPDATE requests SET input = 900;
          INSERT INTO startup_baselines (id, snapshot) VALUES (7, '{\"old_schema\":true}');",
     )
@@ -1765,7 +2006,7 @@ fn an_existing_index_gains_revision_stamps_and_keeps_saved_controls() {
     let input: i64 = db
         .query_row("SELECT input FROM requests", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 1);
+    assert_eq!(version, 2);
     assert!(stamp > 0);
     assert_eq!(input, 25);
     assert_eq!(baseline, "{\"old_schema\":true}");
