@@ -1,13 +1,15 @@
 # Lens
 
-Lens is a local Rust CLI for inspecting context growth and timing in Claude Code
-and Codex sessions.
+Lens is a local Rust CLI for inspecting context growth and timing in Codex,
+Claude Code, Qwen Code and Kimi Code sessions.
 
     lens -- codex
     lens -- claude
+    lens -- qwen
+    lens -- kimi
     lens watch
 
-Run `lens -- codex` or `lens -- claude` in a project to start a recorded session.
+Run `lens -- <client>` in a project to start a recorded launch.
 Run `lens watch` to start the local dashboard and open the link it prints.
 Run `lens --help` for the command list, interactive workflows and key bindings.
 
@@ -101,10 +103,16 @@ harness context and user input. Lens estimates those typed entries in journal
 order. Exact request membership and removals are unavailable from these entries.
 Actions remains available for linked tool results and issued calls.
 
-Use the same native client launch for ordinary work. Both views analyze
-existing journals locally. Use `lens -- codex` or `lens -- claude` to collect timing
-and available native OpenTelemetry. See the [Stage 3 decision](business/stage-3.md)
-for the evidence and the decision on a continuous request proxy.
+Both views analyze existing journals locally. All four clients show reported
+input, output and cache usage when available, estimated visible context
+categories, linked tools and observed compactions. Claude Code can supply
+exact request membership on supported journals. Codex, Qwen Code and Kimi
+Code use journal order for composition. Qwen records the context window on
+supported requests. Kimi leaves capacity unavailable. Startup baseline
+capture remains available for Codex and Claude Code.
+
+See the [Stage 3 decision](business/stage-3.md) for the decision on a
+continuous request proxy.
 
 ## Session timing
 
@@ -114,9 +122,13 @@ and retains its terminal, permissions, and exit status.
 
     lens -- codex
     lens -- claude
+    lens -- qwen
+    lens -- kimi
     lens -- codex resume <session-id>
     lens -- codex exec --sandbox read-only "Summarize the README"
     lens -- claude --help
+    lens -- qwen --help
+    lens -- kimi --help
     lens time
     lens time --run <recording-number>
     lens time <session-id>
@@ -194,6 +206,14 @@ An explicit `--session-id` or `--resume` with a full UUID also links the
 launch. Codex's `resume <uuid>` and `exec resume <uuid>` forms with the
 subcommand first also supply an exact link. Forks and interactive resume
 pickers use exact links from native events when available.
+
+Qwen Code and Kimi Code preserve the native arguments and environment. Lens
+records launch time and exit status and reads request and tool timing from
+their local journals. An explicit Qwen UUID passed with `--session-id` or
+`--resume`, or a Kimi ID passed with `--session`, links the launch when the
+native session is identifiable. Open the journal in Sessions and use
+`lens time` for launch metadata when there is no exact link.
+
 In a terminal, Ctrl+C goes to the native agent. Automation can stop a
 recording process by sending SIGTERM.
 
@@ -220,13 +240,15 @@ in the system's local time without a zone suffix.
 The reported span is first to last recorded activity, including idle time
 between events.
 
-Lens refreshes its SQLite index on demand. The first open after an index
-upgrade reads the journals again and displays a loading state. Sources include
-Claude Code project journals, Codex session journals and Codex archives. Lens
-respects CLAUDE_CONFIG_DIR and CODEX_HOME. The default index is
-~/.toolbelt/lens/index.sqlite3. Use --db PATH for another index. SQLite stores
-metadata, token counters and source positions. Lens reads tool result text
-from the original journals when showing a session.
+Lens refreshes its SQLite index on demand. It reads Codex session journals and
+archives, Claude Code project journals, Qwen project chats and Kimi main-agent
+journals. Set `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `QWEN_HOME`,
+`QWEN_RUNTIME_DIR` or `KIMI_CODE_HOME` when the respective client uses a
+custom location. The default index is `~/.toolbelt/lens/index.sqlite3`.
+On first use Lens upgrades older indexes and retains saved baselines and
+recordings. Give a previous Lens build its own `--db PATH` after an upgrade.
+SQLite stores metadata, token counters and source positions. Lens reads
+tool result text from the original journals when opening a session.
 
 Request input, cache read and output are provider-reported counts. Input includes
 cached context. For Claude Code, Lens adds uncached input, cache reads and cache

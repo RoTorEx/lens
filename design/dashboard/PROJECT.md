@@ -35,7 +35,7 @@ reviewed proposal; the frames below run the production renderer.
 | session-timing-dark | The same in the dark theme |
 
 Query parameters. Sessions: `q`, `period=24h|7d|30d|all`,
-`client=claude|codex`, `sort=name|last|peak|requests|compactions`,
+`client=claude|codex|qwen|kimi`, `sort=name|last|peak|requests|compactions`,
 `dir=asc|desc`, `automated=all`, and the return target `focus=<id>` with
 `y=<scroll>`. Session: `id`, `request=<key>` (stable request link), `n`
 (ordinal, current revision only), `view=timing`. Both take `theme`. On the
@@ -89,8 +89,8 @@ request, rewrite every key, fail the first Refresh, or an unknown session.
 | Growth sparkline | Recorded input per request, downsampled to 48 bucket maxima |
 | Iterations | Requests grouped from one recorded prompt to the next |
 | Tool calls | Calls issued by a request, in journal order, with the estimated size of the linked result and the receiving request |
-| Context panel | Startup groups (Codex estimate, or the newest same-model Claude baseline as a reference) plus per-message estimates since the last compaction; the rest of the reported input is unattributed |
-| Window | Codex `model_context_window` per request; for Claude, the baseline's window as a reference |
+| Context panel | The same categories for all four clients. Qwen and Kimi estimate the recorded blocks in journal order. Startup groups come from Codex or Claude evidence when available. The rest of the reported input is unattributed. |
+| Window | Codex `model_context_window` and Qwen `contextWindowSize` per request. For Claude, a matching baseline window can serve as a reference. Kimi leaves capacity unavailable. |
 | Prompts and turns | Recorded prompt previews, held in memory |
 | Active span | First to last journal activity |
 

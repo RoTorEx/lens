@@ -11,6 +11,8 @@
   const CLIENTS = {
     claude: { label: 'Claude Code', fill: 'var(--colors-series2)' },
     codex: { label: 'Codex', fill: 'var(--colors-series1)' },
+    qwen: { label: 'Qwen Code', fill: 'var(--colors-series3)' },
+    kimi: { label: 'Kimi Code', fill: 'var(--colors-series7)' },
   };
   const RECORDING = { recorded: 'Recorded', 'journal-only': 'Journal only', unavailable: 'Recording unavailable' };
   const BOUNDARY = {
@@ -227,7 +229,7 @@
   function sessionsPage(root) {
     applyTheme();
     const PERIODS = { '24h': '24h', '7d': '7d', '30d': '30d', all: 'All' };
-    const CLIENT_KEYS = ['all', 'claude', 'codex'];
+    const CLIENT_KEYS = ['all', ...Object.keys(CLIENTS)];
     const SORTS = ['name', 'last', 'peak', 'requests', 'compactions'];
     const pick = (value, allowed, fallback) => (allowed.includes(value) ? value : fallback);
     const state = {
@@ -248,7 +250,7 @@
           <span class="lx-filter-label" id="period-label">Period</span>
           <div class="lx-seg" data-role="period" role="group" aria-labelledby="period-label">${Object.entries(PERIODS).map(([p, l]) => `<button type="button" data-value="${p}">${l}</button>`).join('')}</div>
           <span class="lx-filter-label" id="client-label">Client</span>
-          <div class="lx-seg" data-role="client" role="group" aria-labelledby="client-label"><button type="button" data-value="all">All</button><button type="button" data-value="claude">Claude Code</button><button type="button" data-value="codex">Codex</button></div>
+          <div class="lx-seg" data-role="client" role="group" aria-labelledby="client-label">${CLIENT_KEYS.map((client) => `<button type="button" data-value="${client}">${CLIENTS[client]?.label || 'All'}</button>`).join('')}</div>
           <span class="lx-spacer"></span>
           <span class="lx-automation" data-role="automation"></span>
         </div>
@@ -345,7 +347,7 @@
       };
       const rows = sorted.slice(0, state.shown);
       const emptyText = state.data.roots === 0
-        ? 'Lens found no Claude Code or Codex journal directory.'
+        ? 'Lens found no supported agent journal directories.'
         : matching.length && !list.length ? `All ${count(matching.length)} matching sessions are automated reviews. Use Show all to include them.`
           : state.query ? 'No session matches the search in this period.'
             : 'Lens has not indexed a session in this period. Widen the period or start one with <span class="lx-mono">lens -- claude</span>.';
@@ -988,9 +990,9 @@
       const notes = [];
       notes.push(q.exact
         ? (q.missing ? 'Rebuilt from the journal’s request snapshot; some bodies are missing.' : 'Exact request contents from the journal’s request snapshot.')
-        : `Contents follow journal order${s.client === 'codex' ? '; Codex does not record each request’s exact items' : ''}.`);
+        : 'Contents are estimated from journal order.');
       if (s.calibration && Math.abs(s.calibration - 1) > 0.05) notes.push(`Text estimates are scaled ×${s.calibration.toFixed(2)} to match this session’s provider output counts.`);
-      if (q.comp.attachment) notes.push('Images are sized at one token per 28×28 px patch, long edge up to 2576 px; provider deltas confirmed this scale.');
+      if (s.client === 'claude' && q.exact && q.comp.attachment) notes.push('The image estimate uses one token per 28×28 px patch with a maximum long edge of 2576 px.');
       if (q.missing) notes.push(`${q.missing} message ${q.missing === 1 ? 'body is' : 'bodies are'} referenced but not stored in the journal.`);
       if (q.ctx.startup == null) notes.push('Startup size is unavailable for this request.');
       if (q.remainder < 0) notes.push(`The estimates exceed the reported input by ${tok(-q.remainder)} (${pct(-q.remainder / q.input)}).`);

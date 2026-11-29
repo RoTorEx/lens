@@ -250,7 +250,7 @@ pub fn from_session(
 ) -> Result<Option<SessionSample>> {
     match session.client {
         Client::Codex => codex::from_journal(session, first, instructions),
-        Client::Claude => Ok(None),
+        Client::Claude | Client::Qwen | Client::Kimi => Ok(None),
     }
 }
 
@@ -258,6 +258,7 @@ pub fn core_instructions(directory: &Path, client: Client) -> Option<String> {
     let name = match client {
         Client::Claude => "CLAUDE.md",
         Client::Codex => "AGENTS.md",
+        Client::Qwen | Client::Kimi => return None,
     };
     std::fs::read_to_string(directory.join(name)).ok()
 }
@@ -291,6 +292,7 @@ fn metadata(value: Option<&str>) -> Option<String> {
 pub fn run(
     command: Option<Command>,
     index: &mut Index,
+    home: &Path,
     claude_root: &Path,
     codex_root: &Path,
     interactive: bool,
@@ -326,8 +328,11 @@ pub fn run(
                     let id = session
                         .as_deref()
                         .context("pass --session with a Codex session ID")?;
-                    index.refresh(&Discovery::read(claude_root, codex_root))?;
+                    index.refresh(&Discovery::read(home, claude_root, codex_root))?;
                     codex_control(index, id, codex_root)?
+                }
+                Client::Qwen | Client::Kimi => {
+                    anyhow::bail!("startup baseline capture is available for Codex and Claude Code")
                 }
             };
             if let Some(version) = metadata(harness_version.as_deref()) {

@@ -12,7 +12,7 @@ use serde_json::{Value, value::RawValue};
 use tiktoken_rs::{CoreBPE, o200k_base_singleton};
 
 use crate::index::{Request, Session};
-use crate::journal::{self, Client, Frame};
+use crate::journal::{self, Client, Frame, providers};
 use crate::titles;
 
 struct Call {
@@ -268,6 +268,7 @@ struct Collector<'a> {
     sample_requests: HashMap<&'a str, usize>,
     calls: HashMap<String, Call>,
     seen_results: HashSet<String>,
+    step_started: Option<i64>,
     data: Attribution,
 }
 
@@ -278,17 +279,13 @@ impl Collector<'_> {
         id: &str,
         name: &str,
         namespace: Option<&str>,
-        input: Option<&RawValue>,
-        native_issuer: Option<usize>,
+        arguments: Option<&Value>,
+        issuer: Option<usize>,
     ) {
         let Entry::Vacant(entry) = self.calls.entry(id.to_owned()) else {
             return;
         };
-        let issuer = native_issuer
-            .or_else(|| issuer(self.session.client, self.requests, self.compactions, offset));
-        let arguments = input.and_then(decode_arguments);
         let references = arguments
-            .as_ref()
             .filter(|_| name == "exec" && matches!(namespace, None | Some("functions")))
             .and_then(|value| value.as_str().or_else(|| value.get("code")?.as_str()))
             .map_or_else(Vec::new, script_tools);
@@ -299,10 +296,7 @@ impl Collector<'_> {
             None => crate::label(name, 68),
         };
         let description = if references.is_empty() {
-            match arguments
-                .as_ref()
-                .and_then(|value| subject(name, value, self.session.cwd.as_deref()))
-            {
+            match arguments.and_then(|value| subject(name, value, self.session.cwd.as_deref())) {
                 Some(subject) => format!("{tool_name} · {subject}"),
                 None => tool_name.clone(),
             }
@@ -319,7 +313,7 @@ impl Collector<'_> {
             calls.push(ToolCall {
                 id: id.to_owned(),
                 tool: tool.clone(),
-                argument_tokens: arguments.as_ref().map(|arguments| {
+                argument_tokens: arguments.map(|arguments| {
                     let bpe = o200k_base_singleton();
                     match arguments {
                         Value::String(text) => estimate_text(text, bpe),
@@ -342,7 +336,7 @@ impl Collector<'_> {
         });
     }
 
-    fn add_result(&mut self, offset: i64, id: &str, content: Option<&RawValue>) {
+    fn add_result(&mut self, offset: i64, id: &str, measure: impl FnOnce() -> ContentMeasure) {
         if !self.seen_results.insert(id.to_owned()) {
             return;
         }
@@ -357,7 +351,7 @@ impl Collector<'_> {
             call.offset,
             offset,
         );
-        let measure = estimate(content);
+        let measure = measure();
         if request.is_some() && measure.missing_text {
             self.data.partial += 1;
         }
@@ -402,14 +396,17 @@ impl Collector<'_> {
                         id,
                         name,
                         tool.namespace,
-                        tool.arguments.or(tool.input),
-                        None,
+                        tool.arguments
+                            .or(tool.input)
+                            .and_then(decode_arguments)
+                            .as_ref(),
+                        issuer(Client::Codex, self.requests, self.compactions, offset),
                     );
                 }
             }
             "function_call_output" | "custom_tool_call_output" | "mcp_tool_call_output" => {
                 if let Some(id) = tool.call_id {
-                    self.add_result(offset, id, tool.output);
+                    self.add_result(offset, id, || estimate(tool.output));
                 } else {
                     self.data.unmatched += 1;
                 }
@@ -444,17 +441,87 @@ impl Collector<'_> {
             match block.kind {
                 "tool_use" => {
                     if let (Some(id), Some(name)) = (block.id, block.name) {
-                        self.add_call(offset, id, name, None, block.input, native_issuer);
+                        self.add_call(
+                            offset,
+                            id,
+                            name,
+                            None,
+                            block.input.and_then(decode_arguments).as_ref(),
+                            native_issuer.or_else(|| {
+                                issuer(Client::Claude, self.requests, self.compactions, offset)
+                            }),
+                        );
                     }
                 }
                 "tool_result" => {
                     if let Some(id) = block.tool_use_id {
-                        self.add_result(offset, id, block.content);
+                        self.add_result(offset, id, || estimate(block.content));
                     } else {
                         self.data.unmatched += 1;
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    fn provider(&mut self, offset: i64, line: &[u8]) {
+        let client = self.session.client;
+        let markers: &[&[u8]] = match client {
+            Client::Qwen => &[b"\"assistant\"", b"\"user\"", b"\"tool_result\""],
+            Client::Kimi => &[
+                b"\"turn.prompt\"",
+                b"\"turn.steer\"",
+                b"\"tool.call\"",
+                b"\"tool.result\"",
+                b"\"step.begin\"",
+            ],
+            _ => return,
+        };
+        let Some(record) = providers::read_record(line, markers) else {
+            return;
+        };
+        if let Some(preview) = providers::prompt(client, &record) {
+            self.data.prompts.push(Prompt { offset, preview });
+        }
+        if client == Client::Kimi && record["event"]["type"] == "step.begin" {
+            self.step_started = Some(offset);
+        }
+        for event in providers::tool_events(client, &record) {
+            match event {
+                providers::ToolEvent::Call {
+                    id,
+                    name,
+                    arguments,
+                } => {
+                    let issued = if client == Client::Qwen {
+                        record["uuid"]
+                            .as_str()
+                            .and_then(|sample| self.sample_requests.get(sample).copied())
+                            .or_else(|| {
+                                self.requests
+                                    .binary_search_by_key(&offset, |request| request.offset)
+                                    .ok()
+                            })
+                    } else {
+                        issuer(client, self.requests, self.compactions, offset).filter(|&i| {
+                            self.step_started
+                                .is_some_and(|start| self.requests[i].offset > start)
+                        })
+                    };
+                    self.add_call(offset, id, name, None, arguments, issued);
+                }
+                providers::ToolEvent::Result {
+                    id, output, parts, ..
+                } => {
+                    self.add_result(offset, id, || {
+                        let mut measure = ContentMeasure::inspect(output);
+                        for part in parts.and_then(Value::as_array).into_iter().flatten() {
+                            measure.add(Some(part));
+                        }
+                        measure
+                    });
+                }
             }
         }
     }
@@ -473,7 +540,7 @@ fn issuer(
     let after = requests.partition_point(|request| request.offset <= called_at);
     let index = match client {
         Client::Codex => after,
-        Client::Claude => after.checked_sub(1)?,
+        Client::Claude | Client::Qwen | Client::Kimi => after.checked_sub(1)?,
     };
     let request = requests.get(index)?;
     (epoch(compactions, request.offset) == epoch(compactions, called_at)).then_some(index)
@@ -505,20 +572,6 @@ fn recipient(
         .then_some(next)
 }
 
-fn tool_lines(client: Client) -> memmem::Finder<'static> {
-    match client {
-        Client::Codex => memmem::Finder::new(b"_call"),
-        Client::Claude => memmem::Finder::new(b"\"tool_"),
-    }
-}
-
-fn prompt_lines(client: Client) -> memmem::Finder<'static> {
-    match client {
-        Client::Codex => memmem::Finder::new(b"\"user_message\""),
-        Client::Claude => memmem::Finder::new(b"\"user\""),
-    }
-}
-
 pub fn collect(
     session: &Session,
     requests: &[Request],
@@ -528,7 +581,7 @@ pub fn collect(
         session,
         requests,
         compactions,
-        sample_requests: if session.client == Client::Claude {
+        sample_requests: if matches!(session.client, Client::Claude | Client::Qwen) {
             requests
                 .iter()
                 .enumerate()
@@ -539,10 +592,20 @@ pub fn collect(
         },
         calls: HashMap::new(),
         seen_results: HashSet::new(),
+        step_started: None,
         data: Attribution::with_requests(requests.len()),
     };
-    let tool_lines = tool_lines(session.client);
-    let prompt_lines = prompt_lines(session.client);
+    let filters = match session.client {
+        Client::Codex => Some((
+            memmem::Finder::new(b"_call"),
+            memmem::Finder::new(b"\"user_message\""),
+        )),
+        Client::Claude => Some((
+            memmem::Finder::new(b"\"tool_"),
+            memmem::Finder::new(b"\"user\""),
+        )),
+        Client::Qwen | Client::Kimi => None,
+    };
     let mut transcript_prompts = Vec::new();
     let codex_user = memmem::Finder::new(b"\"user\"");
     journal::scan(
@@ -551,6 +614,10 @@ pub fn collect(
         0,
         session.offset,
         |offset, line| {
+            let Some((tool_lines, prompt_lines)) = &filters else {
+                collector.provider(offset, line);
+                return Ok(());
+            };
             let has_tools = tool_lines.find(line).is_some();
             let has_prompt = prompt_lines.find(line).is_some();
             let possible_transcript =
@@ -574,6 +641,9 @@ pub fn collect(
                     match session.client {
                         Client::Codex => collector.codex(frame, offset),
                         Client::Claude => collector.claude(frame, offset),
+                        Client::Qwen | Client::Kimi => {
+                            unreachable!("handled before legacy filtering")
+                        }
                     }
                 }
             }
@@ -701,7 +771,14 @@ fn subject(tool: &str, value: &Value, cwd: Option<&str>) -> Option<String> {
     }
     if matches!(
         tool,
-        "Bash" | "shell" | "shell_command" | "exec_command" | "run_terminal_command" | "Terminal"
+        "Bash"
+            | "Shell"
+            | "shell"
+            | "shell_command"
+            | "exec_command"
+            | "run_shell_command"
+            | "run_terminal_command"
+            | "Terminal"
     ) {
         return value
             .get("command")
@@ -917,17 +994,30 @@ fn estimate(raw: Option<&RawValue>) -> ContentMeasure {
 
 fn attachment_kind(block: &Value) -> Option<&'static str> {
     let media_type = block.pointer("/source/media_type").and_then(Value::as_str);
+    if let Some(media_type) = providers::qwen_attachment(block) {
+        return Some(match media_type {
+            "application/pdf" => "PDF",
+            mime if mime.starts_with("image/") => image_name(Some(mime)),
+            _ => "attachment",
+        });
+    }
     match block["type"].as_str()? {
-        "image" | "input_image" | "output_image" => Some(match media_type {
-            Some("image/png") => "PNG image",
-            Some("image/jpeg") => "JPEG image",
-            Some("image/gif") => "GIF image",
-            Some("image/webp") => "WebP image",
-            _ => "image",
-        }),
+        "image" | "input_image" | "output_image" | "image_url" => Some(image_name(media_type)),
         "document" if media_type == Some("application/pdf") => Some("PDF"),
         "document" => Some("document"),
+        "audio_url" => Some("audio attachment"),
+        "video_url" => Some("video attachment"),
         _ => None,
+    }
+}
+
+fn image_name(media_type: Option<&str>) -> &'static str {
+    match media_type {
+        Some("image/png") => "PNG image",
+        Some("image/jpeg") => "JPEG image",
+        Some("image/gif") => "GIF image",
+        Some("image/webp") => "WebP image",
+        _ => "image",
     }
 }
 

@@ -15,7 +15,7 @@ use super::{
 };
 use crate::detail::{self, ToolMark};
 use crate::index::{Index, Request, Session};
-use crate::journal::{self, Client, Frame};
+use crate::journal::{self, Client, Frame, providers};
 use crate::local;
 
 pub(crate) const SESSION_TIMELINE: &str = "Session timeline";
@@ -148,7 +148,7 @@ fn show_recent(mut out: impl Write, runs: Vec<Recording>) -> Result<()> {
     if runs.is_empty() {
         writeln!(
             out,
-            "No Lens recordings. Start with lens -- codex or lens -- claude."
+            "No Lens recordings. Start with lens -- codex, lens -- claude, lens -- qwen or lens -- kimi."
         )?;
         return Ok(());
     }
@@ -641,8 +641,13 @@ fn report(
             "This recording has no linked session journal yet.".into()
         } else if session.is_none() {
             "Journal timing is available when the linked journal appears in Sessions.".into()
-        } else {
+        } else if client == Client::Claude {
             "Claude uses journal timing here. Lens accepts native OTLP when loopback export is already enabled for the launch.".into()
+        } else {
+            format!(
+                "{} timing uses the local journal and linked launch metadata.",
+                client.name()
+            )
         };
         rows.push(Row::Note(note));
     }
@@ -928,28 +933,78 @@ fn journal_events(
         0,
         session.offset,
         |offset, line| {
-            let Ok(frame) = Frame::read(line) else {
-                return Ok(());
-            };
-            let Some(at) = frame.time().filter(|_| !frame.sidechain) else {
-                return Ok(());
+            let provider;
+            let (at, marks) = if matches!(session.client, Client::Qwen | Client::Kimi) {
+                let markers: &[&[u8]] = if session.client == Client::Qwen {
+                    &[
+                        b"\"functionCall\"",
+                        b"\"tool_result\"",
+                        b"\"chat_compression\"",
+                        b"\"user\"",
+                    ]
+                } else {
+                    &[
+                        b"\"tool.call\"",
+                        b"\"tool.result\"",
+                        b"\"context.apply_compaction\"",
+                        b"\"turn.prompt\"",
+                    ]
+                };
+                provider = providers::read_record(line, markers);
+                let Some(record) = provider.as_ref() else {
+                    return Ok(());
+                };
+                let Some(at) = providers::record_time(session.client, record) else {
+                    return Ok(());
+                };
+                if providers::prompt(session.client, record).is_some() {
+                    events.push(point(Kind::Prompt, "User prompt".into(), at));
+                }
+                let marks = providers::tool_events(session.client, record)
+                    .into_iter()
+                    .map(|event| match event {
+                        providers::ToolEvent::Call {
+                            id,
+                            name,
+                            arguments,
+                        } => ToolMark::Call(
+                            id,
+                            name,
+                            arguments
+                                .and_then(|args| args.get("command"))
+                                .and_then(detail::recorded_check),
+                        ),
+                        providers::ToolEvent::Result { id, failed, .. } => {
+                            ToolMark::Result(id, failed)
+                        }
+                    })
+                    .collect();
+                (at, marks)
+            } else {
+                let Ok(frame) = Frame::read(line) else {
+                    return Ok(());
+                };
+                let Some(at) = frame.time().filter(|_| !frame.sidechain) else {
+                    return Ok(());
+                };
+                if session.client == Client::Codex
+                    && frame.kind == "event_msg"
+                    && let Some(mark) = frame
+                        .payload
+                        .and_then(|raw| codex_journal_mark(raw.get(), at))
+                {
+                    let mut event = point(mark.kind, mark.label, mark.at);
+                    event.end = mark.end;
+                    event.elapsed = mark.elapsed;
+                    event.outcome = mark.outcome;
+                    events.push(event);
+                }
+                (at, detail::timing_marks(session.client, &frame))
             };
             if compactions.binary_search(&offset).is_ok() {
                 events.push(point(Kind::Compaction, "Context compacted".into(), at));
             }
-            if session.client == Client::Codex
-                && frame.kind == "event_msg"
-                && let Some(mark) = frame
-                    .payload
-                    .and_then(|raw| codex_journal_mark(raw.get(), at))
-            {
-                let mut event = point(mark.kind, mark.label, mark.at);
-                event.end = mark.end;
-                event.elapsed = mark.elapsed;
-                event.outcome = mark.outcome;
-                events.push(event);
-            }
-            for mark in detail::timing_marks(session.client, &frame) {
+            for mark in marks {
                 match mark {
                     ToolMark::Call(call, name, check) if !completed.contains(call) => {
                         let kind = if question_tool(name) {

@@ -23,7 +23,7 @@ use super::approval::{self, Observer, Protocol};
 use super::otlp::{Signal, decode};
 use super::store::Store;
 use super::{identifier, native_id, now};
-use crate::journal::Client;
+use crate::journal::{Client, providers};
 
 const MAX_BATCH: usize = 8 * 1024 * 1024;
 const CHECK_INTERVAL: Duration = Duration::from_millis(120);
@@ -182,11 +182,12 @@ fn prepare_recording(
     );
     let store = Store::open(db).context("open local recording storage")?;
     let version = client_version(program);
-    let harness = harness_version(&config_dir.join(if client == Client::Codex {
-        "AGENTS.md"
-    } else {
-        "CLAUDE.md"
-    }));
+    let instructions = match client {
+        Client::Codex | Client::Kimi => "AGENTS.md",
+        Client::Claude => "CLAUDE.md",
+        Client::Qwen => "QWEN.md",
+    };
+    let harness = harness_version(&config_dir.join(instructions));
     let cwd = env::current_dir()?;
     let project = if client == Client::Codex {
         option_value(args, "--cd", "-C").map_or(cwd.clone(), |path| cwd.join(path))
@@ -201,6 +202,7 @@ fn prepare_recording(
     let session = match client {
         Client::Claude => prepare_claude_session(&mut command, args),
         Client::Codex => codex_resume_id(args),
+        Client::Qwen | Client::Kimi => explicit_session(client, args),
     };
     let claude = if client == Client::Claude {
         local_claude_signals()
@@ -326,7 +328,7 @@ fn approval_protocol(client: Client, args: &[OsString]) -> Option<Protocol> {
         {
             Some(Protocol::Claude)
         }
-        Client::Claude => None,
+        Client::Claude | Client::Qwen | Client::Kimi => None,
     }
 }
 
@@ -460,6 +462,7 @@ fn configure(
                  log_sse_deltas=false,tool_result={{max_bytes=0}}}}"
             ));
         }
+        Client::Qwen | Client::Kimi => unreachable!("these clients use their local journals"),
     }
 }
 
@@ -533,6 +536,37 @@ fn codex_resume_id(args: &[OsString]) -> Option<String> {
         _ => return None,
     };
     native_id(id.to_str()?)
+}
+
+fn explicit_session(client: Client, args: &[OsString]) -> Option<String> {
+    if args.iter().take_while(|arg| *arg != "--").any(|arg| {
+        matches!(
+            arg.to_str(),
+            Some("--help" | "-h" | "--version" | "-v" | "-V")
+        )
+    }) {
+        return None;
+    }
+    let id = match client {
+        Client::Qwen => {
+            if args
+                .iter()
+                .take_while(|arg| *arg != "--")
+                .any(|arg| arg == "--fork-session")
+            {
+                return None;
+            }
+            option_value(args, "--session-id", "")
+                .or_else(|| option_value(args, "--resume", "-r"))?
+                .to_str()
+                .filter(|id| providers::is_qwen_id(id))
+        }
+        Client::Kimi => option_value(args, "--session", "-S")?
+            .to_str()
+            .filter(|id| providers::is_kimi_id(id)),
+        _ => None,
+    }?;
+    Some(id.to_owned())
 }
 
 fn fresh_claude_session(args: &[OsString]) -> bool {

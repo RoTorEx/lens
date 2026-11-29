@@ -11,7 +11,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::index::Session;
-use crate::journal::{self, Client};
+use crate::journal::{self, Client, providers};
 
 pub fn read(codex_home: &Path, sessions: &[Session]) -> HashMap<String, String> {
     let wanted: HashSet<_> = sessions
@@ -28,10 +28,31 @@ pub fn read(codex_home: &Path, sessions: &[Session]) -> HashMap<String, String> 
                 Client::Codex => codex
                     .remove(session.native_id())
                     .or_else(|| codex_first_message(session)),
+                Client::Qwen | Client::Kimi => native_title(session),
             };
             name.map(|name| (session.key.clone(), name))
         })
         .collect()
+}
+
+fn native_title(session: &Session) -> Option<String> {
+    if session.client == Client::Kimi
+        && let Some(title) = providers::kimi_metadata(&session.path)
+            .and_then(|state| state.title)
+            .as_deref()
+            .and_then(clean)
+    {
+        return Some(title);
+    }
+    let markers: &[&[u8]] = if session.client == Client::Qwen {
+        &[b"\"user\""]
+    } else {
+        &[b"\"turn.prompt\""]
+    };
+    let input = BufReader::new(File::open(&session.path).ok()?);
+    input.split(b'\n').map_while(Result::ok).find_map(|line| {
+        providers::prompt(session.client, &providers::read_record(&line, markers)?)
+    })
 }
 
 #[derive(Deserialize)]
@@ -310,7 +331,7 @@ fn user_text(value: &Value) -> Option<String> {
     })
 }
 
-fn user_preview(text: &str) -> Option<String> {
+pub(crate) fn user_preview(text: &str) -> Option<String> {
     let text = text.trim_start();
     if text.starts_with("<system-reminder>") || text.starts_with("<local-command-") {
         None

@@ -33,6 +33,8 @@
     ['4a7c09', 'Recipe extraction from a clip', 'workflows/recipes', 'claude', 'claude-sonnet-5-5', 17280, 40, 0.5],
     ['d0f8b2', 'Index rebuild under contention', 'dev-tools/lens', 'claude', 'claude-opus-5-5', 24480, 150, 1.3],
     ['72e9ad', 'Invoice matching rules', 'business/jdg', 'claude', 'claude-opus-5-5', 33120, 66, 0.7],
+    ['2ab519', 'Inspect workspace tests', 'dev-tools/lens', 'qwen', 'qwen3-coder', 620, 28, 0.6],
+    ['e24754', 'Read the sample repository', 'workflows/grist', 'kimi', 'kimi-k2.5', 850, 36, 0.8],
   ];
 
   const PROMPTS = [
@@ -70,6 +72,14 @@
       ['view_image', 5, [200, 600], ['screenshot.png'], true],
       ['web_search', 6, [2000, 8000], ['sqlite wal reader contention']],
       ['update_plan', 8, [60, 300], ['plan']],
+    ],
+    qwen: [
+      ['read_file', 60, [1200, 11000], ['src/index.rs', 'README.md']],
+      ['run_shell_command', 40, [100, 5000], ['make check', 'git status']],
+    ],
+    kimi: [
+      ['ReadFile', 60, [1800, 14000], ['src/journal.rs', 'README.md']],
+      ['Shell', 40, [50, 2200], ['cargo test', 'git status']],
     ],
   };
 
@@ -129,9 +139,10 @@
     const r = rng(hash(`${id}:v2`));
     const last = NOW - ageMin * MIN;
     const created = last - durMin * MIN;
-    const groups = STARTUP_GROUPS[client].map(([group, items]) => ({ group, items: items.map(([n, tokens]) => ({ name: n, tokens })) }));
-    const startup = groups.reduce((t, g) => t + g.items.reduce((u, x) => u + x.tokens, 0), 0);
-    const window = client === 'codex' ? 475000 : 1000000;
+    const groups = (STARTUP_GROUPS[client] || []).map(([group, items]) => ({ group, items: items.map(([n, tokens]) => ({ name: n, tokens })) }));
+    const startup = groups.length ? groups.reduce((t, g) => t + g.items.reduce((u, x) => u + x.tokens, 0), 0) : null;
+    const initialInput = startup ?? 18000;
+    const window = client === 'kimi' ? null : client === 'codex' ? 475000 : client === 'qwen' ? 262144 : 1000000;
     const compactAt = client === 'codex' ? 440000 : 230000;
     const tiny = size === 0;
     const turnCount = tiny ? 1 : Math.max(2, Math.round((5 + r() * 7) * size));
@@ -142,7 +153,7 @@
     const compactions = [];
     const deferred = new Map();
     const evidenceCase = id === 'a3f9c1';
-    let context = startup;
+    let context = initialInput;
     let carry = [];
     for (let t = 0; t < turnCount; t++) {
       const prompt = tiny ? 'hi' : PROMPTS[(hash(id) + t * 5) % PROMPTS.length];
@@ -156,7 +167,7 @@
         let segmentStart = false;
         if (compactions.length && compactions[compactions.length - 1] === n - 1) {
           segmentStart = true;
-          context = startup;
+          context = initialInput;
           arriving.push({ kind: 'summary', label: 'Compaction summary', tokens: null });
         }
         const visible = arriving.reduce((u, m) => u + (m.tokens ?? 0), 0);
@@ -208,7 +219,7 @@
           : segmentStart ? 'compaction' : modelChanged ? 'model-change' : null;
         requests.push({
           n, key: requestKey(n), at: 0, model: requestModel, input: context, output, cached: Math.round(context * 0.94),
-          window, windowSource: client === 'codex' ? 'journal' : 'baseline',
+          window, windowSource: client === 'kimi' ? null : client === 'claude' ? 'baseline' : 'journal',
           delta, comparable: boundary == null, boundary,
           segmentStart, modelChanged, turn: t + 1, issued,
         });
@@ -239,7 +250,7 @@
       q.ctx = {
         tokens: { ...running.tokens }, unsized: { ...running.unsized }, missing: 0,
         exact, startup, known, remainder: q.input - known,
-        startupSource: exact ? 'request-shape' : 'journal-estimate',
+        startupSource: exact ? 'request-shape' : startup == null ? 'unavailable' : 'journal-estimate',
         shape: exact ? 0 : null,
       };
       ranges.push([start, cursor]);

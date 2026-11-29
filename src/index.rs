@@ -7,13 +7,12 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
-use crate::journal::{self, Client, Discovery, FileStamp, Frame, Journal, Usage};
+use crate::journal::{self, Client, Discovery, FileStamp, Journal, Usage, providers};
 use crate::startup::{Baseline, Snapshot};
 
-const SCHEMA: &str = "
-CREATE TABLE sessions (
+const SESSION_FIELDS: &str = "
     key TEXT PRIMARY KEY,
-    client TEXT NOT NULL CHECK (client IN ('codex', 'claude')),
+    client TEXT NOT NULL CHECK (client IN ('codex', 'claude', 'qwen', 'kimi')),
     path TEXT NOT NULL,
     dev INTEGER NOT NULL,
     ino INTEGER NOT NULL,
@@ -26,8 +25,9 @@ CREATE TABLE sessions (
     ended INTEGER,
     cwd TEXT,
     model TEXT,
-    bad_records INTEGER NOT NULL DEFAULT 0
-);
+    bad_records INTEGER NOT NULL DEFAULT 0";
+
+const SCHEMA: &str = "
 CREATE TABLE requests (
     session TEXT NOT NULL REFERENCES sessions(key) ON DELETE CASCADE,
     sample TEXT NOT NULL,
@@ -46,8 +46,7 @@ CREATE TABLE compactions (
     kind TEXT NOT NULL,
     at INTEGER,
     PRIMARY KEY (session, offset)
-) WITHOUT ROWID;
-PRAGMA user_version = 1;";
+) WITHOUT ROWID;";
 
 const STARTUP_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS startup_baselines (
@@ -192,15 +191,30 @@ pub(crate) fn open_local(path: &Path) -> Result<Connection> {
     Ok(db)
 }
 
+pub(crate) fn check_foreign_keys(db: &Connection) -> Result<()> {
+    let broken = db
+        .query_row("PRAGMA foreign_key_check", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .optional()?;
+    if let Some(table) = broken {
+        bail!("invalid foreign key in {table}");
+    }
+    Ok(())
+}
+
 impl Index {
     pub fn open(path: &Path) -> Result<Self> {
         let mut db = open_local(path)?;
+        db.pragma_update(None, "foreign_keys", false)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         match tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? {
-            0 => tx.execute_batch(SCHEMA)?,
+            0 => {
+                tx.execute_batch(&format!("CREATE TABLE sessions ({SESSION_FIELDS});"))?;
+                tx.execute_batch(SCHEMA)?;
+            }
             1 => {
-                // Keep index v1 readable by existing binaries. Missing revision stamps
-                // are repopulated from the journals on the next refresh.
+                // Early v1 databases did not have a revision stamp.
                 let has_change_time: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'changed_at_ns')",
                     [],
@@ -211,11 +225,26 @@ impl Index {
                         "ALTER TABLE sessions ADD COLUMN changed_at_ns INTEGER NOT NULL DEFAULT 0;",
                     )?;
                 }
+                // Rebuild the parent in place without firing its cascading deletes.
+                tx.execute_batch(&format!("CREATE TABLE sessions_new ({SESSION_FIELDS});"))?;
+                tx.execute_batch(
+                    "INSERT INTO sessions_new
+                         (key, client, path, dev, ino, size, mtime, mtime_ns, changed_at_ns,
+                          offset, started, ended, cwd, model, bad_records)
+                     SELECT key, client, path, dev, ino, size, mtime, mtime_ns, changed_at_ns,
+                            offset, started, ended, cwd, model, bad_records FROM sessions;
+                     DROP TABLE sessions;
+                     ALTER TABLE sessions_new RENAME TO sessions;",
+                )?;
+                check_foreign_keys(&tx)?;
             }
+            2 => {}
             version => bail!("unsupported Lens index version {version}"),
         }
         tx.execute_batch(STARTUP_SCHEMA)?;
+        tx.pragma_update(None, "user_version", 2)?;
         tx.commit()?;
+        db.pragma_update(None, "foreign_keys", true)?;
         Ok(Self { db })
     }
 
@@ -661,7 +690,10 @@ fn import(db: &Connection, journal: &Journal) -> Result<()> {
 
     let mut started: Option<i64> = None;
     let mut ended: Option<i64> = None;
-    let mut cwd = None;
+    let mut cwd = (journal.client == Client::Kimi)
+        .then(|| providers::kimi_metadata(&journal.path))
+        .flatten()
+        .and_then(|state| state.cwd);
     let mut model: Option<String> = None;
     let mut bad_records = 0;
     let mut put_request = db.prepare_cached(
@@ -687,22 +719,18 @@ fn import(db: &Connection, journal: &Journal) -> Result<()> {
          )",
     )?;
     let new_offset = journal::scan(&journal.path, stamp, 0, stamp.size, |offset, line| {
-        let Ok(frame) = Frame::read(line) else {
-            bad_records += 1;
-            return Ok(());
+        let (at, event) = match journal::indexing(journal.client, line, offset) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return Ok(()),
+            Err(_) => {
+                bad_records += 1;
+                return Ok(());
+            }
         };
-        if frame.sidechain {
-            return Ok(());
-        }
-        let at = frame.time();
         if let Some(at) = at {
             started = Some(started.map_or(at, |start| start.min(at)));
             ended = Some(ended.map_or(at, |end| end.max(at)));
         }
-        let Ok(event) = frame.indexing(journal.client, offset) else {
-            bad_records += 1;
-            return Ok(());
-        };
         if cwd.is_none() {
             cwd = event.cwd.map(std::borrow::Cow::into_owned);
         }

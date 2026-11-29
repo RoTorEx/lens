@@ -127,8 +127,9 @@ system theme and offers a light/dark toggle.
   4. Attachments (results with images or documents)
 - Unattributed growth is not a category colour. It is a hatched neutral
   (`hatch` on `structure1`) because it is a measurement gap, not a source.
-- Clients keep fixed colours wherever they are compared: Codex `series1`
-  (blue), Claude Code `series2` (orange).
+- Clients keep fixed colours wherever they are compared. Codex uses `series1`
+  (blue), Claude Code `series2` (orange), Qwen Code `series3` (teal)
+  and Kimi Code `series7` (purple).
 - `structure1`/`structure2` fill non-leaf nodes in the call tree (session,
   turn, request).
 - Status colours are reserved for warnings and failures (a failed check, a
