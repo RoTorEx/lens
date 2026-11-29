@@ -1,36 +1,85 @@
 # Lens dashboard
 
 The local web dashboard served by `lens watch` (loopback only). Two linked
-pages replace reading context growth in the terminal:
+pages in one browser tab replace reading context growth in the terminal:
 
-1. **Sessions** — every indexed Claude Code and Codex session in a period,
-   with headline figures and a sortable table. A row opens the session.
-2. **Session** — one journal as iterations: a stepped input chart with
-   iteration bands and explicit compaction resets, a `/context`-style panel
-   for the selected request, and the iteration tree (iteration → request →
-   ordered tool calls with result sizes and receiving requests).
+1. **Sessions** — a searchable session queue directly under the filters
+   and a one-line period summary. A row opens the session.
+2. **Session** — one journal with two views:
+   - **Context**: a stepped input chart with iteration bands and labelled
+     boundaries beside the **selected change** (signed reported change,
+     signed category estimates, a separate signed residual, and the
+     largest linked call), then **tool evidence** for the selected request
+     (calls that reached it and calls it issued, with separate argument and
+     result estimates and links to both requests), then the newest-first
+     iteration tree beside the request composition panel.
+   - **Timing**: source coverage, journal span, launch wall time,
+     permission wait and host response, an observed timeline by source,
+     the longest intervals, hooks and checks, and a chronological event list.
 
 The frames load `fixture.js`, a deterministic synthetic payload shaped exactly
 like the API, before `lens.js`. The served pages load `lens.js` only and read
-`/api/sessions` and `/api/session`. No real prompts, paths or tool output are
-stored here.
+`/api/sessions`, `/api/session`, `/api/context` and `/api/timing`. No real
+prompts, paths or tool output are stored here. The beta-* frames remain the
+reviewed proposal; the frames below run the production renderer.
 
 ## Frames
 
 | Frame | State |
 | --- | --- |
-| sessions | Light theme, last 7 days, sorted by recent activity |
+| sessions | Light theme, last 7 days, newest last request first, automated reviews hidden |
 | sessions-dark | The same in the dark theme |
-| session | Light theme, the largest session with its peak request selected |
+| session | Light theme, session `a3f9c1` opened on its largest rise |
 | session-dark | The same in the dark theme |
+| session-timing | Light theme, recorded session `c41d8e` with partial timing sources |
+| session-timing-dark | The same in the dark theme |
 
-Every frame is interactive. On Sessions: search, period, client and sort
-controls; hover the scatter; click a project to filter; click a row or point
-to open the session. On Session: hover or click the chart, click a request in the tree or use ← and →
-to select a request; switch Input and Composition (Claude only); expand
-iterations, requests and panel categories; use the theme toggle.
-Query parameters: `?theme=light|dark`, `?id=<session>`, `?period=24h|7d|30d|all`
-and, on the board, `?state=empty`.
+Query parameters. Sessions: `q`, `period=24h|7d|30d|all`,
+`client=claude|codex`, `sort=name|last|peak|requests|compactions`,
+`dir=asc|desc`, `automated=all`, and the return target `focus=<id>` with
+`y=<scroll>`. Session: `id`, `request=<key>` (stable request link), `n`
+(ordinal, current revision only), `view=timing`. Both take `theme`. On the
+board, Sessions takes `state=empty` and Session takes
+`fixture=append|rewrite|fail-once|missing` to exercise Refresh: append a
+request, rewrite every key, fail the first Refresh, or an unknown session.
+
+## Interaction
+
+- Sessions: `/` focuses search. Sort headers are buttons. The session name
+  is the link and the whole row is a click target. Show all and Hide
+  automated toggle approval reviews; the hidden count stays visible.
+  Opening a row records it, and the breadcrumb or brand returns to the same
+  filters, sort, scroll position and focused row.
+- Context: choose a request with the chart (click), the request picker,
+  ‹ and ›, ← and → anywhere outside a field, Home and End in the chart,
+  a row in the tree, or any `#n` link. Links in the change card and
+  evidence move focus to the change heading; tree links keep focus in the
+  tree. The selected key is kept in the URL; Refresh reopens it by key.
+- The tree scrolls inside its card and follows the selection; the
+  composition panel stays in view beside it at 1440px.
+- Timing: the source filter narrows the event list; clicking a timeline
+  mark or a summary row highlights its event. A `Request #n` event opens
+  that request in Context when Timing and Session share a revision.
+
+## States
+
+| State | Behaviour |
+| --- | --- |
+| Linked request missing | Notice, then the largest rise (or the peak) |
+| `session-changed` (409) on context | Reread the session once and reopen the same key |
+| `request-unavailable` (404) | Inline message in the change and evidence cards |
+| `session-unavailable`, `journal-unavailable` (404), `session-ambiguous` (409), `session-id-required` (400) | Explanation and Back to Sessions |
+| Refresh fails | Error notice and status; the last successful view stays |
+| No usage samples | Header and an explicit empty Context |
+| Boundary | Leads with the named boundary and the separate before and after reported inputs; no signed difference, no category comparison, reason shown |
+| First request | Leads with “First request” and its reported input |
+| Mixed membership | Comparable, so the signed reported change leads; category changes unavailable |
+| Residual unknown on one side | Residual row says so |
+| Residual exactly zero | No filled bar segment; tiny nonzero values keep a visible sliver |
+| Unconfirmed result | “Receipt unconfirmed”, no receiving link |
+| Tool evidence unavailable | Status and evidence card say so; input is unaffected |
+| Timing source absent | Lane labelled Not recorded, Not received, Not observed or Unreadable; values Unavailable; no inferred coverage |
+| Timing revision differs | Note; request events are not linked |
 
 ## Data mapping
 

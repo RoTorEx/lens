@@ -6,9 +6,9 @@ terminal views for analysis.
 
 **Updated** 29 November 2026
 
-**Next** Review the interactive beta proposal, then apply the accepted design
-to the served dashboard using the
-[dashboard task](../tasks/20261129T110416.819Z--lens-beta-dashboard.md).
+**Next** Review the beta candidate before the 0.4.0 release. The
+[dashboard task](../tasks/20261129T110416.819Z--lens-beta-dashboard.md)
+records its data contract and acceptance cases.
 
 | Status | Step | Result or next check |
 | --- | --- | --- |
@@ -17,10 +17,8 @@ to the served dashboard using the
 | Done | `lens watch` serves the dashboard | Loopback server with embedded board components and live index data. Checked on 658 real sessions from seven days and a 777-request session; an integration test covers pages, API, Host check and redaction. Daily operator use is still due. |
 | Done | Data integrity | Claude requests rebuilt from snapshots, images and thinking sized, estimates calibrated, Codex reasoning and replacement history counted. Median unexplained share of peak input 38% → 5% on 30 real sessions, reviewed with a Codex adviser. |
 | Done | Session iterations | Served by `lens watch`: iteration bands, compaction resets, a /context-style panel and the iteration tree, from API version 2. Checked on a real 777-request Claude session and a 3614-request Codex session. Open questions are in [TASK.md](../TASK.md). |
-| Planned | States pass | Very long sessions in the call tree, Codex sessions with many automated reviews, model switches, sessions without prompts. |
-| Planned | Further views | Decide which of Time (approvals, slow tools, hooks), Baselines and Weekly review move from the terminal viewer. |
 | Planned | Live refresh | Decide whether journal growth should update an open page without Refresh. |
-| Proposed | Sessions → Context → Timing | Session-first list, linked request evidence, signed change breakdown and observed timing. Six synthetic frames cover both themes. |
+| Verified | Sessions → Context → Timing | The packaged renderer and all six production board frames passed the browser workflows in both themes. |
 
 ## Decisions
 
@@ -34,29 +32,26 @@ to the served dashboard using the
 - **Prompt previews.** Sent only to the loopback page, as accepted with the
   design. The server checks the Host header and sends no cross-origin headers.
 - **List data.** Index data only. Real use showed hundreds of sessions per
-  week, so per-session tool attribution waits until a session is opened. The
-  board's "What fills the peaks" donut became a Projects card.
+  week, so per-session tool attribution waits until a session is opened.
 - **Composition.** See [BUSINESS.md](../BUSINESS.md#dashboard) for snapshot
   and journal-order provenance, separate tool estimates and the signed
   remainder.
 - **Timing.** The backend provides the same linked evidence as Time. The
-  dashboard task owns its placement and presentation.
+  browser draws the observed intervals and points in source lanes.
 
 ## Board
 
 Run `make design` and open the [dashboard canvas](http://127.0.0.1:5176/p/dashboard).
-Open the [interactive beta preview](http://127.0.0.1:5176/frames/dashboard/beta-sessions.html)
+Open the [production renderer with synthetic data](http://127.0.0.1:5176/frames/dashboard/sessions.html)
 to exercise the full list-to-evidence flow in one browser tab.
 
 | Frame | Shows |
 | --- | --- |
-| [sessions](dashboard/sessions.html) | Period, client and search filters, six headline figures, peak scatter with the 150k threshold, projects, sortable table |
-| [session](dashboard/session.html) | Headline figures, context growth with peak, largest rise and compaction, donut for the selected request, call tree and By tool view, request detail, largest rises |
-| sessions-dark, session-dark | The same pages in the dark theme |
-| [Beta Sessions](dashboard/beta-sessions.html) | First-screen queue, compact period summary, recording status and automated-review filter |
-| [Beta Context](dashboard/beta-context.html) | Stepped input, signed selected-request change, linked tool evidence and newest-first iterations |
-| [Beta Timing](dashboard/beta-timing.html) | Event source lanes, measured intervals and separate launch timing |
-| beta-sessions-dark, beta-context-dark, beta-timing-dark | The proposal in the dark theme |
+| [Sessions](dashboard/sessions.html) | Search, period, client, sortable queue, automated-review filter and focus restoration |
+| [Context](dashboard/session.html) | Stepped input, selected change, linked tool evidence, composition and newest-first iterations |
+| [Timing](dashboard/session-timing.html) | Source lanes, measured intervals, hooks, event list and separate launch timing |
+| sessions-dark, session-dark, session-timing-dark | The same pages in the dark theme |
+| beta-sessions, beta-context, beta-timing and their dark variants | The reviewed proposal retained for visual reference |
 
 [PROJECT.md](dashboard/PROJECT.md) lists the interactions and the mapping from
 each figure to Lens data.

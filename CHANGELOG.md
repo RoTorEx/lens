@@ -12,14 +12,15 @@
 - Serve session timing and recording coverage from the same session links
   as the terminal, including host approvals and late telemetry. Keep older
   timing databases readable without a write on access.
-- `lens watch` now serves a local web dashboard and prints its link. Browse
-  sessions by period and client, open one to follow input per request, the
-  composition of a selected request and a call tree of what each request
-  added. `lens watch` takes no options; filters live in the browser. `lens`
-  with no command still opens the terminal viewer.
-- Show a session as iterations: a stepped input chart with compaction resets,
-  a `/context`-style breakdown of the selected request, and a tree of each
-  request's tool calls in order with result sizes.
+- Put the searchable session list first in `lens watch` and restore filters,
+  sort and focus on return. Show the count of hidden automated reviews and
+  allow them to be included.
+- Add an in-session Context view with a stepped input chart, boundaries,
+  signed category estimates, and direct links between the issuing and
+  receiving requests. Refresh preserves the request key when possible and
+  keeps the last successful view after a temporary failure.
+- Add a Timing view with source lanes, measured waits, observed checks and
+  launch durations separate from the journal span.
 - Break down Claude requests from their recorded snapshots, size images and
   hidden thinking, calibrate text estimates to provider counts, and count
   Codex reasoning and post-compaction history. On a real week the median

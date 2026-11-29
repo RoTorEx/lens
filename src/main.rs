@@ -29,8 +29,9 @@ use journal::{Client, Discovery};
 const WORKFLOW_HELP: &str = "\
 Workflows
   Analyze sessions   Run lens watch and open the printed link. Filter the
-                     list, open a session, and follow its growth, composition
-                     and call tree. lens with no command opens the terminal viewer.
+                     list and open a session. Context links growth to the tools
+                     and requests that contributed. Timing shows observed events,
+                     waits and checks. lens with no command opens the terminal viewer.
   Find a session     In the terminal viewer, use / to search by name, project
                      or ID. Press p to sort by peak, then Enter for Context.
                      Click a tool result in Details to open its request.

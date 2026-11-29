@@ -21,6 +21,16 @@
       "file": "session-dark.html"
     },
     {
+      "id": "session-timing",
+      "name": "Session \u00b7 Timing \u00b7 light",
+      "file": "session-timing.html"
+    },
+    {
+      "id": "session-timing-dark",
+      "name": "Session \u00b7 Timing \u00b7 dark",
+      "file": "session-timing-dark.html"
+    },
+    {
       "id": "beta-sessions",
       "name": "Beta proposal \u00b7 Sessions \u00b7 light",
       "file": "beta-sessions.html"

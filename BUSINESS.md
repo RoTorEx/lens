@@ -63,7 +63,9 @@ from the size of incoming tool results.
   slow for hundreds of sessions. Peak and sparklines describe the whole
   journal. Period totals count requests by timestamp and weight cache share
   only by input with a cache counter. A Codex approval reviewer is identified
-  by the recorded `codex-auto-review` model. Unknown provenance stays visible.
+  by the recorded `codex-auto-review` model. The list hides these reviews by
+  default and shows their count. Unknown provenance stays visible. The
+  breadcrumb restores the filtered and sorted list and its focused session.
 - An iteration is one turn of the agent: a user prompt that starts it and
   every request until the next such prompt. Requests before the first
   recorded prompt form their own group. A message the user sends while the
@@ -84,7 +86,9 @@ from the size of incoming tool results.
 - A request key is scoped to its session and stable when new samples append.
   The journal revision identifies the selected data. Request lookups with
   a revision can return a retained matching view or an explicit stale
-  response. They never silently mix context from two revisions.
+  response. The browser restores the selected key on refresh, explains a
+  missing key before falling back, and keeps the last successful view after
+  a temporary load failure.
 - Claude journals record each request's message list as a chain of
   `api-request` deltas (`base`, `keep`, `tail` hashes), its system blocks and
   tools as `api-request-shape`, and some bodies as `api-request-blob`. Lens
@@ -123,7 +127,9 @@ from the size of incoming tool results.
   native ID through the launch, OTLP, or approval stream. Recording
   availability can change independently of the journal revision. The timing
   endpoint uses the same linkage as Time and reports source coverage. The
-  journal span and launch wall time remain separate.
+  journal span and launch wall time remain separate. Timing draws observed
+  events by source and links journal request numbers into Context only
+  when both views share a revision.
 
 ## Decisions
 
