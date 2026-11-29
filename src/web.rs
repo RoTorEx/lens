@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use tiny_http::{Header, Method, Request as HttpRequest, Response, Server, StatusCode};
 
 use crate::detail;
-use crate::index::{Index, Request, Session};
+use crate::index::{Index, Request, Session, SessionLookupError};
 use crate::journal::{Client, Discovery};
 use crate::messages::{Kind, Ordered};
 use crate::snapshot::Snapshot;
@@ -92,15 +92,21 @@ struct LinkedCall {
 
 #[derive(Debug)]
 enum SelectionError {
-    Missing,
-    Stale,
+    SessionIdRequired,
+    JournalUnavailable,
+    RequestUnavailable,
+    SessionChanged,
 }
 
 impl std::fmt::Display for SelectionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Missing => "The selected request is unavailable.",
-            Self::Stale => "The session changed. Refresh it before reopening the request.",
+            Self::SessionIdRequired => "A session ID is required.",
+            Self::JournalUnavailable => {
+                "The session journal is unavailable. Refresh Sessions to find its current location."
+            }
+            Self::RequestUnavailable => "The selected request is unavailable.",
+            Self::SessionChanged => "The session changed. Refresh it before reopening the request.",
         })
     }
 }
@@ -196,14 +202,26 @@ impl App {
     fn api(&mut self, build: impl FnOnce(&mut Self) -> Result<Value>) -> Reply {
         match build(self) {
             Ok(value) => json_reply(200, &value),
-            Err(error) if error.is::<SelectionError>() => {
-                let (status, code) = match error.downcast_ref::<SelectionError>() {
-                    Some(SelectionError::Stale) => (409, "session-changed"),
-                    _ => (404, "request-unavailable"),
+            Err(error) => {
+                let reason = match error.downcast_ref::<SelectionError>() {
+                    Some(SelectionError::SessionIdRequired) => Some((400, "session-id-required")),
+                    Some(SelectionError::JournalUnavailable) => Some((404, "journal-unavailable")),
+                    Some(SelectionError::RequestUnavailable) => Some((404, "request-unavailable")),
+                    Some(SelectionError::SessionChanged) => Some((409, "session-changed")),
+                    None => match error.downcast_ref::<SessionLookupError>() {
+                        Some(SessionLookupError::Missing(_)) => Some((404, "session-unavailable")),
+                        Some(SessionLookupError::Ambiguous { .. }) => {
+                            Some((409, "session-ambiguous"))
+                        }
+                        None => None,
+                    },
                 };
-                json_reply(status, &json!({ "error": error.to_string(), "code": code }))
+                if let Some((status, code)) = reason {
+                    json_reply(status, &json!({ "error": error.to_string(), "code": code }))
+                } else {
+                    json_reply(500, &json!({ "error": format!("{error:#}") }))
+                }
             }
-            Err(error) => json_reply(500, &json!({ "error": format!("{error:#}") })),
         }
     }
 
@@ -293,7 +311,6 @@ impl App {
     }
 
     fn session(&mut self, id: &str) -> Result<Value> {
-        anyhow::ensure!(!id.is_empty(), "a session ID is required");
         let key = self.find(id)?;
         let detail = self.session_detail(&key)?;
         let recording_key = detail.recording_key.clone();
@@ -326,9 +343,7 @@ impl App {
         self.index.refresh_session(key)?;
         let (session, requests, compactions) = self.index.timeline(key)?;
         if !std::fs::symlink_metadata(&session.path).is_ok_and(|meta| meta.is_file()) {
-            anyhow::bail!(
-                "The session journal is unavailable. Refresh Sessions to find its current location."
-            );
+            return Err(SelectionError::JournalUnavailable.into());
         }
         if self
             .details
@@ -568,8 +583,13 @@ impl App {
     /// Resolves a session ID, rereading the journals once when the index does
     /// not know it yet, for example on a direct link to a new session.
     fn find(&mut self, id: &str) -> Result<String> {
-        if let Ok(session) = self.index.session(id) {
-            return Ok(session.key);
+        if id.is_empty() {
+            return Err(SelectionError::SessionIdRequired.into());
+        }
+        match self.index.session(id) {
+            Ok(session) => return Ok(session.key),
+            Err(error) if error.is::<SessionLookupError>() => {}
+            Err(error) => return Err(error),
         }
         self.index
             .refresh(&Discovery::read(&self.sources.claude, &self.sources.codex))?;
@@ -588,7 +608,7 @@ impl App {
             self.session_detail(&key)?
         };
         if expected.is_some_and(|expected| detail.value["revision"] != expected) {
-            return Err(SelectionError::Stale.into());
+            return Err(SelectionError::SessionChanged.into());
         }
 
         let rows = detail.value["requests"]
@@ -604,12 +624,11 @@ impl App {
         };
         let index = index
             .filter(|&i| i < rows.len())
-            .ok_or(SelectionError::Missing)?;
+            .ok_or(SelectionError::RequestUnavailable)?;
         Ok(detail.context(index, rows))
     }
 
     fn timing(&mut self, id: &str) -> Result<Value> {
-        anyhow::ensure!(!id.is_empty(), "a session ID is required");
         let key = self.find(id)?;
         self.index.refresh_session(&key)?;
         let (session, requests, compactions) = self.index.timeline(&key)?;

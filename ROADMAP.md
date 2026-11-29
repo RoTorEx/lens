@@ -4,7 +4,7 @@ Lens helps the operator explain context growth and timing in local subscription 
 
 **Updated** 29 November 2026
 
-**Next** Complete the dashboard workflow for the first 0.4.0 beta, including the exact-request path, timing, and recovery. Repeat the accepted Stage 4 measurement on the installed harness before acceptance.
+**Next** Complete the dashboard workflow for the first 0.4.0 beta, including the exact-request path, timing, and recovery.
 
 | Status | Step | Result or next check |
 | --- | --- | --- |
@@ -13,7 +13,7 @@ Lens helps the operator explain context growth and timing in local subscription 
 | Verified | Stage 2a · Timing | Inspect native recordings, journal timing and observed approval activity. [VPM-54](https://linear.app/posaas-labs/issue/VPM-54) |
 | Verified | Stage 2b · Harness hooks | Read retained rule checks, guide reads, compaction reminders and Git protection events. Native push confirmation and Antigravity coverage have a separate follow-up. [VPM-55](https://linear.app/posaas-labs/issue/VPM-55) · [VPM-62](https://linear.app/posaas-labs/issue/VPM-62) |
 | Verified | Stage 3 · Request evidence | Keep native provider connections and label measured counts, journal estimates and missing evidence. [VPM-56](https://linear.app/posaas-labs/issue/VPM-56) |
-| In progress | Stage 4 · Weekly harness review | The report and fixture follow-up work. Remeasure the accepted rule change on the installed harness to close the real follow-up. [VPM-57](https://linear.app/posaas-labs/issue/VPM-57) |
+| Verified | Stage 4 · Weekly harness review | The real follow-up found zero mismatches among four installed rules copies, down from one. [Evidence](business/stage-4.md#installed-rules-follow-up) · [VPM-57](https://linear.app/posaas-labs/issue/VPM-57) |
 | Verified | Stage 5 · Pre-release workflow | Find a session, open its exact receiving request, and browse recordings, startup controls and weekly examples in one terminal. The local candidate passed 50 automated tests and independent terminal acceptance. |
 | Implemented | Session timeline | Inspect model requests, retained harness events and observed check outcomes in Time. [VPM-51](https://linear.app/posaas-labs/issue/VPM-51) |
 | Verified | First beta backend | Native launch continues when local recording cannot start. Checks cover request provenance, scoped counts, stable links, exact timing joins, and legacy databases. |

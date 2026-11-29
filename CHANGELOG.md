@@ -7,6 +7,8 @@
 - Give the dashboard stable request lookup, comparable context changes,
   separate tool argument and result sizes, and explicit missing evidence.
   Scope overview usage and cache counts to the selected period.
+- Distinguish missing journals and unresolved session links from temporary
+  dashboard failures, with a separate response for ambiguous short IDs.
 - Serve session timing and recording coverage from the same session links
   as the terminal, including host approvals and late telemetry. Keep older
   timing databases readable without a write on access.

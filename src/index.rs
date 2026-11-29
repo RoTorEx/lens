@@ -4,7 +4,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::journal::{self, Client, Discovery, FileStamp, Frame, Journal, Usage};
@@ -58,6 +58,26 @@ CREATE TABLE IF NOT EXISTS startup_baselines (
 pub struct Index {
     db: Connection,
 }
+
+#[derive(Debug)]
+pub(crate) enum SessionLookupError {
+    Missing(String),
+    Ambiguous { id: String, example: String },
+}
+
+impl std::fmt::Display for SessionLookupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing(id) => write!(f, "session {id:?} was not found"),
+            Self::Ambiguous { id, example } => write!(
+                f,
+                "session ID {id:?} is ambiguous; use the full ID (for example {example})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SessionLookupError {}
 
 pub struct Refresh {
     pub unreadable: usize,
@@ -525,15 +545,16 @@ impl Index {
         let first = found
             .next()
             .transpose()?
-            .with_context(|| format!("session {id:?} was not found"))?;
+            .ok_or_else(|| SessionLookupError::Missing(id.to_owned()))?;
         if first.key != id
             && let Some(second) = found.next().transpose()?
+            && (first.native_id() != id || second.native_id() == id)
         {
-            ensure!(
-                first.native_id() == id && second.native_id() != id,
-                "session ID {id:?} is ambiguous; use the full ID (for example {})",
-                first.key
-            );
+            return Err(SessionLookupError::Ambiguous {
+                id: id.to_owned(),
+                example: first.key,
+            }
+            .into());
         }
         Ok(first)
     }
