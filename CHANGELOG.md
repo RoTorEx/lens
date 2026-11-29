@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-29
+
 - Keep the original native command running when recording storage or the
   local telemetry receiver cannot start. Preserve explicit Codex OTLP settings.
 - Give the dashboard stable request lookup, comparable context changes,
