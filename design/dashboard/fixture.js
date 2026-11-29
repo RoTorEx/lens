@@ -13,6 +13,7 @@
     ['a3f9c1', 'Design the analytics dashboard', 'dev-tools/lens', 'claude', 'claude-opus-5-5', 38, 124, 1.3],
     ['7be204', 'Attachment evidence in request view', 'dev-tools/lens', 'claude', 'claude-opus-5-5', 190, 96, 0.9],
     ['c41d8e', 'Wallet edit flow and validation', 'finance/tracker', 'codex', 'gpt-5.5-codex', 320, 71, 0.8],
+    ['ae2b60', 'Approval review', 'finance/tracker', 'codex', 'codex-auto-review', 23, 6, 0.1],
     ['19fa77', 'Port quota charts to the nest board', 'sandbox/ai-crows-nest', 'claude', 'claude-sonnet-5-5', 1560, 142, 1.1],
     ['e2c0b9', 'Release v0.3.3', 'dev-tools/lens', 'codex', 'gpt-5.5-codex', 1800, 34, 0.35],
     ['5d6e13', 'Weekly harness review', 'config', 'claude', 'claude-opus-5-5', 2640, 58, 0.7],
@@ -82,14 +83,23 @@
     return list[list.length - 1];
   };
 
-  const summary = (d) => {
+  const summary = (d, cutoff) => {
     const inputs = d.requests.map((q) => q.input);
     const peak = Math.max(...inputs);
+    const inPeriod = d.requests.filter((q) => q.at >= cutoff);
     return {
       id: d.id, short: d.short, name: d.name, project: d.project, client: d.client, model: d.model,
       created: d.created, last: d.last, requests: d.requests.length, peak,
       peakRequest: inputs.indexOf(peak) + 1, sumInput: d.sumInput, cacheShare: d.cacheShare,
       compactions: d.compactions.length, span: d.span, growth: inputs, recorded: d.recorded,
+      recordingStatus: d.recordingStatus,
+      automation: d.model === 'codex-auto-review' ? 'approval-review' : null,
+      periodUsage: {
+        requests: inPeriod.length,
+        input: inPeriod.reduce((sum, q) => sum + q.input, 0),
+        cached: inPeriod.reduce((sum, q) => sum + (q.cached ?? 0), 0),
+        cacheEligibleInput: inPeriod.reduce((sum, q) => sum + (q.cached == null ? 0 : q.input), 0),
+      },
     };
   };
 
@@ -126,6 +136,7 @@
     const tiny = size === 0;
     const turnCount = tiny ? 1 : Math.max(2, Math.round((5 + r() * 7) * size));
     const requests = [];
+    const requestKey = (n) => `${id}/${n}`;
     const messages = [];
     const turns = [];
     const compactions = [];
@@ -158,8 +169,14 @@
           const value = between(r, tool[2]);
           const description = `${tool[0]} · ${target}${tool[4] ? ' · 1 image' : ''}`;
           const lost = r() < 0.03;
-          issued.push({ tool: tool[0], description, value: lost ? null : value, to: lost ? null : n + 1, state: lost ? 'unlinked' : 'linked', attach: !!tool[4] });
-          carry.push({ kind: 'call', tool: tool[0], label: description, tokens: between(r, [30, 260]) });
+          const argumentTokens = between(r, [30, 260]);
+          issued.push({
+            key: `${requestKey(n)}:${c + 1}`, from: n, fromKey: requestKey(n), tool: tool[0], description,
+            argumentTokens, resultTokens: lost ? null : value, value: lost ? null : value,
+            to: lost ? null : n + 1, toKey: lost ? null : requestKey(n + 1),
+            state: lost ? 'unlinked' : 'linked', attach: !!tool[4],
+          });
+          carry.push({ kind: 'call', tool: tool[0], label: description, tokens: argumentTokens });
           if (!lost) carry.push({ kind: tool[4] ? 'attachment' : 'result', tool: tool[0], label: description, tokens: tool[4] ? null : value });
         }
         const output = tiny ? 9 : between(r, [120, 1500]);
@@ -170,8 +187,10 @@
         const previous = requests[requests.length - 1];
         const delta = previous ? context - previous.input : null;
         requests.push({
-          n, at: 0, model, input: context, output, cached: Math.round(context * 0.94), window: client === 'codex' ? window : null,
-          delta, comparable: !!previous && !segmentStart && delta > 0, segmentStart, modelChanged: false, turn: t + 1, issued,
+          n, key: requestKey(n), at: 0, model, input: context, output, cached: Math.round(context * 0.94),
+          window, windowSource: client === 'codex' ? 'journal' : 'baseline',
+          delta, comparable: !!previous && !segmentStart, boundary: segmentStart ? 'compaction' : !previous ? 'first-request' : null,
+          segmentStart, modelChanged: false, turn: t + 1, issued,
         });
         if (context > compactAt) compactions.push(n);
       }
@@ -195,20 +214,34 @@
         else running.tokens[m.kind] += m.tokens;
         cursor += 1;
       }
-      q.ctx = { tokens: { ...running.tokens }, unsized: { ...running.unsized }, missing: 0, exact: client === 'claude', startup: null };
+      const known = startup + Object.values(running.tokens).reduce((total, tokens) => total + tokens, 0);
+      q.ctx = {
+        tokens: { ...running.tokens }, unsized: { ...running.unsized }, missing: 0,
+        exact: client === 'claude', startup, known, remainder: q.input - known,
+        startupSource: client === 'claude' ? 'request-shape' : 'journal-estimate',
+        shape: client === 'claude' ? 0 : null,
+      };
       ranges.push([start, cursor]);
     }
+    const recorded = id === 'c41d8e' || hash(id) % 3 === 0;
+    const rise = requests.filter((q) => q.comparable && q.delta > 0)
+      .reduce((best, q) => (!best || q.delta > best.delta ? q : best), null);
     return {
       ranges, messages,
-      now: NOW, version: 2, id: `${client}:${id}`, short: id, name, client, model, created, last,
+      now: NOW, version: 2, id: `${client}:${id}`, revision: 'fixture-v2', status: 'available',
+      short: id, name, client, model, created, last,
       project: `~/Documents/WorkSpace/Development/personal/projects/${project}`,
-      recorded: hash(id) % 3 === 0, span: last - created, cacheShare: tiny ? null : 0.86 + r() * 0.11,
+      recorded, recordingStatus: recorded ? 'recorded' : 'journal-only',
+      span: last - created, cacheShare: tiny ? null : 0.86 + r() * 0.11,
       sumInput: requests.reduce((u, q) => u + q.input, 0),
-      capacity: client === 'codex' ? { tokens: window, source: 'journal' } : { tokens: window, source: 'baseline' },
-      startup: { source: client === 'codex' ? 'estimate' : 'baseline', groups },
-      requests, compactions, turns, messages,
+      startup: client === 'codex' ? { source: 'estimate', groups } : { source: 'unavailable', groups: [] },
+      shapes: client === 'claude' ? [groups] : [],
+      requests, compactions, observedCompactions: compactions.length, turns, messages,
+      largestRise: rise ? { n: rise.n, key: rise.key, delta: rise.delta } : null,
       followups: tiny ? [] : turns.slice(1, 3).map((t, k) => ({ n: requests.find((q) => q.turn === t.n + 1 - 1)?.n + 2 + k, text: k ? 'And keep the old layout as a fallback' : 'Also check the dark theme' })).filter((x) => x.n && x.n <= requests.length),
       membership: client === 'claude' ? 'snapshot' : 'journal-order',
+      pendingFollowups: [],
+      gaps: { unmatched: 0, partial: 0, unassignedCalls: 0 },
     };
   }
 
@@ -219,17 +252,53 @@
       const days = { '24h': 1, '7d': 7, '30d': 30, all: Infinity }[period] ?? 7;
       const sessions = state === 'empty' ? [] : DETAILS_V2
         .filter((d) => (NOW - d.last) / (1440 * MIN) <= days && (client === 'all' || d.client === client))
-        .map(summary);
-      return { now: NOW, sessions, empty: 0, unreadable: 0, roots: 2 };
+        .map((d) => summary(d, NOW - days * 1440 * MIN));
+      return { now: NOW, periodStart: Number.isFinite(days) ? NOW - days * 1440 * MIN : null, sessions, empty: 0, unreadable: 0, roots: 2 };
     },
     context(id, n) {
       const d = DETAILS_V2.find((x) => x.id === id || x.short === id) || DETAILS_V2[0];
       const [from, to] = d.ranges[n - 1] || [0, 0];
-      return { n, items: d.messages.slice(from, to).map(({ kind, tool, label, tokens }) => ({ kind, tool, label, tokens })) };
+      const q = d.requests[n - 1];
+      const before = d.requests[n - 2];
+      const change = { from: before?.n, fromKey: before?.key, reportedDelta: q.delta, boundary: q.boundary };
+      if (q.comparable) {
+        change.membership = d.membership;
+        change.categoryDeltas = Object.fromEntries(KINDS.map((kind) => [kind, q.ctx.tokens[kind] - before.ctx.tokens[kind]]));
+        change.startupDelta = q.ctx.startup - before.ctx.startup;
+        change.unattributedDelta = q.ctx.remainder - before.ctx.remainder;
+      }
+      return {
+        n, key: q.key, revision: d.revision, membership: d.membership, change,
+        items: d.messages.slice(from, to).map(({ kind, tool, label, tokens }) => ({ kind, tool, label, tokens })),
+        incoming: (before?.issued ?? []).filter((call) => call.to === n)
+          .map((call) => ({ ...call, resultMembership: d.membership })),
+      };
     },
     session(id) {
       const found = DETAILS_V2.find((d) => d.id === id || d.short === id) || DETAILS_V2[0];
       return found;
+    },
+    timing(id) {
+      const d = this.session(id);
+      const measured = d.short === 'c41d8e';
+      const start = d.requests[0].at;
+      return {
+        id: d.id, revision: d.revision, recordingStatus: d.recordingStatus, journalSpanMs: d.span,
+        recordings: d.recorded ? [{
+          id: 8, started: d.created, wallMs: d.span + MIN, live: false, status: 'Finished',
+          exitCode: 0, sessionCount: 2, captureRequested: true, logsReceived: measured,
+          tracesReceived: false, rejected: measured ? 1 : 0, clientVersion: '0.0.0',
+          harnessVersion: null, kernelVersion: null,
+        }] : [],
+        sources: { journal: true, hooks: measured ? 'partial' : 'missing', otlpLogs: measured, otlpTraces: false, approvalStream: measured },
+        permissionWait: { samples: 0, elapsedMs: null },
+        hostResponse: { pending: measured ? 0 : null, elapsedMs: measured ? 2600 : null },
+        approvals: measured ? [{ run: 8, start, end: start + 2600, clock: 'native', resolution: 'allow', pending: false }] : [],
+        events: d.requests.map((q) => ({
+          source: 'Journal', run: null, kind: 'Model', start: q.at, end: q.at,
+          elapsedMs: null, outcome: null, label: `Request #${q.n}`,
+        })),
+      };
     },
   };
 })();

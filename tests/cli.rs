@@ -579,6 +579,55 @@ fn native_command_without_a_recorder_keeps_its_arguments_and_exit_status() {
 }
 
 #[test]
+fn recording_setup_failure_preserves_native_arguments_and_exit() {
+    let fixture = Fixture::new();
+    let launcher = fixture.0.join("claude");
+    fs::write(&launcher, "#!/bin/sh\nprintf '<%s>\\n' \"$@\"\nexit 23\n").unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+    let blocked = fixture.journal("blocked", &[]).join("index.sqlite3");
+    let native_args = ["--model", "fixture", "--", "with spaces", ""];
+    let output = fixture
+        .command()
+        .arg("--db")
+        .arg(blocked)
+        .arg("--")
+        .arg(&launcher)
+        .args(native_args)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(23));
+    assert_eq!(
+        output.stdout,
+        b"<--model>\n<fixture>\n<-->\n<with spaces>\n<>\n"
+    );
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("open local recording storage"));
+    assert!(stderr.contains("without recording"));
+    assert!(!stderr.contains("Lens recording #"));
+
+    let codex = fixture.0.join("codex");
+    fs::rename(&launcher, &codex).unwrap();
+    let output = fixture
+        .command()
+        .arg("--")
+        .arg(&codex)
+        .args(["-c", "otel.exporter=none", "with spaces"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(23));
+    assert_eq!(
+        output.stdout,
+        b"<-c>\n<otel.exporter=none>\n<with spaces>\n"
+    );
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("explicit Codex OTLP settings are preserved")
+    );
+    assert!(!fixture.0.join(".toolbelt/lens/index.sqlite3.time").exists());
+}
+
+#[test]
 fn version_and_update_help_work_without_opening_the_index() {
     let fixture = Fixture::new();
     let version = format!("lens {}\n", env!("CARGO_PKG_VERSION"));
@@ -707,9 +756,41 @@ impl Drop for Server {
     }
 }
 
+fn watch(fixture: &Fixture) -> (Server, u16, String) {
+    use std::io::BufRead;
+    let mut child = fixture
+        .command()
+        .arg("watch")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let server = Server(child);
+    let mut stdout = std::io::BufReader::new(stdout);
+    let mut first = String::new();
+    stdout.read_line(&mut first).unwrap();
+    let mut notice = String::new();
+    stdout.read_line(&mut notice).unwrap();
+    assert!(notice.starts_with("Serving local sessions"));
+    let address = first
+        .trim()
+        .strip_prefix("Lens dashboard: http://")
+        .unwrap_or_else(|| panic!("unexpected first line: {first:?}"))
+        .strip_suffix('/')
+        .unwrap()
+        .to_owned();
+    let port = address.strip_prefix("127.0.0.1:").unwrap().parse().unwrap();
+    (server, port, address)
+}
+
+fn dashboard_json(port: u16, address: &str, url: &str) -> Value {
+    let (status, body) = http_get(port, address, url);
+    assert_eq!(status, 200, "{url}: {body}");
+    serde_json::from_str(&body).unwrap()
+}
+
 #[test]
 fn watch_serves_the_dashboard_and_session_data_on_loopback() {
-    use std::io::BufRead;
     let fixture = Fixture::new();
     fixture.journal(
         ".codex/sessions/2026/07/20/rollout-demo-12345678-9012-3456-7890-123456789012.jsonl",
@@ -743,29 +824,14 @@ fn watch_serves_the_dashboard_and_session_data_on_loopback() {
         &[claude_usage("initial", 20, 7)],
     );
 
-    let mut child = fixture
-        .command()
-        .args(["watch"])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let server = Server(child);
-    let mut line = String::new();
-    std::io::BufReader::new(stdout)
-        .read_line(&mut line)
-        .unwrap();
-    let url = line
-        .strip_prefix("Lens dashboard: http://")
-        .unwrap_or_else(|| panic!("unexpected first line: {line:?}"));
-    let address = url.split('/').next().unwrap();
-    let port: u16 = address.strip_prefix("127.0.0.1:").unwrap().parse().unwrap();
-    assert_eq!(url.trim_end(), format!("{address}/"));
+    let (server, port, address) = watch(&fixture);
+    let address = address.as_str();
     assert!(!fixture.run(&["watch", "--all"]).status.success());
 
     let (status, page) = http_get(port, address, "/");
     assert_eq!(status, 200);
-    assert!(page.contains("Lens.sessions") && page.contains("/assets/lens.js"));
+    assert!(page.contains("data-lens-page=\"sessions\"") && page.contains("/assets/lens.js"));
+    assert!(!page.contains("<script>"));
     let (status, script) = http_get(port, address, "/assets/lens.js");
     assert_eq!(status, 200);
     assert!(script.contains("window.Lens"));
@@ -789,6 +855,12 @@ fn watch_serves_the_dashboard_and_session_data_on_loopback() {
     assert_eq!(codex["compactions"], 1);
     assert_eq!(codex["growth"], json!([20, 25, 60, 15]));
     assert_eq!(codex["sumInput"], 120);
+    assert_eq!(
+        codex["periodUsage"],
+        json!({
+            "requests": 4, "input": 120, "cached": 20, "cacheEligibleInput": 120,
+        })
+    );
     let (_, claude_only) = http_get(port, address, "/api/sessions?period=all&client=claude");
     let claude_only: Value = serde_json::from_str(&claude_only).unwrap();
     assert_eq!(claude_only["sessions"].as_array().unwrap().len(), 1);
@@ -818,6 +890,8 @@ fn watch_serves_the_dashboard_and_session_data_on_loopback() {
         .find(|(_, x)| x["tool"] == "exec_command")
         .expect("the request that issued the call lists it");
     assert_eq!(call["value"], 2);
+    assert!(call["argumentTokens"].as_i64().unwrap() > 2);
+    assert_eq!(call["resultTokens"], 2);
     assert_eq!(call["state"], "linked");
     assert!(call["description"].as_str().unwrap().contains("npm test"));
     assert!(call["to"].as_u64().unwrap() > issuer.as_u64().unwrap());
@@ -829,6 +903,12 @@ fn watch_serves_the_dashboard_and_session_data_on_loopback() {
     assert_eq!(status, 200, "{body}");
     assert!(!body.contains("fixture-secret"));
     let context: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(context["incoming"][0]["resultMembership"], "journal-order");
+    assert_eq!(context["incoming"][0]["toKey"], context["key"]);
+    assert_eq!(
+        http_get(port, address, &format!("/api/context?id={id}&n=999")).0,
+        404
+    );
     let items = context["items"].as_array().unwrap();
     let result = items
         .iter()
@@ -852,7 +932,6 @@ fn body_hash(body: &Value) -> String {
 
 #[test]
 fn watch_reconstructs_exact_claude_requests_from_snapshots() {
-    use std::io::BufRead;
     let fixture = Fixture::new();
     let prompt = json!({"role":"user","content":"Explain the index"});
     let call = json!({"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/fixtures/alpha/src/index.rs"}});
@@ -870,38 +949,20 @@ fn watch_reconstructs_exact_claude_requests_from_snapshots() {
         value
     };
     let usage = |input: i64| json!({"input_tokens": input, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 30, "output_tokens_details": {"thinking_tokens": 0}});
-    fixture.journal(
+    let journal = fixture.journal(
         ".claude/projects/demo/abcd.jsonl",
         &[
             line("api-request-shape", json!({"shapeHash": "S1", "shape": shape})),
             line("user", json!({"uuid": "u1", "message": prompt})),
-            line("api-request", json!({"id": "R1", "shapeHash": "S1", "keep": 0, "tail": [body_hash(&prompt)]})),
+            line("api-request", json!({"id": "R1", "querySource": "interactive", "shapeHash": "S1", "keep": 0, "tail": [body_hash(&prompt)]})),
             line("assistant", json!({"requestId": "q1", "requestRef": "R1", "message": {"id": "m1", "model": "claude-fixture", "usage": usage(400), "content": [call]}})),
             line("user", json!({"uuid": "u2", "message": result})),
             line("attachment", json!({"attachment": {"type": "queued_command", "prompt": "Also check the tests", "origin": {"kind": "human"}, "humanTurn": true}})),
-            line("api-request", json!({"id": "R2", "base": "R1", "shapeHash": "S1", "keep": 1, "tail": [body_hash(&reply), body_hash(&result)]})),
+            line("api-request", json!({"id": "R2", "querySource": "interactive", "base": "R1", "shapeHash": "S1", "keep": 1, "tail": [body_hash(&reply), body_hash(&result)]})),
             line("assistant", json!({"requestId": "q2", "requestRef": "R2", "message": {"id": "m2", "model": "claude-fixture", "usage": usage(460), "content": [{"type": "text", "text": "It builds the index."}]}})),
         ],
     );
-    let mut child = fixture
-        .command()
-        .args(["watch"])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let _server = Server(child);
-    let mut first = String::new();
-    std::io::BufReader::new(stdout)
-        .read_line(&mut first)
-        .unwrap();
-    let address = first
-        .trim()
-        .strip_prefix("Lens dashboard: http://")
-        .unwrap()
-        .trim_end_matches('/')
-        .to_owned();
-    let port: u16 = address.rsplit(':').next().unwrap().parse().unwrap();
+    let (_server, port, address) = watch(&fixture);
 
     let (status, body) = http_get(port, &address, "/api/session?id=abcd");
     assert_eq!(status, 200, "{body}");
@@ -913,7 +974,7 @@ fn watch_reconstructs_exact_claude_requests_from_snapshots() {
         json!([{"n": 2, "text": "Also check the tests"}])
     );
     assert_eq!(session["exactRequests"], 2);
-    let groups: Vec<&str> = session["startup"]["groups"]
+    let groups: Vec<&str> = session["shapes"][0]
         .as_array()
         .unwrap()
         .iter()
@@ -933,12 +994,377 @@ fn watch_reconstructs_exact_claude_requests_from_snapshots() {
     assert_eq!(session["requests"][0]["ctx"]["tokens"]["result"], 0);
 
     let (_, body) = http_get(port, &address, "/api/context?id=abcd&n=2");
-    let items: Value = serde_json::from_str(&body).unwrap();
-    let items = items["items"].as_array().unwrap();
+    let context: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(context["change"]["membership"], "snapshot");
+    assert_eq!(context["change"]["reportedDelta"], 60);
+    assert!(
+        context["change"]["added"]["tokens"]["call"]
+            .as_i64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(context["change"]["removed"]["tokens"]["call"], 0);
+    assert_eq!(context["incoming"][0]["resultMembership"], "snapshot");
+    assert!(
+        context["incoming"][0]["snapshotArgumentTokens"]
+            .as_i64()
+            .unwrap()
+            > 0
+    );
+    let items = context["items"].as_array().unwrap();
     let kinds: Vec<&str> = items.iter().map(|i| i["kind"].as_str().unwrap()).collect();
     assert_eq!(kinds, ["prompt", "call", "result"]);
     assert_eq!(items[0]["label"], "Explain the index");
     assert!(items[2]["label"].as_str().unwrap().starts_with("Read"));
+
+    let mut file = OpenOptions::new().append(true).open(&journal).unwrap();
+    for entry in [
+        line(
+            "api-request",
+            json!({"id": "R3", "querySource": "another-mode", "base": "R2", "keep": 3, "tail": []}),
+        ),
+        line(
+            "assistant",
+            json!({"requestId": "q3", "requestRef": "R3", "message": {"id": "m3", "model": "claude-fixture", "usage": usage(900), "content": []}}),
+        ),
+    ] {
+        writeln!(file, "{entry}").unwrap();
+    }
+    let fresh = dashboard_json(port, &address, "/api/session?id=abcd");
+    assert_ne!(fresh["revision"], session["revision"]);
+    assert_eq!(fresh["requests"][1]["key"], session["requests"][1]["key"]);
+    assert_eq!(fresh["requests"][2]["boundary"], "request-source-change");
+    assert!(fresh["requests"][2]["ctx"]["startup"].is_null());
+    assert_eq!(fresh["largestRise"]["n"], 2);
+    let stale = format!(
+        "/api/context?id=abcd&n=2&revision={}",
+        session["revision"].as_str().unwrap()
+    );
+    assert_eq!(http_get(port, &address, &stale).0, 409);
+    let select = format!(
+        "/api/context?id=abcd&request={}",
+        context["key"].as_str().unwrap()
+    );
+    assert_eq!(dashboard_json(port, &address, &select)["n"], 2);
+}
+
+#[test]
+fn watch_preserves_missing_context_and_pending_followups() {
+    let fixture = Fixture::new();
+    fixture.journal(".claude/projects/demo/empty.jsonl", &[]);
+    fixture.journal(
+        ".claude/projects/demo/partial.jsonl",
+        &[
+            json!({"type":"user","message":{"content":"Small recorded prompt"}}),
+            claude_usage("first", 600_000, 4),
+            json!({"type":"attachment","attachment":{
+                "type":"queued_command","origin":{"kind":"human"},"prompt":"One more thing"
+            }}),
+            json!({"type":"system","subtype":"compact_boundary"}),
+        ],
+    );
+    let (_server, port, address) = watch(&fixture);
+    let session = dashboard_json(port, &address, "/api/session?id=partial");
+    let sample = &session["requests"][0];
+    let known = sample["ctx"]["known"].as_i64().unwrap();
+    assert!(known > 0 && known < 100);
+    assert!(sample["ctx"]["startup"].is_null());
+    assert_eq!(sample["ctx"]["startupSource"], "unavailable");
+    assert_eq!(
+        sample["ctx"]["remainder"],
+        sample["input"].as_i64().unwrap() - known
+    );
+    assert_eq!(session["observedCompactions"], 1);
+    assert_eq!(session["compactions"], json!([]));
+    assert_eq!(session["followups"], json!([]));
+    assert_eq!(
+        session["pendingFollowups"],
+        json!([{"text":"One more thing"}])
+    );
+
+    let empty = dashboard_json(port, &address, "/api/session?id=empty");
+    assert_eq!(empty["status"], "no-usage");
+    assert_eq!(empty["requests"], json!([]));
+    assert_eq!(http_get(port, &address, "/api/context?id=empty&n=1").0, 404);
+}
+
+#[test]
+fn watch_uses_native_claude_identity_and_saved_receipt_membership() {
+    let fixture = Fixture::new();
+    let ask = json!({"role":"user","content":"Check the index"});
+    let call = json!({"type":"tool_use","id":"a-call","name":"Read","input":{"file_path":"/fixtures/index.rs"}});
+    let answer = json!({"role":"assistant","content":[call.clone()]});
+    let receipt = json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"a-call","content":"File contents"}]});
+    let entry = |kind: &str, extra: Value| {
+        let mut base =
+            json!({"type":kind, "sessionId":"overlap", "timestamp":"2026-07-20T12:00:00Z"});
+        base.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        base
+    };
+    let sample = |n, input, output, contents: Value| {
+        entry(
+            "assistant",
+            json!({
+                "requestId":format!("q{n}"),"requestRef":format!("R{n}"),
+                "message":{"id":format!("m{n}"),"model":"fixture","content":contents,
+                    "usage":{"input_tokens":input,"output_tokens":output}}
+            }),
+        )
+    };
+    let journal = fixture.journal(
+        ".claude/projects/demo/overlap.jsonl",
+        &[
+            entry("user", json!({"message":ask})),
+            entry(
+                "api-request",
+                json!({"id":"R1","keep":0,"tail":[body_hash(&ask)]}),
+            ),
+            sample(1, 100, 5, json!([])),
+        ],
+    );
+    let (_server, port, address) = watch(&fixture);
+    let route = "/api/session?id=overlap";
+    let before = dashboard_json(port, &address, route);
+    let mut file = OpenOptions::new().append(true).open(journal).unwrap();
+    for row in [
+        entry(
+            "api-request",
+            json!({"id":"R2","base":"R1","keep":1,"tail":[]}),
+        ),
+        sample(2, 110, 5, json!([])),
+        // The final frame for request 1 contains its call, after sample 2.
+        sample(1, 100, 15, json!([call])),
+        // The receipt arrives while request 3 is still running. That
+        // request lacks a snapshot, so fallback composition must agree
+        // with the first confirmed receiving request.
+        entry("user", json!({"message":receipt})),
+        sample(3, 120, 5, json!([])),
+        entry(
+            "api-request",
+            json!({"id":"R4","base":"R2","keep":1,"tail":[body_hash(&answer),body_hash(&receipt)]}),
+        ),
+        sample(4, 135, 5, json!([])),
+    ] {
+        writeln!(file, "{row}").unwrap();
+    }
+    let session = dashboard_json(port, &address, route);
+    assert_ne!(session["revision"], before["revision"]);
+    assert_eq!(session["requests"].as_array().unwrap().len(), 4);
+    assert_eq!(session["requests"][0]["key"], before["requests"][0]["key"]);
+    assert_eq!(session["requests"][0]["output"], 15);
+    let call = &session["requests"][0]["issued"][0];
+    assert_eq!(call["from"], 1);
+    assert_eq!(call["to"], 4);
+    assert_eq!(call["resultMembership"], "snapshot");
+    assert_eq!(session["requests"][1]["issued"], json!([]));
+    let no_receipt = dashboard_json(port, &address, "/api/context?id=overlap&n=3");
+    assert_eq!(no_receipt["membership"], "journal-order");
+    assert_eq!(no_receipt["incoming"], json!([]));
+    assert!(
+        no_receipt["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["kind"] != "result")
+    );
+    assert_eq!(session["requests"][2]["ctx"]["tokens"]["result"], 0);
+    let receiving = dashboard_json(port, &address, "/api/context?id=overlap&n=4");
+    assert_eq!(receiving["incoming"][0]["toKey"], receiving["key"]);
+    assert!(
+        receiving["incoming"][0]["snapshotResultTokens"]
+            .as_i64()
+            .unwrap()
+            > 0
+    );
+}
+
+#[test]
+fn watch_scopes_usage_and_replays_codex_replacement_once() {
+    let fixture = Fixture::new();
+    let kept = json!({
+        "type":"message","role":"user","id":"kept",
+        "content":[{"type":"input_text","text":"kept prompt"}]
+    });
+    let mut first = codex_usage(350, 350);
+    first["payload"]["info"]["model_context_window"] = json!(400);
+    let mut second = codex_usage(365, 15);
+    second["timestamp"] = json!(chrono::Utc::now().to_rfc3339());
+    let mut third = codex_usage(390, 25);
+    third["timestamp"] = second["timestamp"].clone();
+    third["payload"]["info"]["last_token_usage"]
+        .as_object_mut()
+        .unwrap()
+        .remove("cached_input_tokens");
+    let old = json!({"type":"message","role":"assistant","id":"old",
+        "content":[{"type":"output_text","text":"discarded summary"}]});
+    fixture.journal(
+        ".codex/sessions/rollout-demo-12345678-9012-3456-7890-123456789012.jsonl",
+        &[
+            codex("session_meta", json!({"cwd":"/fixtures"})),
+            codex("turn_context", json!({"model":"first-model"})),
+            first,
+            codex("compacted", json!({"replacement_history":[old]})),
+            codex(
+                "compacted",
+                json!({"replacement_history":[kept.clone(), kept.clone()]}),
+            ),
+            codex("response_item", kept),
+            codex("turn_context", json!({"model":"codex-auto-review"})),
+            second,
+            codex(
+                "event_msg",
+                json!({"type":"task_started","turn_id":"next","model_context_window":12000}),
+            ),
+            codex(
+                "turn_context",
+                json!({"model":"codex-auto-review","turn_id":"next"}),
+            ),
+            third,
+        ],
+    );
+    let (_server, port, address) = watch(&fixture);
+    let list = dashboard_json(port, &address, "/api/sessions?period=24h");
+    let row = &list["sessions"][0];
+    assert_eq!(row["automation"], "approval-review");
+    assert_eq!(row["sumInput"], 390);
+    assert_eq!(
+        row["periodUsage"],
+        json!({
+            "requests": 2, "input": 40, "cached": 5, "cacheEligibleInput": 15
+        })
+    );
+    let session = dashboard_json(port, &address, "/api/session?id=123456789012");
+    assert_eq!(session["requests"][0]["window"], 400);
+    assert!(session["requests"][1]["window"].is_null());
+    assert_eq!(session["requests"][2]["window"], 12_000);
+    assert_eq!(session["observedCompactions"], 2);
+    assert_eq!(session["compactions"], json!([1]));
+    let context = dashboard_json(port, &address, "/api/context?id=123456789012&n=2");
+    assert_eq!(context["change"]["boundary"], "compaction-and-model-change");
+    assert_eq!(context["items"].as_array().unwrap().len(), 1);
+    assert_eq!(context["items"][0]["label"], "Kept after compaction");
+}
+
+#[test]
+fn watch_sees_late_approval_links_without_a_journal_change() {
+    let fixture = Fixture::new();
+    let id = "12345678-9012-3456-7890-123456789012";
+    fixture.journal(
+        &format!(".claude/projects/demo/{id}.jsonl"),
+        &[claude_usage("first", 20, 4)],
+    );
+    let launcher = fixture.0.join("claude");
+    fs::write(&launcher, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        fixture
+            .command()
+            .env("CLAUDE_CODE_ENABLE_TELEMETRY", "0")
+            .arg("--")
+            .arg(&launcher)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let (_server, port, address) = watch(&fixture);
+    let url = format!("/api/session?id={id}");
+    let before = dashboard_json(port, &address, &url);
+    assert_eq!(before["recordingStatus"], "journal-only");
+    let timing_file = fixture.0.join(".toolbelt/lens/index.sqlite3.time");
+    let db = Connection::open(&timing_file).unwrap();
+    db.execute("INSERT INTO time_approval_streams VALUES (1)", [])
+        .unwrap();
+    db.execute("INSERT INTO time_stream_sessions VALUES (1, ?1)", [id])
+        .unwrap();
+    let after = dashboard_json(port, &address, &url);
+    assert_eq!(after["revision"], before["revision"]);
+    assert_eq!(after["recordingStatus"], "recorded");
+    let list = dashboard_json(port, &address, "/api/sessions?period=all");
+    assert_eq!(list["sessions"][0]["recordingStatus"], "recorded");
+    let timing_url = format!("/api/timing?id={id}");
+    let timing = dashboard_json(port, &address, &timing_url);
+    assert_eq!(timing["sources"]["approvalStream"], true);
+    assert!(timing["permissionWait"]["elapsedMs"].is_null());
+    assert_eq!(timing["recordings"][0]["id"], 1);
+    assert_eq!(timing["events"][0]["source"], "Journal");
+    assert_eq!(timing["events"][0]["kind"], "Model");
+    assert_eq!(timing["revision"], after["revision"]);
+
+    let sibling = "43215678-9012-3456-7890-123456789012";
+    fixture.journal(
+        &format!(".claude/projects/demo/{sibling}.jsonl"),
+        &[claude_usage("first", 30, 4)],
+    );
+    db.execute(
+        "UPDATE time_runs SET native_session = ?1 WHERE id = 1",
+        [sibling],
+    )
+    .unwrap();
+    let sibling_timing = dashboard_json(port, &address, &format!("/api/timing?id={sibling}"));
+    assert_eq!(sibling_timing["recordingStatus"], "recorded");
+    assert_eq!(sibling_timing["sources"]["approvalStream"], false);
+    assert!(sibling_timing["hostResponse"]["pending"].is_null());
+    assert!(
+        !fixture
+            .output(&["time", sibling])
+            .contains("host approval stream")
+    );
+
+    // A receipt without its stream-session introduction still links by ID.
+    db.execute("DELETE FROM time_stream_sessions", []).unwrap();
+    db.execute(
+        "INSERT INTO time_approvals (run, request, session, started, native_start, ended, resolution)
+         VALUES (1, 'private-fixture-request', ?1, 1000, 1, 1100, 'allow')",
+        [id],
+    ).unwrap();
+    let timing = dashboard_json(port, &address, &timing_url);
+    assert_eq!(timing["recordingStatus"], "recorded");
+    assert_eq!(timing["approvals"][0]["resolution"], "allow");
+    assert_eq!(timing["hostResponse"]["elapsedMs"], 100);
+    assert!(!timing.to_string().contains("private-fixture-request"));
+    drop(db);
+    fs::write(&timing_file, "invalid SQLite file").unwrap();
+    let unavailable = dashboard_json(port, &address, &url);
+    assert_eq!(unavailable["recordingStatus"], "unavailable");
+    let timing = dashboard_json(port, &address, &timing_url);
+    assert_eq!(timing["recordingStatus"], "unavailable");
+    assert_eq!(timing["sources"]["journal"], true);
+    let terminal = fixture.output(&["time", id]);
+    assert!(terminal.contains("Local recording store unavailable"));
+    assert!(terminal.contains("Request #1"));
+}
+
+#[test]
+fn timing_reads_the_first_release_schema_without_migrating_it() {
+    let fixture = Fixture::new();
+    let id = "12345678-9012-3456-7890-123456789012";
+    fixture.journal(
+        &format!(".claude/projects/demo/{id}.jsonl"),
+        &[claude_usage("first", 20, 4)],
+    );
+    let path = fixture.0.join(".toolbelt/lens/index.sqlite3.time");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE time_runs (id INTEGER PRIMARY KEY, client TEXT, version TEXT,
+             harness TEXT, kernel TEXT, native_session TEXT, started INTEGER,
+             heartbeat INTEGER, elapsed INTEGER, exit_code INTEGER,
+             capture INTEGER, logs INTEGER, spans INTEGER, rejected INTEGER);
+         CREATE TABLE time_events (run INTEGER, session TEXT, fingerprint TEXT, at INTEGER, event TEXT);",
+    ).unwrap();
+    db.execute("INSERT INTO time_runs VALUES (1, 'claude', NULL, NULL, NULL, ?1, 0, 0, 100, 0, 0, 0, 0, 0)", [id]).unwrap();
+    drop(db);
+    let original = fs::read(&path).unwrap();
+    let (_server, port, address) = watch(&fixture);
+    let timing = dashboard_json(port, &address, &format!("/api/timing?id={id}"));
+    assert_eq!(timing["recordingStatus"], "recorded");
+    assert_eq!(timing["recordings"][0]["wallMs"], 100);
+    assert_eq!(timing["sources"]["approvalStream"], false);
+    assert!(fixture.output(&["time", id]).contains("Latest recording"));
+    assert_eq!(original, fs::read(path).unwrap());
 }
 
 #[test]

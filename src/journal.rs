@@ -79,12 +79,6 @@ impl FileStamp {
     pub fn same_file(self, other: Self) -> bool {
         self.dev == other.dev && self.ino == other.ino
     }
-
-    pub fn appended_since(self, earlier: Self) -> bool {
-        self.same_file(earlier)
-            && self.size > earlier.size
-            && (self.mtime, self.mtime_ns) > (earlier.mtime, earlier.mtime_ns)
-    }
 }
 
 pub struct Discovery {
@@ -209,12 +203,14 @@ pub fn scan(
 ) -> Result<i64> {
     let file = File::open(path).context("open journal")?;
     let opened = FileStamp::from_meta(&file.metadata()?);
-    if opened.size < end || (opened != stamp && !opened.appended_since(stamp)) {
-        return Err(io::Error::new(
+    let changed = || {
+        io::Error::new(
             io::ErrorKind::Interrupted,
-            "journal was replaced or rewritten during the read",
+            "journal changed during the read",
         )
-        .into());
+    };
+    if opened.size < end || opened != stamp {
+        return Err(changed().into());
     }
     let mut input = BufReader::with_capacity(128 * 1024, file);
     input.seek(SeekFrom::Start(start as u64))?;
@@ -232,7 +228,34 @@ pub fn scan(
         }
         position += count as i64;
     }
+    if FileStamp::from_meta(&input.get_ref().get_ref().metadata()?) != opened {
+        return Err(changed().into());
+    }
     Ok(position)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_rejects_a_journal_changed_inside_the_read() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "first\nsecond\n").unwrap();
+        let stamp = FileStamp::from_meta(&file.as_file().metadata().unwrap());
+        let error = scan(file.path(), stamp, 0, stamp.size, |offset, _| {
+            if offset == 0 {
+                std::fs::write(file.path(), "rewritten\nsecond\nthird\n")?;
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(scan(file.path(), stamp, 0, stamp.size, |_, _| Ok(())).is_err());
+    }
 }
 
 #[derive(Deserialize)]
@@ -265,6 +288,14 @@ impl Frame<'_> {
             .map(|ts| ts.timestamp_millis())
     }
 
+    pub fn claude_sample(&self, message_id: Option<&str>, offset: i64) -> String {
+        match (self.request_id, message_id.or(self.uuid)) {
+            (Some(request), Some(message)) => format!("{request}/{message}"),
+            (Some(id), None) | (None, Some(id)) => id.to_owned(),
+            _ => format!("offset:{offset}"),
+        }
+    }
+
     pub fn indexing(&self, client: Client, offset: i64) -> serde_json::Result<IndexEvent<'_>> {
         let mut event = IndexEvent {
             cwd: self.cwd.clone(),
@@ -277,11 +308,7 @@ impl Frame<'_> {
                     if claude.model != Some("<synthetic>") {
                         event.model = claude.model;
                         event.request = claude.usage.and_then(Usage::claude).map(|usage| {
-                            let key = match (self.request_id, claude.id.or(self.uuid)) {
-                                (Some(request), Some(message)) => format!("{request}/{message}"),
-                                (Some(id), None) | (None, Some(id)) => id.to_owned(),
-                                _ => format!("offset:{offset}"),
-                            };
+                            let key = self.claude_sample(claude.id, offset);
                             (key, usage)
                         });
                     }

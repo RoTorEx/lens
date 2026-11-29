@@ -4,10 +4,10 @@ Give the operator a local browser page that shows which sessions pressure the
 context window and explains one session at a glance, replacing hard-to-read
 terminal views for analysis.
 
-**Updated** 28 November 2026
+**Updated** 29 November 2026
 
-**Next** Use `lens watch` on real sessions for a few days and note what is
-missing or misleading before adding views.
+**Next** Draw and review the remaining beta dashboard states from the
+[dashboard task](../tasks/20261129T110416.819Z--lens-beta-dashboard.md).
 
 | Status | Step | Result or next check |
 | --- | --- | --- |
@@ -34,10 +34,11 @@ missing or misleading before adding views.
 - **List data.** Index data only. Real use showed hundreds of sessions per
   week, so per-session tool attribution waits until a session is opened. The
   board's "What fills the peaks" donut became a Projects card.
-- **Composition.** See [BUSINESS.md](../BUSINESS.md#dashboard): segment start,
-  tool results, earlier reported output and the signed remainder.
-- **Timing.** The activity span replaces wall time and approval waits, which
-  need a recording.
+- **Composition.** See [BUSINESS.md](../BUSINESS.md#dashboard) for snapshot
+  and journal-order provenance, separate tool estimates and the signed
+  remainder.
+- **Timing.** The backend provides the same linked evidence as Time. The
+  dashboard task owns its placement and presentation.
 
 ## Board
 

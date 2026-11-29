@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,94 +44,37 @@ pub fn launch(
     args: Vec<OsString>,
     config_dir: &Path,
 ) -> Result<u8> {
-    if client == Client::Codex {
-        ensure!(
-            !overrides_codex_telemetry(&args),
-            "Lens supplies Codex's OTLP settings for this launch; remove the explicit otel config override"
-        );
-    }
-
     let upstream = if client == Client::Codex && program == "codex" {
         env::var_os("PATH").and_then(|path| homebrew_codex_after_file_links(&path))
     } else {
         None
     };
     let program = upstream.as_deref().map_or(program, Path::as_os_str);
-    let version = client_version(program);
-    let harness = harness_version(&config_dir.join(if client == Client::Codex {
-        "AGENTS.md"
-    } else {
-        "CLAUDE.md"
-    }));
-    let cwd = env::current_dir()?;
-    let project = if client == Client::Codex {
-        option_value(&args, "--cd", "-C").map_or(cwd.clone(), |path| cwd.join(path))
-    } else {
-        cwd
+    let mut signals = match Signals::new([SIGINT, SIGTERM, SIGHUP]) {
+        Ok(signals) => signals,
+        Err(error) => return launch_unrecorded(client, program, &args, &error.into()),
     };
-    let kernel = project
-        .canonicalize()
-        .ok()
-        .and_then(|path| kernel_version(&path));
-    let mut command = Command::new(program);
-    let session = match client {
-        Client::Claude => prepare_claude_session(&mut command, &args),
-        Client::Codex => codex_resume_id(&args),
-    };
-    let claude = if client == Client::Claude {
-        local_claude_signals()
-    } else {
-        ClaudeSignals::default()
-    };
-    let capture = client == Client::Codex || claude.logs || claude.traces;
-    let receiver = if capture {
-        let listener =
-            TcpListener::bind(("127.0.0.1", 0)).context("open the local telemetry port")?;
-        let address = listener.local_addr()?;
-        let server = Server::from_listener(listener, None).map_err(anyhow::Error::from_boxed)?;
-        let path = format!("/{}/v1/", Uuid::new_v4());
-        configure(
-            &mut command,
-            client,
-            &format!("http://{address}{path}"),
-            [version.as_deref(), harness.as_deref(), kernel.as_deref()],
-            claude,
-        );
-        Some((server, path, Store::open(db)?))
-    } else {
-        None
-    };
-    let protocol = (!io::stdin().is_terminal() && !io::stdout().is_terminal())
-        .then(|| approval_protocol(client, &args))
-        .flatten();
-    command.args(args);
-
-    let store = Store::open(db)?;
-    let id = store.start_recording(
-        client,
-        version.as_deref(),
-        harness.as_deref(),
-        kernel.as_deref(),
-        session.as_deref(),
+    let prepared = prepare_recording(db, client, program, &args, config_dir);
+    // A terminal interrupt during the version probe or recorder setup
+    // happened before the native session existed. Do not start it now.
+    if let Some(signal) = signals.pending().next() {
+        if let Ok(recording) = prepared {
+            recording.stop.store(true, Ordering::Release);
+            let _ = recording.store.discard_unstarted_recording(recording.id);
+        }
+        return Ok(signal_exit_code(signal));
+    }
+    let PreparedRecording {
+        mut command,
+        store,
+        id,
         capture,
-    )?;
-    let observer = protocol
-        .map(|protocol| Observer::open(db, id, protocol))
-        .transpose()?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let status = if let Some((server, path, mut collector)) = receiver {
-        let worker_stop = Arc::clone(&stop);
-        let (done, status) = mpsc::channel();
-        thread::Builder::new()
-            .name("lens-otlp".into())
-            .spawn(move || {
-                let result = receive(&server, &mut collector, client, id, &path, &worker_stop);
-                let _ = done.send(result);
-            })
-            .context("start the local telemetry receiver")?;
-        Some(status)
-    } else {
-        None
+        observer,
+        stop,
+        receiver,
+    } = match prepared {
+        Ok(recording) => recording,
+        Err(error) => return launch_unrecorded(client, program, &args, &error),
     };
 
     let source = if capture {
@@ -146,7 +89,7 @@ pub fn launch(
         "Lens recording #{id} · {} · {source} · {hint}",
         client.name()
     );
-    let result = start_child(&mut command, observer, start, || {
+    let result = start_child(&mut command, observer, signals, start, || {
         let _ = store.recording_heartbeat(id);
     })
     .with_context(|| format!("run {}", client.name()));
@@ -155,7 +98,7 @@ pub fn launch(
         .map_or_else(|_| (start.elapsed(), now()), |exit| (exit.elapsed, exit.at));
     let elapsed = i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX);
     stop.store(true, Ordering::Release);
-    if status
+    if receiver
         .is_some_and(|status| !matches!(status.recv_timeout(Duration::from_secs(3)), Ok(Ok(()))))
     {
         let _ = store.reject_batch(id);
@@ -195,6 +138,143 @@ pub fn launch(
         );
     }
     result.map(|_| code)
+}
+
+fn launch_unrecorded(
+    client: Client,
+    program: &OsStr,
+    args: &[OsString],
+    error: &anyhow::Error,
+) -> Result<u8> {
+    let _ = writeln!(
+        io::stderr().lock(),
+        "Lens: recording unavailable ({error:#}); launching {} without recording",
+        client.name()
+    );
+    let error = Command::new(program).args(args).exec();
+    Err(error).with_context(|| format!("run {}", client.name()))
+}
+
+fn signal_exit_code(signal: i32) -> u8 {
+    u8::try_from(128 + signal).unwrap_or(1)
+}
+
+struct PreparedRecording {
+    command: Command,
+    store: Store,
+    id: i64,
+    capture: bool,
+    observer: Option<Observer>,
+    stop: Arc<AtomicBool>,
+    receiver: Option<mpsc::Receiver<Result<()>>>,
+}
+
+fn prepare_recording(
+    db: &Path,
+    client: Client,
+    program: &OsStr,
+    args: &[OsString],
+    config_dir: &Path,
+) -> Result<PreparedRecording> {
+    ensure!(
+        client != Client::Codex || !overrides_codex_telemetry(args),
+        "explicit Codex OTLP settings are preserved"
+    );
+    let store = Store::open(db).context("open local recording storage")?;
+    let version = client_version(program);
+    let harness = harness_version(&config_dir.join(if client == Client::Codex {
+        "AGENTS.md"
+    } else {
+        "CLAUDE.md"
+    }));
+    let cwd = env::current_dir()?;
+    let project = if client == Client::Codex {
+        option_value(args, "--cd", "-C").map_or(cwd.clone(), |path| cwd.join(path))
+    } else {
+        cwd
+    };
+    let kernel = project
+        .canonicalize()
+        .ok()
+        .and_then(|path| kernel_version(&path));
+    let mut command = Command::new(program);
+    let session = match client {
+        Client::Claude => prepare_claude_session(&mut command, args),
+        Client::Codex => codex_resume_id(args),
+    };
+    let claude = if client == Client::Claude {
+        local_claude_signals()
+    } else {
+        ClaudeSignals::default()
+    };
+    let capture = client == Client::Codex || claude.logs || claude.traces;
+    let receiver = if capture {
+        let listener =
+            TcpListener::bind(("127.0.0.1", 0)).context("open the local telemetry port")?;
+        let address = listener.local_addr()?;
+        let server = Server::from_listener(listener, None).map_err(anyhow::Error::from_boxed)?;
+        let path = format!("/{}/v1/", Uuid::new_v4());
+        configure(
+            &mut command,
+            client,
+            &format!("http://{address}{path}"),
+            [version.as_deref(), harness.as_deref(), kernel.as_deref()],
+            claude,
+        );
+        Some((server, path, Store::open(db)?))
+    } else {
+        None
+    };
+    let protocol = (!io::stdin().is_terminal() && !io::stdout().is_terminal())
+        .then(|| approval_protocol(client, args))
+        .flatten();
+    command.args(args);
+
+    let id = store.start_recording(
+        client,
+        version.as_deref(),
+        harness.as_deref(),
+        kernel.as_deref(),
+        session.as_deref(),
+        capture,
+    )?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let workers = (|| -> Result<_> {
+        let observer = protocol
+            .map(|protocol| Observer::open(db, id, protocol))
+            .transpose()?;
+        let receiver = if let Some((server, path, mut collector)) = receiver {
+            let worker_stop = Arc::clone(&stop);
+            let (done, status) = mpsc::channel();
+            thread::Builder::new()
+                .name("lens-otlp".into())
+                .spawn(move || {
+                    let result = receive(&server, &mut collector, client, id, &path, &worker_stop);
+                    let _ = done.send(result);
+                })
+                .context("start the local telemetry receiver")?;
+            Some(status)
+        } else {
+            None
+        };
+        Ok((observer, receiver))
+    })();
+    let (observer, receiver) = match workers {
+        Ok(workers) => workers,
+        Err(error) => {
+            let _ = store.discard_unstarted_recording(id);
+            return Err(error);
+        }
+    };
+    Ok(PreparedRecording {
+        command,
+        store,
+        id,
+        capture,
+        observer,
+        stop,
+        receiver,
+    })
 }
 
 fn approval_protocol(client: Client, args: &[OsString]) -> Option<Protocol> {
@@ -603,11 +683,11 @@ struct ChildExit {
 fn start_child(
     command: &mut Command,
     observer: Option<Observer>,
+    mut signals: Signals,
     started: Instant,
     heartbeat: impl Fn(),
 ) -> Result<ChildExit> {
     let terminal = File::open("/dev/tty").is_ok();
-    let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
     if observer.is_some() {
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
     }

@@ -69,6 +69,15 @@ pub struct Overview {
     pub bad_records: i64,
 }
 
+#[derive(Default)]
+pub struct InputSeries {
+    pub inputs: Vec<i64>,
+    pub period_requests: usize,
+    pub period_input: i64,
+    pub period_cached: i64,
+    pub period_cache_input: i64,
+}
+
 #[derive(Clone)]
 pub struct Session {
     pub key: String,
@@ -346,27 +355,55 @@ impl Index {
         Ok(report)
     }
 
-    /// Recorded input of every request, in journal order, for the sessions an
-    /// overview with the same filters would list.
-    pub fn input_series(
+    /// Read the overview and its series from the same index revision.
+    pub fn dashboard_input(
         &self,
         since: Option<i64>,
+        until: i64,
         client: Option<Client>,
-    ) -> Result<std::collections::HashMap<String, Vec<i64>>> {
+    ) -> Result<(Overview, std::collections::HashMap<String, InputSeries>)> {
+        let snapshot = self.db.unchecked_transaction()?;
+        let overview = self.overview(since, client, true)?;
+        let series = self.input_series(since, until, client)?;
+        snapshot.commit()?;
+        Ok((overview, series))
+    }
+
+    /// Whole-session input series and usage inside the selected period.
+    fn input_series(
+        &self,
+        since: Option<i64>,
+        until: i64,
+        client: Option<Client>,
+    ) -> Result<std::collections::HashMap<String, InputSeries>> {
         let mut stmt = self.db.prepare(
-            "SELECT r.session, r.input
+            "SELECT r.session, r.input, r.cached, r.at
                FROM requests r JOIN sessions s ON s.key = r.session
               WHERE (?1 IS NULL OR coalesce(s.ended, s.mtime * 1000) >= ?1)
                 AND (?2 IS NULL OR s.client = ?2)
               ORDER BY r.session, r.offset",
         )?;
         let rows = stmt.query_map(params![since, client.map(Client::id)], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+            ))
         })?;
-        let mut series = std::collections::HashMap::<String, Vec<i64>>::new();
+        let mut series = std::collections::HashMap::<String, InputSeries>::new();
         for row in rows {
-            let (key, input) = row?;
-            series.entry(key).or_default().push(input);
+            let (key, input, cached, at) = row?;
+            let session = series.entry(key).or_default();
+            session.inputs.push(input);
+            if since.is_none_or(|cutoff| at.is_some_and(|at| (cutoff..=until).contains(&at))) {
+                session.period_requests += 1;
+                session.period_input += input;
+                if let Some(cached) = cached {
+                    session.period_cached += cached;
+                    session.period_cache_input += input;
+                }
+            }
         }
         Ok(series)
     }

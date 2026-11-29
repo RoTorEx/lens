@@ -123,6 +123,10 @@ sets the Lens index, and `lens -- codex --help` opens the native Codex help.
 Other installed programs run directly and Lens reports that recording is
 unavailable for them.
 
+If Lens cannot prepare its local recording, it prints the reason and runs
+the original native command. Explicit Codex OTLP settings are preserved in
+this mode. The native journal remains available for analysis.
+
 When the local iTerm `codex-file-links` launcher points to Homebrew Codex,
 `lens -- codex` starts the signed Homebrew client. This lets Keychain recognize
 the vendor identity during MCP credential access. The recorded terminal uses

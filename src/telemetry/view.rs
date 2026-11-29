@@ -4,6 +4,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 use super::approval::Approval;
 use super::harness::HookLog;
@@ -204,19 +205,9 @@ pub(crate) fn session_report_for(
     compactions: &[i64],
 ) -> Result<Report> {
     let id = native_id(session.native_id()).unwrap_or_else(|| session.native_id().to_owned());
-    let (runs, mut events, approvals) = if let Some(store) = Store::existing(path)? {
-        let snapshot = store.snapshot()?;
-        let data = (
-            store.session_recordings(session.client, &id)?,
-            store.session_recording_events(session.client, &id)?,
-            store.session_approvals(session.client, &id)?,
-        );
-        snapshot.commit()?;
-        data
-    } else {
-        (Vec::new(), Vec::new(), Vec::new())
-    };
-    reconcile_events(&mut events);
+    let capture = SessionCapture::read(path, session.client, &id);
+    let recording_unavailable = capture.is_err();
+    let capture = capture.unwrap_or_default();
     let journal = journal_events(session, &id, requests, compactions);
     let hooks = HookLog::read(home, session.client, session.native_id());
     let mut report = report(
@@ -225,11 +216,13 @@ pub(crate) fn session_report_for(
             session,
             journal: journal.as_deref().ok(),
             hooks: &hooks,
+            approval_stream: capture.approval_stream || !capture.approvals.is_empty(),
+            recording_unavailable,
         }),
-        &runs,
-        &events,
+        &capture.runs,
+        &capture.events,
         &[],
-        &approvals,
+        &capture.approvals,
     );
     if journal.is_err() {
         report.rows.insert(
@@ -240,10 +233,173 @@ pub(crate) fn session_report_for(
     Ok(report)
 }
 
+#[derive(Default)]
+struct SessionCapture {
+    runs: Vec<Run>,
+    events: Vec<Event>,
+    approvals: Vec<Approval>,
+    approval_stream: bool,
+}
+
+impl SessionCapture {
+    fn read(path: &Path, client: Client, id: &str) -> Result<Self> {
+        let Some(store) = Store::existing(path)? else {
+            return Ok(Self::default());
+        };
+        let snapshot = store.snapshot()?;
+        let mut capture = Self {
+            runs: store.session_recordings(client, id)?,
+            events: store.session_recording_events(client, id)?,
+            approvals: store.session_approvals(client, id)?,
+            approval_stream: store.session_has_approval_stream(client, id)?,
+        };
+        snapshot.commit()?;
+        reconcile_events(&mut capture.events);
+        Ok(capture)
+    }
+}
+
+/// The same session evidence as Time, with timestamps and coverage instead
+/// of preformatted rows. Only observation metadata leaves the timing reader.
+pub(crate) fn session_timing(
+    path: &Path,
+    home: &Path,
+    session: &Session,
+    requests: &[Request],
+    compactions: &[i64],
+) -> Value {
+    let id = native_id(session.native_id()).unwrap_or_else(|| session.native_id().to_owned());
+    let capture = SessionCapture::read(path, session.client, &id);
+    let status = match &capture {
+        Ok(capture) if !capture.runs.is_empty() => "recorded",
+        Ok(_) => "journal-only",
+        Err(_) => "unavailable",
+    };
+    let capture = capture.unwrap_or_default();
+    let journal = journal_events(session, &id, requests, compactions).ok();
+    let hooks = HookLog::read(home, session.client, session.native_id());
+    let has_approval_stream = capture.approval_stream || !capture.approvals.is_empty();
+    let approvals: Vec<_> = capture
+        .approvals
+        .iter()
+        .map(|approval| {
+            let pending = approval.end.is_none()
+                && capture
+                    .runs
+                    .iter()
+                    .any(|run| run.id == approval.run && run.live());
+            json!({
+                "run": approval.run,
+                "start": approval.start,
+                "end": approval.end,
+                "clock": if approval.native_start { "native" } else { "stream-arrival" },
+                "resolution": approval.resolution.map(|value| value.key()),
+                "pending": pending,
+            })
+        })
+        .collect();
+    let (wait_count, wait_ms) = permission_wait(&capture.events);
+    let pending = approvals
+        .iter()
+        .filter(|approval| approval["pending"] == true)
+        .count();
+    let mut events: Vec<_> = capture
+        .events
+        .iter()
+        .chain(journal.iter().flatten())
+        .chain(&hooks.events)
+        .collect();
+    events.sort_by_key(|event| (event.at, event.end));
+    let events: Vec<_> = events
+        .into_iter()
+        .map(|event| {
+            json!({
+                "source": event.origin,
+                "run": event.recording,
+                "kind": event.kind,
+                "start": event.at,
+                "end": event.end,
+                "elapsedMs": event.elapsed,
+                "outcome": event.outcome,
+                "label": event.label,
+            })
+        })
+        .collect();
+    let runs: Vec<_> = capture
+        .runs
+        .iter()
+        .map(|run| {
+            let pending = capture
+                .approvals
+                .iter()
+                .any(|approval| approval.run == run.id && approval.end.is_none());
+            json!({
+                "id": run.id,
+                "started": run.started,
+                "wallMs": run.elapsed,
+                "live": run.live(),
+                "status": run_state(run, pending),
+                "exitCode": run.exit_code,
+                "sessionCount": run.sessions,
+                "captureRequested": run.capture,
+                "logsReceived": run.logs,
+                "tracesReceived": run.spans,
+                "rejected": run.rejected,
+                "clientVersion": run.version,
+                "harnessVersion": run.harness,
+                "kernelVersion": run.kernel,
+            })
+        })
+        .collect();
+    json!({
+        "id": session.key,
+        "recordingStatus": status,
+        "recordings": runs,
+        "journalSpanMs": session.started.zip(session.ended)
+            .and_then(|(start, end)| end.checked_sub(start).filter(|elapsed| *elapsed >= 0)),
+        "sources": {
+            "journal": journal.is_some(),
+            "hooks": hooks.status(),
+            "otlpLogs": capture.events.iter().any(|event| event.origin == Origin::Log || event.log_evidence),
+            "otlpTraces": capture.events.iter().any(|event| event.origin == Origin::Span),
+            "approvalStream": has_approval_stream,
+        },
+        "permissionWait": { "samples": wait_count, "elapsedMs": wait_ms },
+        "hostResponse": {
+            "pending": has_approval_stream.then_some(pending),
+            "elapsedMs": host_response_time(&capture.approvals),
+        },
+        "approvals": approvals,
+        "events": events,
+    })
+}
+
+fn permission_wait(events: &[Event]) -> (usize, Option<i64>) {
+    let waits = events.iter().filter(|event| event.kind == Kind::Wait);
+    let n = waits.clone().count();
+    (n, (n > 0).then(|| union_ms(waits.map(bounds))))
+}
+
+fn host_response_time(approvals: &[Approval]) -> Option<i64> {
+    let mut replies = approvals
+        .iter()
+        .filter_map(|approval| {
+            approval
+                .resolution
+                .filter(|outcome| outcome.host_replied())?;
+            Some((approval.start, approval.end?))
+        })
+        .peekable();
+    replies.peek()?;
+    Some(union_ms(replies))
+}
+
 struct SessionEvidence<'a> {
     session: &'a Session,
     journal: Option<&'a [Event]>,
     hooks: &'a HookLog,
+    approval_stream: bool,
+    recording_unavailable: bool,
 }
 
 fn report(
@@ -266,7 +422,17 @@ fn report(
         .any(|event| event.origin == Origin::Log || event.log_evidence);
     let has_spans = events.iter().any(|event| event.origin == Origin::Span);
     let native = has_logs || has_spans;
+    let approval_stream = evidence.as_ref().map_or_else(
+        || runs.iter().any(|run| run.approval_stream),
+        |evidence| evidence.approval_stream,
+    );
     let source = match (has_logs, has_spans, session.is_some()) {
+        _ if evidence
+            .as_ref()
+            .is_some_and(|evidence| evidence.recording_unavailable) =>
+        {
+            "Local recording store unavailable"
+        }
         (true, true, _) => "Native OTLP logs + traces",
         (true, false, _) => "Native OTLP logs",
         (false, true, _) => "Native OTLP traces",
@@ -282,7 +448,7 @@ fn report(
         ("Journal timing", _) | (_, false) => source.to_owned(),
         _ => format!("{source} · journal available"),
     };
-    if runs.iter().any(|run| run.approval_stream) {
+    if approval_stream {
         sources.push_str(" · host approval stream");
     }
     rows.push(Row::Fact("Source", sources));
@@ -321,17 +487,15 @@ fn report(
     }
 
     rows.push(Row::Section("Operator"));
-    let approval_events = approvals_as_events(&mut rows, runs, approvals);
+    let approval_events = approvals_as_events(&mut rows, runs, approvals, approval_stream);
     rows.push(Row::Fact(
         "User-source decisions",
         observed(count(events, Kind::Decision), has_logs),
     ));
-    let waits = events.iter().filter(|event| event.kind == Kind::Wait);
-    let waiting = union_ms(waits.clone().map(bounds));
-    let wait_count = waits.count();
+    let (wait_count, waiting) = permission_wait(events);
     rows.push(Row::Fact(
         "OTLP permission wait",
-        if wait_count > 0 {
+        if let Some(waiting) = waiting {
             format!(
                 "{} · {wait_count} sampled waits",
                 measured_duration(waiting)
@@ -459,7 +623,12 @@ fn report(
     }
     timeline(&mut rows, SESSION_TIMELINE, activity, false, axis);
     if !native {
-        let note = if runs.is_empty() {
+        let note = if evidence
+            .as_ref()
+            .is_some_and(|evidence| evidence.recording_unavailable)
+        {
+            "Refresh to retry reading the recording store.".to_owned()
+        } else if runs.is_empty() {
             format!("Start a measured launch with lens -- {}.", client.id())
         } else if runs.iter().any(Run::received) {
             "Local OTLP arrived. There are no supported timing events for this selection yet."
@@ -480,12 +649,17 @@ fn report(
     Report {
         heading,
         rows,
-        live_approvals: runs.iter().any(|run| run.approval_stream && run.live()),
+        live_approvals: approval_stream && runs.iter().any(Run::live),
     }
 }
 
-fn approvals_as_events(rows: &mut Vec<Row>, runs: &[Run], approvals: &[Approval]) -> Vec<Event> {
-    if !runs.iter().any(|run| run.approval_stream) {
+fn approvals_as_events(
+    rows: &mut Vec<Row>,
+    runs: &[Run],
+    approvals: &[Approval],
+    approval_stream: bool,
+) -> Vec<Event> {
+    if !approval_stream {
         return Vec::new();
     }
     let active: HashSet<i64> = runs
@@ -513,20 +687,8 @@ fn approvals_as_events(rows: &mut Vec<Row>, runs: &[Run], approvals: &[Approval]
             },
         );
     rows.push(Row::Fact("Pending approvals", pending_text));
-    let mut replies = approvals
-        .iter()
-        .filter_map(|approval| {
-            approval
-                .resolution
-                .filter(|outcome| outcome.host_replied())?;
-            Some((approval.start, approval.end?))
-        })
-        .peekable();
-    let response = if replies.peek().is_some() {
-        measured_duration(union_ms(replies))
-    } else {
-        "No replies observed".into()
-    };
+    let response = host_response_time(approvals)
+        .map_or_else(|| "No replies observed".into(), measured_duration);
     rows.push(Row::Fact("Host response time", response));
     approvals
         .iter()
