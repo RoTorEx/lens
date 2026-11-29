@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-11-30
+
 - Explain Qwen background task notifications in Context and link their
   recorded originating calls. Show unsized attachment changes separately
   from the token balance.
