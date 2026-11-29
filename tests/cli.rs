@@ -792,7 +792,7 @@ fn dashboard_json(port: u16, address: &str, url: &str) -> Value {
 #[test]
 fn watch_serves_the_dashboard_and_session_data_on_loopback() {
     let fixture = Fixture::new();
-    fixture.journal(
+    let journal = fixture.journal(
         ".codex/sessions/2026/07/20/rollout-demo-12345678-9012-3456-7890-123456789012.jsonl",
         &[
             codex("session_meta", json!({"cwd":"/fixtures/beta"})),
@@ -920,9 +920,42 @@ fn watch_serves_the_dashboard_and_session_data_on_loopback() {
             .iter()
             .any(|m| m["kind"] == "call" && m["tool"] == "exec_command")
     );
-    let (status, body) = http_get(port, address, "/api/session?id=nope");
-    assert_eq!(status, 500);
-    assert!(body.contains("was not found"));
+    for path in ["/api/session", "/api/context", "/api/timing"] {
+        let (status, body) = http_get(port, address, path);
+        assert_eq!(status, 400, "{path}: {body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["code"],
+            "session-id-required"
+        );
+        let (status, body) = http_get(port, address, &format!("{path}?id=nope"));
+        assert_eq!(status, 404, "{path}: {body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["code"],
+            "session-unavailable"
+        );
+    }
+    fixture.journal(
+        ".codex/sessions/2026/07/20/rollout-second-12345678-9012-3456-7890-123456789013.jsonl",
+        &[codex_usage(15, 15)],
+    );
+    assert_eq!(http_get(port, address, "/api/sessions?period=all").0, 200);
+    let (status, body) = http_get(port, address, "/api/session?id=12345678");
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["code"],
+        "session-ambiguous"
+    );
+    assert_eq!(
+        http_get(port, address, &format!("/api/session?id={id}")).0,
+        200
+    );
+    fs::remove_file(journal).unwrap();
+    let (status, body) = http_get(port, address, &format!("/api/session?id={id}"));
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["code"],
+        "journal-unavailable"
+    );
     drop(server);
 }
 

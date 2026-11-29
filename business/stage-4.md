@@ -62,3 +62,14 @@ on request using local history.
   records the application and comparable remeasurement of accepted fixes.
   A fixture comparison tests the workflow. It leaves the real effects
   pending until measured.
+
+## Installed rules follow-up
+
+On 29 November 2026, the shared English-correction rule was present verbatim
+in the configuration snapshot and in the four installed copies checked in the
+first report. Codex, Claude Code, Kimi Code and Gemini all reported rules
+version `2026-11-28.2`. The baseline had one mismatch in four copies.
+The follow-up found zero in four, and `./mirror.sh check --local --only rules`
+confirmed that the installed rules match the checkout. This measures the
+installation on this Mac. Token savings and agent response quality require
+separate evidence.
