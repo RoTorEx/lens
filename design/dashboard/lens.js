@@ -35,7 +35,7 @@
     : {
       sessions: (q) => fetchJson(`/api/sessions?${new URLSearchParams({ period: q.period, client: q.client })}`),
       session: (id) => fetchJson(`/api/session?${new URLSearchParams({ id })}`),
-      context: (id, n) => fetchJson(`/api/context?${new URLSearchParams({ id, n })}`),
+      context: (id, n, revision, request) => fetchJson(`/api/context?${new URLSearchParams({ id, n, revision, request })}`),
     };
 
   const sum = (list, f) => list.reduce((t, x) => t + f(x), 0);
@@ -169,21 +169,26 @@
       </main>`;
     const body = root.querySelector('[data-role="body"]');
     const open = (id) => { location.href = link('session.html', { id }); };
+    let loadId = 0;
 
     async function load() {
+      const id = ++loadId;
       root.querySelectorAll('[data-role="period"] button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.value === state.period));
       root.querySelectorAll('[data-role="client"] button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.value === state.client));
       status(root, 'Reading journals…');
       if (!state.data) body.innerHTML = loading('sessions');
       try {
-        state.data = await source.sessions({ period: state.period, client: state.client, state: params.get('state') });
+        const data = await source.sessions({ period: state.period, client: state.client, state: params.get('state') });
+        if (id !== loadId) return;
+        state.data = data;
         NOW = state.data.now || Date.now();
-        status(root, `Index current · ${clock(NOW)}`);
+        status(root, data.unreadable ? `Partial index · ${clock(NOW)}` : `Index current · ${clock(NOW)}`, !data.unreadable);
         state.shown = PAGE;
         render();
       } catch (error) {
-        status(root, 'Load failed', false);
-        body.innerHTML = failure(error);
+        if (id !== loadId) return;
+        status(root, state.data ? 'Refresh failed · showing earlier results' : 'Load failed', false);
+        if (!state.data) body.innerHTML = failure(error);
       }
     }
     bindTopbar(root, load);
@@ -200,16 +205,16 @@
       const peaks = list.map((s) => s.peak ?? 0).sort((a, b) => a - b);
       const median = peaks.length ? peaks[Math.floor(peaks.length / 2)] : 0;
       const over = list.filter((s) => (s.peak ?? 0) >= THRESHOLD).length;
-      const eligible = list.filter((s) => s.cacheShare != null);
-      const cache = sum(eligible, (s) => s.cacheShare * s.sumInput) / Math.max(1, sum(eligible, (s) => s.sumInput));
+      const eligibleInput = sum(list, (s) => s.periodUsage.cacheEligibleInput);
+      const cache = eligibleInput ? sum(list, (s) => s.periodUsage.cached) / eligibleInput : null;
       const maxPeak = Math.max(THRESHOLD * 1.25, ...peaks);
       body.innerHTML = `<section class="lx-kpis">
           ${kpi('Sessions', list.length, `${list.filter((s) => s.client === 'claude').length} Claude Code · ${list.filter((s) => s.client === 'codex').length} Codex`)}
-          ${kpi('Requests', sum(list, (s) => s.requests).toLocaleString('en-US'), 'recorded usage samples')}
+          ${kpi('Requests', sum(list, (s) => s.periodUsage.requests).toLocaleString('en-US'), 'recorded in selected period')}
           ${kpi('Median peak', list.length ? tok(median) : '—', 'peak input per session')}
           ${kpi('Over 150k', over, over ? `<span class="lx-flag">${ICON.warn} worth inspecting</span>` : 'none in this view')}
-          ${kpi('Cache share', eligible.length ? pct(cache) : '—', 'cache reads of eligible input')}
-          ${kpi('Input processed', list.length ? tok(sum(list, (s) => s.sumInput)) : '—', 'sum of recorded input')}
+          ${kpi('Cache share', pct(cache), 'cache reads of eligible input in period')}
+          ${kpi('Input processed', list.length ? tok(sum(list, (s) => s.periodUsage.input)) : '—', 'recorded input in selected period')}
         </section>
         <section class="lx-grid" style="margin-top:var(--spacing-4)">
           <div class="lx-card lx-span-8"><div class="lx-card-head"><h2>Peak input by session</h2><span class="lx-sub">Each point is a session at its last request</span>
@@ -358,27 +363,17 @@
 
   function hydrateV2(d) {
     const turnPrompt = (t) => (t > 0 && d.turns[t - 1] ? d.turns[t - 1].prompt : 'Before the first recorded prompt');
-    const groupsTotal = (groups) => sum(groups || [], (g) => sum(g.items, (x) => x.tokens));
-    const fallback = d.startup.groups.length ? groupsTotal(d.startup.groups) : null;
-    // Without a shape or estimate, the first request minus its messages stands
-    // for the startup; later segments leave it to the unattributed rest.
-    const firstStartup = d.requests[0].input - sum(Object.values(d.requests[0].ctx.tokens), (v) => v);
     let seg = 1;
     const reqs = d.requests.map((q) => {
       if (q.segmentStart) seg = q.n;
       const c = q.ctx;
-      const startup = c.startup ?? fallback ?? (seg === 1 ? firstStartup : 0);
-      const comp = { ...c.tokens, startup: Math.max(0, startup) };
-      const known = sum(CTX_ORDER, (k) => comp[k] || 0);
-      const window = q.window ?? d.capacity?.tokens ?? null;
+      const comp = { ...c.tokens, startup: c.startup };
       return {
-        ...q, prompt: turnPrompt(q.turn), seg, comp, known, unsized: c.unsized || {}, missing: c.missing || 0, exact: c.exact,
-        remainder: q.input - known, window, windowSource: q.window ? 'journal' : d.capacity?.source || null,
+        ...q, prompt: turnPrompt(q.turn), seg, comp, known: c.known, unsized: c.unsized || {}, missing: c.missing || 0, exact: c.exact,
+        remainder: c.remainder,
       };
     });
-    const first = reqs[0];
-    const inherited = first.remainder > Math.max(20000, first.input * 0.5);
-    const peak = reqs.reduce((a, b) => (b.input > a.input ? b : a));
+    const peak = reqs.reduce((a, b) => (!a || b.input > a.input ? b : a), null);
     const iterations = [];
     for (const q of reqs) {
       let it = iterations[iterations.length - 1];
@@ -390,7 +385,7 @@
       it.last = it.requests[it.requests.length - 1];
       it.peak = Math.max(...it.requests.map((q) => q.input));
       const before = reqs[it.first.n - 2];
-      it.growth = it.requests.some((q) => q.segmentStart || q.modelChanged) || !before ? null : it.last.input - before.input;
+      it.growth = it.requests.some((q) => !q.comparable) || !before ? null : it.last.input - before.input;
     }
     const followups = (d.followups || []).map((f) => ({ ...f, turn: reqs[f.n - 1]?.turn ?? 0 }));
     const followupsAt = new Map();
@@ -399,7 +394,7 @@
       followupsAt.get(f.n).push(f);
     }
     for (const it of iterations) it.followups = sum(it.requests, (q) => (followupsAt.get(q.n) || []).length);
-    return { ...d, requests: reqs, peak, iterations, inherited, shapes: d.shapes || [], followups, followupsAt };
+    return { ...d, requests: reqs, peak, iterations, shapes: d.shapes || [], followups, followupsAt };
   }
 
   function sessionPageV2(root) {
@@ -409,22 +404,39 @@
       <main class="lx-page" data-role="body">${loading('the session')}</main>`;
     const body = root.querySelector('[data-role="body"]');
     let state = null;
+    let loadId = 0;
 
     async function load() {
+      const idAtStart = ++loadId;
       status(root, 'Reading the journal…');
       try {
         const raw = await source.session(id);
+        if (idAtStart !== loadId) return;
         const s = hydrateV2(raw);
         NOW = s.now || Date.now();
-        const req = state && s.requests[state.req - 1] ? state.req : s.peak.n;
+        if (!s.peak) {
+          state = null;
+          status(root, 'No recorded usage', false);
+          body.innerHTML = failure('This journal has no recorded model requests yet.');
+          return;
+        }
+        const previous = state?.s.requests[state.req - 1];
+        const selected = previous && s.requests.find((q) => q.key === previous.key);
+        const req = selected?.n ?? s.peak.n;
         const it = s.requests[req - 1].turn;
-        state = { s, req, mode: state?.mode || 'input', open: new Set([it]), openReq: new Set([req]), expanded: state?.expanded || new Set(['result']), items: new Map() };
-        status(root, `Journal read · ${clock(NOW)}`);
+        const sameRevision = state?.s.revision === s.revision;
+        const open = sameRevision ? state.open : new Set();
+        const openReq = sameRevision ? state.openReq : new Set();
+        state = { s, req, mode: state?.mode || 'input', open, openReq, expanded: state?.expanded || new Set(['result']), items: new Map() };
+        open.add(it);
+        openReq.add(req);
+        status(root, s.gaps?.unavailable ? 'Tool evidence unavailable' : `Journal read · ${clock(NOW)}`, !s.gaps?.unavailable);
         document.title = `Lens · ${s.name}`;
         render();
       } catch (error) {
-        status(root, 'Load failed', false);
-        body.innerHTML = failure(error);
+        if (idAtStart !== loadId) return;
+        status(root, state ? 'Refresh failed · showing earlier results' : 'Load failed', false);
+        if (!state) body.innerHTML = failure(error);
       }
     }
     bindTopbar(root, load);
@@ -432,12 +444,12 @@
     function render() {
       const { s } = state;
       root.querySelector('[data-role="crumb"]').textContent = s.name;
-      const cap = s.peak.window ?? s.capacity?.tokens;
+      const cap = s.peak.window;
       const stackable = s.membership === 'snapshot';
       body.innerHTML = `<div class="lx-header"><div>
           <h1>${esc(s.name)}</h1>
           <div class="lx-meta">${clientBadge(s.client)}
-            <span class="lx-badge">${s.recorded ? 'Recorded' : 'Journal only'}</span>
+            <span class="lx-badge">${s.recordingStatus === 'unavailable' ? 'Recording unavailable' : s.recorded ? 'Recorded' : 'Journal only'}</span>
             <span class="lx-mono">${esc(s.model || '—')}</span>
             <span><span class="lx-label">Project</span><span class="lx-mono">${esc(s.project)}</span></span>
             <span><span class="lx-label">ID</span><span class="lx-mono">${esc(s.short)}</span></span>
@@ -448,7 +460,7 @@
         <section class="lx-kpis" style="grid-template-columns:repeat(5,1fr)">
           ${kpi('Peak input', tok(s.peak.input), `request #${s.peak.n}${s.peak.window ? ` · ${pct(s.peak.input / s.peak.window)} of window` : ''}`)}
           ${kpi('Iterations', s.iterations.length, `${s.requests.length} requests`)}
-          ${kpi('Compactions', s.compactions.length, s.compactions.length ? `after #${s.compactions.join(', #')}` : 'none observed')}
+          ${kpi('Compactions', s.observedCompactions, s.compactions.length ? `compared after #${s.compactions.join(', #')}` : s.observedCompactions ? 'no comparable pairs' : 'none observed')}
           ${kpi('Window', cap ? tok(cap) : '—', cap ? (s.peak.windowSource === 'journal' ? 'recorded in the journal' : 'reference from a startup baseline') : 'not recorded')}
           ${kpi('Journal span', duration(s.span), s.recorded ? 'timing recorded by Lens' : 'first to last activity')}
         </section>
@@ -488,19 +500,22 @@
       const { s } = state;
       body.querySelectorAll('[data-role="mode"] button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.value === state.mode));
       const stack = state.mode === 'stack';
+      const hasWindow = stepChart(body.querySelector('[data-role="chart"]'), s, state.req, stack, select);
       body.querySelector('[data-role="chart-legend"]').innerHTML = stack
         ? [...CTX_ORDER, 'unattr'].map((c) => `<span>${ctxSwatch(c)}${CTX[c].label}</span>`).join('')
-        : `<span><span class="lx-swatch" style="background:var(--colors-series1)"></span>Reported input</span>${s.capacity ? `<span><span class="lx-swatch-line" style="border-color:var(--colors-ink-muted)"></span>Window</span>` : ''}`;
-      stepChart(body.querySelector('[data-role="chart"]'), s, state.req, stack, select);
+        : `<span><span class="lx-swatch" style="background:var(--colors-series1)"></span>Reported input</span>${hasWindow ? `<span><span class="lx-swatch-line" style="border-color:var(--colors-ink-muted)"></span>Window</span>` : ''}`;
     }
 
     function fetchItems(n) {
-      if (state.items.has(n)) return;
-      state.items.set(n, null);
-      source.context(state.s.id, n).then((r) => {
+      const active = state;
+      if (active.items.has(n)) return;
+      active.items.set(n, null);
+      const request = active.s.requests[n - 1];
+      source.context(active.s.id, n, active.s.revision, request.key).then((r) => {
+        if (state !== active) return;
         state.items.set(n, r.items);
         if (state.req === n) renderPanel();
-      }).catch(() => state.items.delete(n));
+      }).catch(() => { if (state === active) active.items.delete(n); });
     }
 
     function renderPanel() {
@@ -511,14 +526,14 @@
       // When the estimates exceed the reported input, the grid shows their
       // proportions within the reported input; the list keeps the estimates.
       const fit = q.known > q.input ? q.input / q.known : 1;
-      const inherited = s.inherited && q.seg === 1;
-      const unattrLabel = inherited ? 'Resumed or forked history' : CTX.unattr.label;
+      const unattrLabel = CTX.unattr.label;
       const parts = [...CTX_ORDER.map((c) => ({ cat: c, value: q.comp[c] || 0 })), { cat: 'unattr', value: Math.max(0, q.remainder) }];
       if (window) parts.push({ cat: 'free', value: Math.max(0, window - q.input) });
       const cells = allocate(parts.map((p) => (p.cat === 'free' || p.cat === 'unattr' ? p : { ...p, value: p.value * fit })), denominator, 100);
       const loaded = state.items.get(q.n);
       if (loaded === undefined && state.expanded.size) fetchItems(q.n);
-      const startupGroups = q.ctx.shape != null && s.shapes[q.ctx.shape] ? s.shapes[q.ctx.shape] : s.startup.groups;
+      const startupGroups = q.ctx.shape != null ? (s.shapes[q.ctx.shape] || [])
+        : q.ctx.startupSource === 'journal-estimate' ? s.startup.groups : [];
       const grouped = (cat) => {
         if (cat === 'startup') {
           if (!startupGroups.length) return [{ label: q.seg === 1 ? 'First request input' : 'Startup', value: q.comp.startup }];
@@ -566,7 +581,7 @@
       if (s.calibration && Math.abs(s.calibration - 1) > 0.05) notes.push(`Text estimates are scaled ×${s.calibration.toFixed(2)} to match this session’s provider output counts.`);
       if (q.comp.attachment) notes.push('Images are sized at one token per 28×28 px patch, long edge up to 2576 px; provider deltas confirmed this scale.');
       if (q.missing) notes.push(`${q.missing} message ${q.missing === 1 ? 'body is' : 'bodies are'} referenced but not stored in the journal.`);
-      if (inherited) notes.push('The first request carried history that this journal does not contain, for example from a resumed or forked thread.');
+      if (q.ctx.startup == null) notes.push('Startup size is unavailable for this request.');
       if (q.remainder < 0) notes.push(`The estimates exceed the reported input by ${tok(-q.remainder)} (${pct(-q.remainder / q.input)}).`);
       const results = loaded ? grouped('result') : [];
       const messagesKnown = q.known - q.comp.startup;
@@ -610,15 +625,15 @@
           const calls = ropen ? (q.issued.length ? q.issued.map((c, i) => `<div class="lx-call"><span class="lx-num lx-muted">${i + 1}</span>
               <span class="lx-cat">${ctxSwatch(c.attach ? 'attachment' : 'result')}<span class="lx-mono lx-ellipsis">${esc(c.description)}</span></span>
               <span class="lx-num lx-right">${c.value == null ? `<span class="lx-muted">${c.attach ? 'image' : '—'}</span>` : `~${tok(c.value)}`}</span>
-              <span class="lx-num lx-muted">${c.to ? `→ #${c.to}` : c.state === 'unlinked' ? 'no link' : 'no result'}</span></div>`).join('')
-            : '<div class="lx-call lx-muted"><span></span><span>No tool calls: the request answered with text</span></div>') : '';
+              <span class="lx-num lx-muted">${c.to ? `→ #${c.to}` : c.state === 'unconfirmed' ? 'unconfirmed' : c.state === 'unlinked' ? 'no link' : 'no result'}</span></div>`).join('')
+            : `<div class="lx-call lx-muted"><span></span><span>${s.gaps?.unavailable ? 'Tool evidence unavailable' : 'No tool calls recorded'}</span></div>`) : '';
           return `<div class="lx-rq${q.n === state.req ? ' lx-rq-sel' : ''}" data-req="${q.n}">
               <span class="lx-caret">${q.issued.length ? (ropen ? '▾' : '▸') : ''}</span>
               <span class="lx-num">#${q.n}</span><span class="lx-num lx-muted">${clock(q.at)}</span>
               <span class="lx-num">${tok(q.input)}</span>
-              <span class="lx-num lx-muted">${q.segmentStart ? 'reset' : q.modelChanged ? '<span title="Model changed">n/c</span>' : signed(q.delta)}</span>
+              <span class="lx-num lx-muted">${q.segmentStart ? 'reset' : q.comparable ? signed(q.delta) : 'n/c'}</span>
               <span class="lx-muted lx-ellipsis">${q.issued.length ? q.issued.map((c) => esc(c.tool)).join(' · ') : 'text'}</span>
-              <span class="lx-num lx-muted lx-right">out ${tok(q.output)}</span></div>${calls}${(s.followupsAt.get(q.n) || []).map((f) => `<div class="lx-followup" title="Sent while the agent was working; first included in request #${q.n}"><span>↳ follow-up</span><span class="lx-ellipsis">“${esc(f.text)}”</span><span class="lx-num lx-muted">→ #${q.n}</span></div>`).join('')}${cut}`;
+              <span class="lx-num lx-muted lx-right">out ${tok(q.output)}</span></div>${calls}${(s.followupsAt.get(q.n) || []).map((f) => `<div class="lx-followup" title="Sent while the agent was working; next recorded request #${q.n}"><span>↳ follow-up</span><span class="lx-ellipsis">“${esc(f.text)}”</span><span class="lx-num lx-muted">→ #${q.n}</span></div>`).join('')}${cut}`;
         }).join('');
         const after = comp.has(it.last.n) ? '' : '';
         return head + `<div class="lx-it-body">${rows}${after}</div>`;
@@ -710,9 +725,17 @@
         marks += `<path d="${top} L${(m.l + band * lastQ.n).toFixed(1)} ${y(0)} L${(m.l + band * (first.n - 1)).toFixed(1)} ${y(0)} Z" style="fill:var(--colors-chart-area)"/><path d="${top}" style="fill:none;stroke:var(--colors-series1);stroke-width:2"/>`;
       }
     }
-    const windows = segments.map((seg) => (seg.some((q) => q.window) ? `<path d="${stepPath(seg.filter((q) => q.window), (q) => q.window)}" style="fill:none;stroke:var(--colors-ink-muted);stroke-width:1.5;stroke-dasharray:6 4"/>` : '')).join('')
-      + (!ceiling && s.capacity?.tokens && s.capacity.tokens <= yMax ? `<line x1="${m.l}" x2="${W - m.r}" y1="${y(s.capacity.tokens)}" y2="${y(s.capacity.tokens)}" style="stroke:var(--colors-ink-muted);stroke-width:1.5;stroke-dasharray:6 4"/><text x="${W - m.r}" y="${y(s.capacity.tokens) - 6}" text-anchor="end" class="lx-annot">reference window ${tok(s.capacity.tokens)}</text>` : '')
-      + (ceiling ? `<text x="${W - m.r}" y="${y(ceiling) - 6}" text-anchor="end" class="lx-annot">window ${tok(ceiling)}</text>` : '');
+    const windowSegments = [];
+    let run = [];
+    for (const q of reqs) {
+      if (q.boundary || !q.window || q.window > yMax) {
+        if (run.length) windowSegments.push(run);
+        run = [];
+      }
+      if (q.window && q.window <= yMax) run.push(q);
+    }
+    if (run.length) windowSegments.push(run);
+    const windows = windowSegments.map((seg) => `<path d="${stepPath(seg, (q) => q.window)}" style="fill:none;stroke:var(--colors-ink-muted);stroke-width:1.5;stroke-dasharray:6 4"/>`).join('');
     const cuts = s.compactions.map((after) => {
       const cx = m.l + band * after;
       return `<line class="lx-cut-line" x1="${cx}" x2="${cx}" y1="${m.t - 4}" y2="${y(0)}"/><text class="lx-cut-label" transform="translate(${cx - 6} ${m.t + 8}) rotate(-90)" text-anchor="end">compacted</text>`;
@@ -739,11 +762,15 @@
     hit.addEventListener('mousemove', (ev) => {
       const q = reqs[at(ev)];
       cross.setAttribute('x1', x(q.n - 1)); cross.setAttribute('x2', x(q.n - 1)); cross.style.display = '';
-      tooltip(`<b>Request #${q.n}</b> · iteration ${q.turn || '—'}<div class="lx-tt-muted">${esc(clip(q.prompt, 52))}</div>${ttRow('input', tok(q.input))}${q.window ? ttRow('window', `${pct(q.input / q.window)} of ${tok(q.window)}`) : ''}${ttRow('change', q.segmentStart ? 'after compaction' : q.modelChanged ? 'after model change' : signed(q.delta))}${ttRow('tool calls', q.issued.length ? q.issued.map((c) => c.tool).join(', ') : 'none')}${(s.followupsAt?.get(q.n) || []).map((f) => ttRow('follow-up', esc(clip(f.text, 40)))).join('')}${ttRow('time', clock(q.at))}`, ev);
+      tooltip(`<b>Request #${q.n}</b> · iteration ${q.turn || '—'}<div class="lx-tt-muted">${esc(clip(q.prompt, 52))}</div>${ttRow('input', tok(q.input))}${q.window ? ttRow(q.windowSource === 'baseline' ? 'reference window' : 'window', `${pct(q.input / q.window)} of ${tok(q.window)}`) : ''}${ttRow('change', q.comparable ? signed(q.delta) : esc(q.boundary || 'unavailable'))}${ttRow('tool calls', q.issued.length ? esc(q.issued.map((c) => c.tool).join(', ')) : 'none recorded')}${(s.followupsAt?.get(q.n) || []).map((f) => ttRow('follow-up', esc(clip(f.text, 40)))).join('')}${ttRow('time', clock(q.at))}`, ev);
     });
     hit.addEventListener('mouseleave', () => { cross.style.display = 'none'; tooltip(null); });
     hit.addEventListener('click', (ev) => onSelect(reqs[at(ev)].n));
+    return windowSegments.length > 0;
   }
 
   window.Lens = { sessions: sessionsPage, session: sessionPageV2 };
+  const app = document.querySelector('[data-lens-page]');
+  if (app?.dataset.lensPage === 'sessions') sessionsPage(app);
+  if (app?.dataset.lensPage === 'session') sessionPageV2(app);
 })();

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -73,6 +74,11 @@ const RUN_COLUMNS: &str = "r.id, r.client, r.version, r.harness, r.kernel, r.sta
     (SELECT count(*) FROM time_approvals WHERE run = r.id AND ended IS NULL)";
 
 const APPROVAL_COLUMNS: &str = "a.run, a.session, a.started, a.native_start, a.ended, a.resolution";
+const SESSION_LINKS: &str = "
+    SELECT id AS run, native_session AS session FROM time_runs WHERE native_session IS NOT NULL
+    UNION SELECT run, session FROM time_events
+    UNION SELECT run, session FROM time_stream_sessions
+    UNION SELECT run, session FROM time_approvals";
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) struct Store {
@@ -96,6 +102,24 @@ impl Store {
         }
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(WRITE_TIMEOUT)?;
+        // The initial timing database predates approval streams. Supply empty
+        // connection-local tables for that schema without modifying the file.
+        let approval_tables: i64 = db.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table'
+             AND name IN ('time_approval_streams', 'time_stream_sessions', 'time_approvals')",
+            [],
+            |row| row.get(0),
+        )?;
+        if approval_tables == 0 {
+            db.execute_batch(
+                "CREATE TEMP TABLE time_approval_streams (run INTEGER);
+                 CREATE TEMP TABLE time_stream_sessions (run INTEGER, session TEXT);
+                 CREATE TEMP TABLE time_approvals (
+                     id INTEGER, run INTEGER, session TEXT, started INTEGER,
+                     native_start INTEGER, ended INTEGER, resolution TEXT
+                 );",
+            )?;
+        }
         Ok(Some(Self { db }))
     }
 
@@ -129,6 +153,12 @@ impl Store {
         );
         self.db.busy_timeout(WRITE_TIMEOUT)?;
         updated?;
+        Ok(())
+    }
+
+    pub(super) fn discard_unstarted_recording(&self, id: i64) -> Result<()> {
+        self.db
+            .execute("DELETE FROM time_runs WHERE id = ?1", [id])?;
         Ok(())
     }
 
@@ -274,10 +304,8 @@ impl Store {
     pub(super) fn session_recordings(&self, client: Client, session: &str) -> Result<Vec<Run>> {
         let mut stmt = self.db.prepare(&format!(
             "SELECT {RUN_COLUMNS} FROM time_runs r
-             WHERE r.client = ?1 AND (
-                r.native_session = ?2 OR r.id IN (SELECT run FROM time_events WHERE session = ?2)
-                OR r.id IN (SELECT run FROM time_stream_sessions WHERE session = ?2)
-                OR r.id IN (SELECT run FROM time_approvals WHERE session = ?2)
+             WHERE r.client = ?1 AND r.id IN (
+                 SELECT run FROM ({SESSION_LINKS}) WHERE session = ?2
              )
              ORDER BY r.id"
         ))?;
@@ -286,14 +314,22 @@ impl Store {
     }
 
     pub(super) fn recording_sessions(&self, id: i64) -> Result<Vec<String>> {
-        let mut stmt = self.db.prepare(
-            "SELECT session FROM time_events WHERE run = ?1
-             UNION SELECT session FROM time_stream_sessions WHERE run = ?1
-             UNION SELECT session FROM time_approvals WHERE run = ?1
-             UNION SELECT native_session FROM time_runs WHERE id = ?1 AND native_session IS NOT NULL
-             ORDER BY 1",
-        )?;
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT session FROM ({SESSION_LINKS}) WHERE run = ?1 ORDER BY 1"
+        ))?;
         let rows = stmt.query_map([id], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(super) fn recorded_session_keys(&self) -> Result<HashSet<String>> {
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT r.client, links.session FROM ({SESSION_LINKS}) links JOIN time_runs r ON r.id = links.run"
+        ))?;
+        let rows = stmt.query_map([], |row| {
+            let client = row.get::<_, String>(0)?;
+            let id = row.get::<_, String>(1)?;
+            Ok(format!("{client}:{id}"))
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -333,6 +369,21 @@ impl Store {
         ))?;
         let rows = stmt.query_map(params![client.id(), session], read_approval)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(super) fn session_has_approval_stream(
+        &self,
+        client: Client,
+        session: &str,
+    ) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM time_stream_sessions s JOIN time_runs r ON r.id = s.run
+                WHERE r.client = ?1 AND s.session = ?2
+            )",
+            params![client.id(), session],
+            |row| row.get(0),
+        )?)
     }
 }
 

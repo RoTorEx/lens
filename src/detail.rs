@@ -35,6 +35,7 @@ impl Tool {
 
 #[derive(Debug)]
 pub struct Output {
+    id: String,
     pub tool: Tool,
     pub issuer: Option<usize>,
     pub estimate: Option<i64>,
@@ -44,7 +45,9 @@ pub struct Output {
 
 #[derive(Debug)]
 pub struct ToolCall {
+    pub id: String,
     pub tool: Tool,
+    pub argument_tokens: Option<i64>,
     pub result: ResultState,
     /// Estimated visible text of the linked result, when measured.
     pub estimate: Option<i64>,
@@ -100,6 +103,7 @@ pub struct Attribution {
     pub has_script_references: bool,
     pub unmatched: usize,
     pub partial: usize,
+    pub(crate) unlinked_outputs: Vec<Output>,
 }
 
 pub struct Prompt {
@@ -118,6 +122,33 @@ impl Attribution {
 
     pub fn call_count(&self) -> usize {
         self.calls_by_request.iter().map(Vec::len).sum::<usize>() + self.unassigned_calls
+    }
+
+    pub fn reconcile_outputs(
+        &mut self,
+        mut target: impl FnMut(&str, Option<usize>) -> Option<usize>,
+    ) {
+        let previous = std::mem::take(&mut self.by_request);
+        self.by_request = (0..previous.len()).map(|_| Vec::new()).collect();
+        for (index, outputs) in previous.into_iter().enumerate() {
+            for output in outputs {
+                if let Some(request) = target(&output.id, Some(index)) {
+                    self.by_request[request].push(output);
+                } else {
+                    self.unmatched += 1;
+                    self.partial = self
+                        .partial
+                        .saturating_sub(usize::from(output.missing_text));
+                }
+            }
+        }
+        for output in self.unlinked_outputs.drain(..) {
+            if let Some(request) = target(&output.id, None) {
+                self.unmatched = self.unmatched.saturating_sub(1);
+                self.partial += usize::from(output.missing_text);
+                self.by_request[request].push(output);
+            }
+        }
     }
 
     pub fn largest(&self) -> Vec<(usize, &Output)> {
@@ -152,6 +183,7 @@ struct CodexTool<'a> {
 
 #[derive(Deserialize)]
 struct ClaudeBlocks<'a> {
+    id: Option<&'a str>,
     #[serde(borrow)]
     content: Option<&'a RawValue>,
 }
@@ -233,6 +265,7 @@ struct Collector<'a> {
     session: &'a Session,
     requests: &'a [Request],
     compactions: &'a [i64],
+    sample_requests: HashMap<&'a str, usize>,
     calls: HashMap<String, Call>,
     seen_results: HashSet<String>,
     data: Attribution,
@@ -246,11 +279,13 @@ impl Collector<'_> {
         name: &str,
         namespace: Option<&str>,
         input: Option<&RawValue>,
+        native_issuer: Option<usize>,
     ) {
         let Entry::Vacant(entry) = self.calls.entry(id.to_owned()) else {
             return;
         };
-        let issuer = issuer(self.session.client, self.requests, self.compactions, offset);
+        let issuer = native_issuer
+            .or_else(|| issuer(self.session.client, self.requests, self.compactions, offset));
         let arguments = input.and_then(decode_arguments);
         let references = arguments
             .as_ref()
@@ -282,7 +317,15 @@ impl Collector<'_> {
             let calls = &mut self.data.calls_by_request[issuer];
             let slot = calls.len();
             calls.push(ToolCall {
+                id: id.to_owned(),
                 tool: tool.clone(),
+                argument_tokens: arguments.as_ref().map(|arguments| {
+                    let bpe = o200k_base_singleton();
+                    match arguments {
+                        Value::String(text) => estimate_text(text, bpe),
+                        value => estimate_text(&value.to_string(), bpe),
+                    }
+                }),
                 result: ResultState::Unobserved,
                 estimate: None,
                 attachments: false,
@@ -314,35 +357,34 @@ impl Collector<'_> {
             call.offset,
             offset,
         );
-        let Some(request) = request else {
-            if let Some((issuer, slot)) = call.location {
-                self.data.calls_by_request[issuer][slot].result = ResultState::Unlinked;
-            }
-            self.data.unmatched += 1;
-            return;
-        };
-
         let measure = estimate(content);
-        if measure.missing_text {
+        if request.is_some() && measure.missing_text {
             self.data.partial += 1;
         }
         let estimate = (measure.complete() || measure.tokens > 0).then_some(measure.tokens);
         if let Some((issuer, slot)) = call.location {
             let call = &mut self.data.calls_by_request[issuer][slot];
-            call.result = ResultState::Linked {
+            call.result = request.map_or(ResultState::Unlinked, |request| ResultState::Linked {
                 request,
                 missing_text: estimate.is_none() && measure.missing_text,
-            };
+            });
             call.estimate = estimate;
             call.attachments = !measure.attachments.is_empty();
         }
-        self.data.by_request[request].push(Output {
+        let output = Output {
+            id: id.to_owned(),
             tool: call.tool.clone(),
             issuer: call.location.map(|(issuer, _)| issuer),
             estimate,
             attachments: measure.attachments,
             missing_text: measure.missing_text,
-        });
+        };
+        if let Some(request) = request {
+            self.data.by_request[request].push(output);
+        } else {
+            self.data.unmatched += 1;
+            self.data.unlinked_outputs.push(output);
+        }
     }
 
     fn codex(&mut self, frame: Frame<'_>, offset: i64) {
@@ -361,6 +403,7 @@ impl Collector<'_> {
                         name,
                         tool.namespace,
                         tool.arguments.or(tool.input),
+                        None,
                     );
                 }
             }
@@ -394,11 +437,14 @@ impl Collector<'_> {
         let Ok(blocks) = serde_json::from_str::<Vec<ClaudeTool<'_>>>(content.get()) else {
             return;
         };
+        let native_issuer = (frame.kind == "assistant")
+            .then(|| frame.claude_sample(message.id, offset))
+            .and_then(|sample| self.sample_requests.get(sample.as_str()).copied());
         for block in blocks {
             match block.kind {
                 "tool_use" => {
                     if let (Some(id), Some(name)) = (block.id, block.name) {
-                        self.add_call(offset, id, name, None, block.input);
+                        self.add_call(offset, id, name, None, block.input, native_issuer);
                     }
                 }
                 "tool_result" => {
@@ -482,6 +528,15 @@ pub fn collect(
         session,
         requests,
         compactions,
+        sample_requests: if session.client == Client::Claude {
+            requests
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.sample.as_str(), i))
+                .collect()
+        } else {
+            HashMap::new()
+        },
         calls: HashMap::new(),
         seen_results: HashSet::new(),
         data: Attribution::with_requests(requests.len()),

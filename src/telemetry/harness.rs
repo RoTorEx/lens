@@ -110,6 +110,15 @@ impl HookLog {
             (_, false, n) => format!("{n} observed in local hook log"),
         }
     }
+
+    pub fn status(&self) -> &'static str {
+        match (self.readable, self.incomplete) {
+            (true, false) => "available",
+            (true, true) => "partial",
+            (false, true) => "unavailable",
+            (false, false) => "missing",
+        }
+    }
 }
 
 fn open_private(path: &Path) -> io::Result<Option<File>> {

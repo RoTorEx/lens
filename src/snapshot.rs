@@ -44,9 +44,12 @@ struct Record<'a> {
     shape: Option<&'a RawValue>,
     #[serde(borrow)]
     message: Option<&'a RawValue>,
+    query_source: Option<&'a str>,
 }
 
 struct Delta {
+    offset: i64,
+    source: Option<String>,
     base: Option<String>,
     keep: usize,
     tail: Vec<String>,
@@ -70,6 +73,7 @@ pub struct Snapshot {
     /// Per request: the index into `shapes` of its system and tool definitions.
     pub shape_of: Vec<Option<usize>>,
     pub shapes: Vec<Vec<Group>>,
+    pub boundary_before: Vec<bool>,
     units: Vec<Option<Vec<Item>>>,
     members: Vec<Option<Vec<u32>>>,
     /// Factor applied to o200k estimates to match the provider's counts.
@@ -85,6 +89,55 @@ impl Snapshot {
                 .filter_map(|unit| self.units[*unit as usize].as_ref())
                 .flatten(),
         )
+    }
+
+    /// First request whose saved membership establishes each tool receipt.
+    pub fn receipts(&self) -> HashMap<&str, usize> {
+        let mut receipts = HashMap::new();
+        let mut seen = vec![false; self.units.len()];
+        for (request, membership) in self.members.iter().enumerate() {
+            for &unit in membership.iter().flatten() {
+                let unit = unit as usize;
+                if std::mem::replace(&mut seen[unit], true) {
+                    continue;
+                }
+                for item in self.units[unit].iter().flatten() {
+                    if matches!(item.kind, Kind::Result | Kind::Attachment)
+                        && let Some(id) = &item.call_id
+                    {
+                        receipts.entry(id.as_str()).or_insert(request);
+                    }
+                }
+            }
+        }
+        receipts
+    }
+
+    /// Message identities give a multiset comparison even if a request
+    /// reorders, replaces or reuses part of its previous history.
+    pub fn changes(&self, before: usize, after: usize) -> Option<(Sums, Sums)> {
+        let before = self.members.get(before)?.as_ref()?;
+        let after = self.members.get(after)?.as_ref()?;
+        let mut changes = HashMap::<u32, i64>::new();
+        for unit in before {
+            *changes.entry(*unit).or_default() -= 1;
+        }
+        for unit in after {
+            *changes.entry(*unit).or_default() += 1;
+        }
+        let mut added = Sums::default();
+        let mut removed = Sums::default();
+        for (unit, count) in changes {
+            let sums = if count > 0 { &mut added } else { &mut removed };
+            for _ in 0..count.unsigned_abs() {
+                if let Some(items) = &self.units[unit as usize] {
+                    items.iter().for_each(|item| sums.add(item));
+                } else {
+                    sums.missing += 1;
+                }
+            }
+        }
+        Some((added, removed))
     }
 }
 
@@ -143,6 +196,8 @@ pub fn collect(session: &Session, requests: &[Request]) -> Result<Option<Snapsho
                         (record.id, record.keep, record.tail)
                     {
                         deltas.entry(id.to_owned()).or_insert(Delta {
+                            offset,
+                            source: record.query_source.map(str::to_owned),
                             base: record.base.map(str::to_owned),
                             keep,
                             tail: tail.into_iter().map(str::to_owned).collect(),
@@ -244,6 +299,26 @@ pub fn collect(session: &Session, requests: &[Request]) -> Result<Option<Snapsho
                 .and_then(|id| deltas.get(id))
                 .and_then(|delta| delta.shape.clone()),
         );
+    }
+    let mut boundary_before = vec![false; requests.len()];
+    for (i, requests) in requests.windows(2).enumerate() {
+        let pair = refs
+            .get(&requests[0].offset)
+            .zip(refs.get(&requests[1].offset));
+        boundary_before[i + 1] = pair.is_some_and(|(before, after)| {
+            before == after
+                || deltas
+                    .get(before)
+                    .zip(deltas.get(after))
+                    .is_some_and(|(before, after)| {
+                        before.offset >= after.offset
+                            || before
+                                .source
+                                .as_ref()
+                                .zip(after.source.as_ref())
+                                .is_some_and(|(before, after)| before != after)
+                    })
+        });
     }
     let needed: HashSet<&str> = hashes.iter().map(String::as_str).collect();
     let wanted_shapes: HashSet<String> = shape_hash_of.iter().flatten().cloned().collect();
@@ -416,6 +491,7 @@ pub fn collect(session: &Session, requests: &[Request]) -> Result<Option<Snapsho
         sums,
         shape_of,
         shapes,
+        boundary_before,
         units,
         members,
         ratio,
@@ -471,6 +547,7 @@ fn items(
         tool: tool.map(str::to_owned),
         label,
         tokens,
+        call_id: None,
     };
     let blocks: Vec<Value> = match &message["content"] {
         Value::String(text) => vec![json!({ "type": "text", "text": text })],
@@ -482,6 +559,7 @@ fn items(
     let mut hidden_thinking = false;
     let mut visible_thinking = 0;
     for block in &blocks {
+        let first = out.len();
         match (assistant, block["type"].as_str()) {
             (false, Some("text")) => {
                 let text = block["text"].as_str().unwrap_or_default();
@@ -584,6 +662,9 @@ fn items(
                     }
                     _ => {}
                 }
+                if out.len() == first {
+                    out.push(item(Kind::Result, Some(name), label.into(), None));
+                }
             }
             (false, Some("image")) => out.push(item(
                 Kind::Attachment,
@@ -626,6 +707,16 @@ fn items(
                 ));
             }
             _ => {}
+        }
+        let call_id = match block["type"].as_str() {
+            Some("tool_use") if assistant => block["id"].as_str(),
+            Some("tool_result") if !assistant => block["tool_use_id"].as_str(),
+            _ => None,
+        };
+        if let Some(id) = call_id {
+            for item in &mut out[first..] {
+                item.call_id = Some(id.to_owned());
+            }
         }
     }
     if hidden_thinking {

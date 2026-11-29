@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+- Keep the original native command running when recording storage or the
+  local telemetry receiver cannot start. Preserve explicit Codex OTLP settings.
+- Give the dashboard stable request lookup, comparable context changes,
+  separate tool argument and result sizes, and explicit missing evidence.
+  Scope overview usage and cache counts to the selected period.
+- Serve session timing and recording coverage from the same session links
+  as the terminal, including host approvals and late telemetry. Keep older
+  timing databases readable without a write on access.
 - `lens watch` now serves a local web dashboard and prints its link. Browse
   sessions by period and client, open one to follow input per request, the
   composition of a selected request and a call tree of what each request

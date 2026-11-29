@@ -14,13 +14,32 @@ use uuid::Uuid;
 
 pub(crate) use view::{
     Activity, Recording, Report, Row, SESSION_TIMELINE, recent_recordings, recording_report,
-    session_report_for,
+    session_report_for, session_timing,
 };
 pub use view::{show_run, show_session};
 
+use crate::index::Session;
 use crate::journal::Client;
 
 const OFFLINE_MS: i64 = 8_000;
+
+pub(crate) fn recorded_session_keys(
+    path: &Path,
+) -> anyhow::Result<std::collections::HashSet<String>> {
+    store::Store::existing(path)?.map_or_else(
+        || Ok(Default::default()),
+        |store| store.recorded_session_keys(),
+    )
+}
+
+pub(crate) fn session_key_for_recording(session: &Session) -> String {
+    let id = session.native_id();
+    format!(
+        "{}:{}",
+        session.client.id(),
+        native_id(id).as_deref().unwrap_or(id)
+    )
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Event {

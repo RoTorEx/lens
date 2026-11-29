@@ -54,23 +54,37 @@ from the size of incoming tool results.
 
 - The dashboard is served by the binary on loopback for the operator's own
   browser. It reads the index and journals on request and persists nothing
-  new. Display names and prompt previews travel only to that page.
+  new. Display names and prompt previews travel only to that page. The
+  served page loads scripts from the dashboard origin and cannot be framed
+  by another page.
 - The list uses index data only: counters, peak, cache share, compactions,
   activity span and a downsampled input series. Tool attribution is read per
   session when it is opened, because a journal scan per listed session is too
-  slow for hundreds of sessions.
+  slow for hundreds of sessions. Peak and sparklines describe the whole
+  journal. Period totals count requests by timestamp and weight cache share
+  only by input with a cache counter. A Codex approval reviewer is identified
+  by the recorded `codex-auto-review` model. Unknown provenance stays visible.
 - An iteration is one turn of the agent: a user prompt that starts it and
   every request until the next such prompt. Requests before the first
   recorded prompt form their own group. A message the user sends while the
   agent is working is a follow-up inside the running iteration: Claude
   records it as a `queued_command` attachment, Codex as a user message after
   the agent started working in the current `task_started` turn. A follow-up
-  is shown with the first request that includes it and counts as a prompt in
-  the context breakdown. The tree lists iterations and requests newest
+  is associated with the next observed usage sample in journal order. A
+  later entry without a sample stays pending. A snapshot can establish
+  membership independently. The tree lists iterations and requests newest
   first; calls keep their execution order.
-- A request lists the calls it issued in journal order, each with the
-  estimated visible size of its linked result and the request that received
-  it, or the reason no result is linked.
+- A request lists the calls it issued in journal order, each with separate
+  argument and result estimates and the linked request, when observed.
+  A Claude snapshot can confirm a result by its tool call identity. The
+  comparison of two snapshots uses recorded message identities and keeps
+  separate counts of additions, removals, and missing bodies. Journal-order
+  comparisons use estimated category changes. Model, compaction and known
+  request-source changes end the comparison.
+- A request key is scoped to its session and stable when new samples append.
+  The journal revision identifies the selected data. Request lookups with
+  a revision can return a retained matching view or an explicit stale
+  response. They never silently mix context from two revisions.
 - Claude journals record each request's message list as a chain of
   `api-request` deltas (`base`, `keep`, `tail` hashes), its system blocks and
   tools as `api-request-shape`, and some bodies as `api-request-blob`. Lens
@@ -85,8 +99,10 @@ from the size of incoming tool results.
   usage is recorded after it; Codex model output reaches the request after
   the one that produced it unless a compaction removed it first. Items
   recorded before the first request's prompt are replayed history of that
-  request; the opening prompt is part of Codex's startup estimate. A compaction starts a new segment; Codex's replacement
-  history adds the kept user messages and the summary.
+  request; the opening prompt is part of Codex's startup estimate. A
+  compaction starts a new segment. Codex replays the latest replacement
+  history before a sample, keeping the observed user messages and summary.
+  Within a segment a repeated explicit item ID is counted once.
 - Text is tokenized in memory with o200k and dropped. For Claude, assistant
   text, call arguments, visible thinking and tool results are scaled by the
   session's ratio of reported output (minus thinking) to the o200k estimate
@@ -95,15 +111,19 @@ from the size of incoming tool results.
   28×28 px patch with the long edge capped at 2576 px; deltas of requests that
   added one screenshot confirmed this scale. Hidden Claude thinking uses the
   response's `thinking_tokens`, Codex reasoning its `reasoning_output_tokens`.
-- The rest of the reported input is unattributed. When the first request
-  carries far more than its startup and messages, the rest is shown as
-  resumed or forked history. The stacked chart mode is offered when most
-  requests were reconstructed exactly.
-- The window is Codex's recorded `model_context_window` per request, or the
-  Claude baseline's window as a reference. A compaction resets the chart.
+- The signed remainder is reported input minus the estimated known
+  categories. A missing startup size stays unknown. The initial Codex
+  estimate is used within the original model and segment. The stacked
+  chart mode is offered when most requests have recorded snapshot membership.
+- The window is Codex's observed `model_context_window` for the request's
+  model, or a same-model Claude baseline reference. A compaction resets
+  the chart. Observed compaction counts include boundaries awaiting a
+  subsequent request. A comparison requires requests on both sides.
 - A session is Recorded when a Lens recording observed its exact client and
-  native ID. The journal span runs from the first to the last journal
-  activity; recorded timing stays in the terminal viewer for now.
+  native ID through the launch, OTLP, or approval stream. Recording
+  availability can change independently of the journal revision. The timing
+  endpoint uses the same linkage as Time and reports source coverage. The
+  journal span and launch wall time remain separate.
 
 ## Decisions
 
@@ -155,6 +175,10 @@ The [roadmap](ROADMAP.md) tracks the stage outcomes and acceptance checks.
   terminal. The ephemeral Lens receiver listens on loopback and persists
   metadata in a private local SQLite file. Receiver filtering discards prompt
   and tool text, raw arguments, account identity and raw errors.
+- If local recording setup fails, Lens prints the reason and starts the same
+  selected native executable with the original arguments and environment.
+  Explicit Codex OTLP overrides use this path and retain the operator's
+  exporter settings.
 - A launch may include more than one native session. An exact native ID links
   events to a journal. Resumed sessions keep the provenance of each launch.
   The index can be refreshed independently of telemetry capture.
