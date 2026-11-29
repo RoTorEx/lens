@@ -5,37 +5,55 @@
   'use strict';
 
   const MIN = 60e3;
-  const THRESHOLD = 150000;
   const PAGE = 100;
   let NOW = Date.now();
 
-  const CATS = {
-    startup: { label: 'First request', fill: 'var(--colors-series1)', note: 'Startup context and the first prompt' },
-    tools: { label: 'Tool results', fill: 'var(--colors-series2)', note: 'Estimated visible text of linked results' },
-    conv: { label: 'Assistant output', fill: 'var(--colors-series3)', note: 'Reported output of earlier requests in the segment' },
-    attach: { label: 'Attachments', fill: 'var(--colors-series4)', note: 'Estimated text of results with images or documents' },
-    unattr: { label: 'Unattributed', fill: 'hatch', note: 'Reported input not explained by the parts above' },
-  };
-  const CAT_ORDER = ['startup', 'tools', 'conv', 'attach', 'unattr'];
   const CLIENTS = {
     claude: { label: 'Claude Code', fill: 'var(--colors-series2)' },
     codex: { label: 'Codex', fill: 'var(--colors-series1)' },
   };
+  const RECORDING = { recorded: 'Recorded', 'journal-only': 'Journal only', unavailable: 'Recording unavailable' };
+  const BOUNDARY = {
+    'first-request': 'First request',
+    compaction: 'Compaction',
+    'model-change': 'Model change',
+    'compaction-and-model-change': 'Compaction and model change',
+    'request-source-change': 'Request source changed',
+    'insufficient-baseline': 'No comparable baseline',
+  };
 
   // ---------------------------------------------------------------- data
+  // Errors carry the API `code` (session-changed, request-unavailable,
+  // session-unavailable, journal-unavailable, session-ambiguous,
+  // session-id-required) and the HTTP status so views can recover.
   const params = new URLSearchParams(location.search);
+  class ApiError extends Error {
+    constructor(message, status, code) { super(message); this.status = status; this.code = code || null; }
+  }
   const fetchJson = async (url) => {
-    const response = await fetch(url, { headers: { Accept: 'application/json' } });
+    let response;
+    try {
+      response = await fetch(url, { headers: { Accept: 'application/json' } });
+    } catch (error) {
+      throw new ApiError('Lens is not reachable. Check that lens watch is still running.', 0, 'offline');
+    }
     const body = await response.json().catch(() => ({ error: `HTTP ${response.status}` }));
-    if (!response.ok || body.error) throw new Error(body.error || `HTTP ${response.status}`);
+    if (!response.ok || body.error) throw new ApiError(body.error || `HTTP ${response.status}`, response.status, body.code);
     return body;
   };
-  const source = window.LensFixture
-    ? { sessions: async (q) => window.LensFixture.sessions(q), session: async (id) => window.LensFixture.session(id), context: async (id, n) => window.LensFixture.context(id, n) }
+  const fixture = window.LensFixture;
+  const source = fixture
+    ? {
+      sessions: async (q) => fixture.sessions(q),
+      session: async (id) => fixture.session(id),
+      context: async (id, request, revision) => fixture.context(id, null, revision, request),
+      timing: async (id) => fixture.timing(id),
+    }
     : {
       sessions: (q) => fetchJson(`/api/sessions?${new URLSearchParams({ period: q.period, client: q.client })}`),
       session: (id) => fetchJson(`/api/session?${new URLSearchParams({ id })}`),
-      context: (id, n, revision, request) => fetchJson(`/api/context?${new URLSearchParams({ id, n, revision, request })}`),
+      context: (id, request, revision) => fetchJson(`/api/context?${new URLSearchParams({ id, request, revision })}`),
+      timing: (id) => fetchJson(`/api/timing?${new URLSearchParams({ id })}`),
     };
 
   const sum = (list, f) => list.reduce((t, x) => t + f(x), 0);
@@ -49,6 +67,20 @@
     return v < 0 ? `−${s}` : s;
   };
   const signed = (v) => (v == null ? '—' : v > 0 ? `+${tok(v)}` : tok(v));
+  const NUMBER = new Intl.NumberFormat('en-US');
+  // Exact counts for evidence; `−` keeps a negative sign legible in mono.
+  const count = (v) => (v == null ? '—' : v < 0 ? `−${NUMBER.format(-v)}` : NUMBER.format(v));
+  const signedCount = (v) => (v == null ? '—' : v > 0 ? `+${count(v)}` : count(v));
+  const est = (v) => (v == null ? '—' : `~${count(v)}`);
+  const elapsed = (ms) => {
+    if (ms == null) return 'Unavailable';
+    if (ms < 1000) return `${Math.round(ms)} ms`;
+    if (ms < 60e3) return `${(ms / 1000).toFixed(ms < 10e3 ? 1 : 0)} s`;
+    const m = Math.floor(ms / 60e3);
+    if (m < 60) return `${m}m ${pad(Math.floor(ms / 1000) % 60)}s`;
+    if (m < 1440) return `${Math.floor(m / 60)}h ${pad(m % 60)}m`;
+    return `${Math.floor(m / 1440)}d ${Math.floor(m / 60) % 24}h`;
+  };
   const pct = (v) => (v == null || !Number.isFinite(v) ? '—' : `${Math.round(v * 100)}%`);
   const ago = (t) => {
     if (t == null) return '—';
@@ -83,40 +115,88 @@
     copy: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>',
   };
 
+  // The theme lives in the URL (and the session storage of this tab) so it
+  // survives navigation between Sessions and a session.
+  const THEME_KEY = 'lens.theme';
   function applyTheme() {
-    const theme = params.get('theme');
+    let theme = params.get('theme');
+    // A board frame fixes its theme in markup; only the served page restores
+    // the tab's last choice.
+    try { if (!theme && !document.documentElement.dataset.theme) theme = sessionStorage.getItem(THEME_KEY); } catch { /* storage unavailable */ }
     if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
   }
   const currentTheme = () => document.documentElement.dataset.theme
     || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
   const link = (page, extra = {}) => {
-    const q = new URLSearchParams(extra);
+    const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(extra)) if (v != null && v !== '') q.set(k, v);
     if (document.documentElement.dataset.theme) q.set('theme', document.documentElement.dataset.theme);
-    return `${page}?${q}`;
+    const s = `${q}`;
+    return s ? `${page}?${s}` : page;
+  };
+  // Replace the current URL query without adding history entries.
+  function saveParams(values) {
+    for (const [k, v] of Object.entries(values)) {
+      if (v == null || v === '') params.delete(k); else params.set(k, v);
+    }
+    const s = `${params}`;
+    history.replaceState(history.state, '', `${location.pathname}${s ? `?${s}` : ''}${location.hash}`);
+  }
+
+  // The list remembers its query so the breadcrumb can return to it.
+  const LIST_KEY = 'lens.sessions';
+  const listHref = (focus) => {
+    let saved = '';
+    try { saved = sessionStorage.getItem(LIST_KEY) || ''; } catch { /* storage unavailable */ }
+    const q = new URLSearchParams(saved);
+    q.delete('theme');
+    if (focus) q.set('focus', focus); else q.delete('focus');
+    return link('sessions.html', Object.fromEntries(q));
   };
 
   function topbar(crumbs) {
     return `<header class="lx-topbar">
-      <a class="lx-brand" href="${link('sessions.html')}">${ICON.lens}lens</a>
-      <nav class="lx-crumbs">${crumbs}</nav>
+      <a class="lx-brand" href="${esc(listHref())}" data-role="home">${ICON.lens}lens</a>
+      <nav class="lx-crumbs" aria-label="Breadcrumb">${crumbs}</nav>
       <div class="lx-topbar-end">
-        <span data-role="status"></span>
+        <span data-role="status" role="status" aria-live="polite"></span>
         <button class="lx-btn" type="button" data-action="refresh">${ICON.refresh}Refresh</button>
-        <button class="lx-btn lx-icon" type="button" data-action="theme" aria-label="Toggle theme">${ICON.theme}</button>
+        <button class="lx-btn lx-icon" type="button" data-action="theme" aria-label="Switch to the ${currentTheme() === 'dark' ? 'light' : 'dark'} theme">${ICON.theme}</button>
       </div>
     </header>`;
   }
-  function bindTopbar(root, refresh) {
-    root.querySelector('[data-action="theme"]').addEventListener('click', () => {
-      document.documentElement.dataset.theme = currentTheme() === 'dark' ? 'light' : 'dark';
+  function bindTopbar(root, refresh, onTheme) {
+    const toggle = root.querySelector('[data-action="theme"]');
+    toggle.addEventListener('click', () => {
+      const theme = currentTheme() === 'dark' ? 'light' : 'dark';
+      document.documentElement.dataset.theme = theme;
+      try { sessionStorage.setItem(THEME_KEY, theme); } catch { /* storage unavailable */ }
+      saveParams({ theme });
+      toggle.setAttribute('aria-label', `Switch to the ${theme === 'dark' ? 'light' : 'dark'} theme`);
+      root.querySelectorAll('a[href*=".html"]').forEach((a) => {
+        const url = new URL(a.getAttribute('href'), location.href);
+        url.searchParams.set('theme', theme);
+        a.setAttribute('href', `${url.pathname.split('/').pop()}${url.search}${url.hash}`);
+      });
+      onTheme?.();
     });
     root.querySelector('[data-action="refresh"]').addEventListener('click', refresh);
   }
   function status(root, text, ok = true) {
-    root.querySelector('[data-role="status"]').innerHTML = text ? `<span class="lx-dot"${ok ? '' : ' style="background:var(--colors-status-critical)"'}></span> ${esc(text)}` : '';
+    root.querySelector('[data-role="status"]').innerHTML = text ? `<span class="lx-dot${ok ? '' : ' lx-dot-bad'}" aria-hidden="true"></span> ${esc(text)}` : '';
   }
   const loading = (what) => `<div class="lx-card"><div class="lx-empty"><strong>Loading ${esc(what)}…</strong>Lens reads the local journals. A first import can take a minute.</div></div>`;
-  const failure = (error) => `<div class="lx-card"><div class="lx-empty"><strong>Lens could not load this view</strong>${esc(error.message || error)}</div></div>`;
+  const ERROR_TEXT = {
+    'session-unavailable': ['Session unavailable', 'Lens has no session with this ID. Return to Sessions and open it from the list.'],
+    'journal-unavailable': ['Journal unavailable', 'The session journal moved or cannot be read. Refresh Sessions to find its current location.'],
+    'session-ambiguous': ['Ambiguous session ID', 'More than one session starts with this ID. Open the session from the list.'],
+    'session-id-required': ['No session selected', 'Open a session from the list.'],
+    offline: ['Lens is not reachable', 'Start lens watch again, then use Refresh.'],
+  };
+  const failure = (error, back = true) => {
+    const [title, text] = ERROR_TEXT[error?.code] || ['Lens could not load this view', error?.message || String(error)];
+    return `<div class="lx-card"><div class="lx-empty"><strong>${esc(title)}</strong>${esc(text)}${back ? `<div class="lx-empty-actions"><a class="lx-btn" href="${esc(listHref())}">Back to Sessions</a></div>` : ''}</div></div>`;
+  };
 
   let tip;
   function tooltip(html, event) {
@@ -135,41 +215,70 @@
   }
   const ttRow = (label, value) => `<div class="lx-tt-row"><span class="lx-tt-muted">${esc(label)}</span><span>${value}</span></div>`;
 
-  const swatch = (cat) => (CATS[cat].fill === 'hatch'
-    ? '<svg class="lx-swatch" viewBox="0 0 10 10"><rect width="10" height="10" style="fill:var(--colors-structure1)"/><path d="M-2 8l10-10M2 12 12 2" style="stroke:var(--colors-hatch);stroke-width:2"/></svg>'
-    : `<span class="lx-swatch" style="background:${CATS[cat].fill}"></span>`);
+  const hatchSwatch = '<svg class="lx-swatch" viewBox="0 0 10 10" aria-hidden="true"><rect width="10" height="10" style="fill:var(--colors-structure1)"/><path d="M-2 8l10-10M2 12 12 2" style="stroke:var(--colors-hatch);stroke-width:2"/></svg>';
   const hatchDefs = (id) => `<defs><pattern id="${id}" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" style="fill:var(--colors-structure1)"/><line x1="0" y1="0" x2="0" y2="6" style="stroke:var(--colors-hatch);stroke-width:2"/></pattern></defs>`;
-  const catFill = (cat, hatchId) => (CATS[cat].fill === 'hatch' ? `url(#${hatchId})` : CATS[cat].fill);
-  const clientBadge = (c) => (CLIENTS[c] ? `<span class="lx-badge"><span class="lx-swatch" style="background:${CLIENTS[c].fill}"></span>${CLIENTS[c].label}</span>` : esc(c));
-  const overFlag = (v) => (v >= THRESHOLD ? `<span class="lx-flag" title="At or over the 150k inspection threshold">${ICON.warn}</span>` : '');
-
-  function kpi(label, value, note) {
-    return `<div class="lx-kpi"><div class="lx-kpi-label">${label}</div><div class="lx-kpi-value">${value}</div><div class="lx-kpi-note">${note}</div></div>`;
-  }
+  const clientBadge = (c) => (CLIENTS[c] ? `<span class="lx-badge"><span class="lx-swatch" style="background:${CLIENTS[c].fill}" aria-hidden="true"></span>${CLIENTS[c].label}</span>` : esc(c));
+  const recordingBadge = (value) => `<span class="lx-badge lx-rec-${esc(value || 'unavailable')}">${esc(RECORDING[value] || RECORDING.unavailable)}</span>`;
 
   // ---------------------------------------------------------------- sessions page
+  // A calm queue: filters, a one-line period summary and the table. Filter,
+  // sort, automation and the returning row are kept in the URL and in this
+  // tab's session storage for the breadcrumb.
   function sessionsPage(root) {
     applyTheme();
-    const PERIODS = { '24h': 1, '7d': 7, '30d': 30, all: Infinity };
+    const PERIODS = { '24h': '24h', '7d': '7d', '30d': '30d', all: 'All' };
+    const CLIENT_KEYS = ['all', 'claude', 'codex'];
+    const SORTS = ['name', 'last', 'peak', 'requests', 'compactions'];
+    const pick = (value, allowed, fallback) => (allowed.includes(value) ? value : fallback);
     const state = {
-      query: '', period: PERIODS[params.get('period')] ? params.get('period') : '7d', client: 'all',
-      sort: { key: 'last', dir: -1 }, shown: PAGE, data: null,
+      query: params.get('q') || '',
+      period: pick(params.get('period'), Object.keys(PERIODS), '7d'),
+      client: pick(params.get('client'), CLIENT_KEYS, 'all'),
+      sort: { key: pick(params.get('sort'), SORTS, 'last'), dir: params.get('dir') === 'asc' ? 1 : -1 },
+      automated: params.get('automated') === 'all',
+      focus: params.get('focus'),
+      shown: PAGE, data: null,
     };
+    let scrollY = Number(params.get('y')) || 0;
     root.innerHTML = `${topbar('<span class="lx-current">Sessions</span>')}
-      <main class="lx-page">
-        <div class="lx-header"><div><h1>Sessions</h1><p>Local Claude Code and Codex journals. Input counts come from provider usage samples; <span class="lx-mono">~</span> marks local estimates of visible text.</p></div></div>
-        <div class="lx-filters">
-          <label class="lx-search">${ICON.search}<input type="search" placeholder="Search name, project or ID" data-role="query"></label>
-          <span class="lx-filter-label">Period</span>
-          <div class="lx-seg" data-role="period">${Object.keys(PERIODS).map((p) => `<button type="button" data-value="${p}">${p === 'all' ? 'All' : p}</button>`).join('')}</div>
-          <span class="lx-filter-label">Client</span>
-          <div class="lx-seg" data-role="client"><button type="button" data-value="all">All</button><button type="button" data-value="claude">Claude Code</button><button type="button" data-value="codex">Codex</button></div>
+      <main class="lx-page lx-list-page">
+        <div class="lx-list-head"><h1>Sessions</h1><p class="lx-summary" data-role="summary" aria-live="polite"></p></div>
+        <div class="lx-filters" role="search">
+          <label class="lx-search">${ICON.search}<span class="lx-sr">Search</span><input type="search" placeholder="Search name, project or ID" data-role="query" value="${esc(state.query)}" aria-keyshortcuts="/"></label>
+          <span class="lx-filter-label" id="period-label">Period</span>
+          <div class="lx-seg" data-role="period" role="group" aria-labelledby="period-label">${Object.entries(PERIODS).map(([p, l]) => `<button type="button" data-value="${p}">${l}</button>`).join('')}</div>
+          <span class="lx-filter-label" id="client-label">Client</span>
+          <div class="lx-seg" data-role="client" role="group" aria-labelledby="client-label"><button type="button" data-value="all">All</button><button type="button" data-value="claude">Claude Code</button><button type="button" data-value="codex">Codex</button></div>
+          <span class="lx-spacer"></span>
+          <span class="lx-automation" data-role="automation"></span>
         </div>
         <div data-role="body">${loading('sessions')}</div>
       </main>`;
     const body = root.querySelector('[data-role="body"]');
-    const open = (id) => { location.href = link('session.html', { id }); };
     let loadId = 0;
+
+    const persist = () => {
+      const values = {
+        q: state.query.trim() || null, period: state.period === '7d' ? null : state.period,
+        client: state.client === 'all' ? null : state.client,
+        sort: state.sort.key === 'last' ? null : state.sort.key,
+        dir: state.sort.dir === (state.sort.key === 'name' ? 1 : -1) ? null : (state.sort.dir > 0 ? 'asc' : 'desc'),
+        automated: state.automated ? 'all' : null,
+      };
+      saveParams({ ...values, focus: null, y: null });
+      const q = new URLSearchParams();
+      for (const [k, v] of Object.entries(values)) if (v != null) q.set(k, v);
+      try { sessionStorage.setItem(LIST_KEY, `${q}`); } catch { /* storage unavailable */ }
+    };
+    // Remember the opened row and scroll position for the return trip.
+    const remember = (id) => {
+      try {
+        const q = new URLSearchParams(sessionStorage.getItem(LIST_KEY) || '');
+        q.set('y', String(Math.round(window.scrollY)));
+        sessionStorage.setItem(LIST_KEY, `${q}`);
+      } catch { /* storage unavailable */ }
+      saveParams({ focus: id, y: String(Math.round(window.scrollY)) });
+    };
 
     async function load() {
       const id = ++loadId;
@@ -181,163 +290,129 @@
         const data = await source.sessions({ period: state.period, client: state.client, state: params.get('state') });
         if (id !== loadId) return;
         state.data = data;
-        NOW = state.data.now || Date.now();
+        NOW = data.now || Date.now();
         status(root, data.unreadable ? `Partial index · ${clock(NOW)}` : `Index current · ${clock(NOW)}`, !data.unreadable);
         state.shown = PAGE;
         render();
+        restore();
       } catch (error) {
         if (id !== loadId) return;
         status(root, state.data ? 'Refresh failed · showing earlier results' : 'Load failed', false);
-        if (!state.data) body.innerHTML = failure(error);
+        if (!state.data) body.innerHTML = failure(error, false);
       }
     }
     bindTopbar(root, load);
 
     const sortValue = {
-      last: (s) => s.last ?? 0, created: (s) => s.created ?? 0, requests: (s) => s.requests,
-      peak: (s) => s.peak ?? 0, compactions: (s) => s.compactions, span: (s) => s.span ?? -1,
-      cache: (s) => s.cacheShare ?? -1, name: (s) => s.name.toLowerCase(),
+      last: (s) => s.last, requests: (s) => s.requests, peak: (s) => s.peak,
+      compactions: (s) => s.compactions, name: (s) => s.name.toLowerCase(),
     };
 
     function render() {
       const q = state.query.trim().toLowerCase();
-      const list = state.data.sessions.filter((s) => !q || `${s.name} ${s.project} ${s.id}`.toLowerCase().includes(q));
-      const peaks = list.map((s) => s.peak ?? 0).sort((a, b) => a - b);
-      const median = peaks.length ? peaks[Math.floor(peaks.length / 2)] : 0;
-      const over = list.filter((s) => (s.peak ?? 0) >= THRESHOLD).length;
-      const eligibleInput = sum(list, (s) => s.periodUsage.cacheEligibleInput);
-      const cache = eligibleInput ? sum(list, (s) => s.periodUsage.cached) / eligibleInput : null;
-      const maxPeak = Math.max(THRESHOLD * 1.25, ...peaks);
-      body.innerHTML = `<section class="lx-kpis">
-          ${kpi('Sessions', list.length, `${list.filter((s) => s.client === 'claude').length} Claude Code · ${list.filter((s) => s.client === 'codex').length} Codex`)}
-          ${kpi('Requests', sum(list, (s) => s.periodUsage.requests).toLocaleString('en-US'), 'recorded in selected period')}
-          ${kpi('Median peak', list.length ? tok(median) : '—', 'peak input per session')}
-          ${kpi('Over 150k', over, over ? `<span class="lx-flag">${ICON.warn} worth inspecting</span>` : 'none in this view')}
-          ${kpi('Cache share', pct(cache), 'cache reads of eligible input in period')}
-          ${kpi('Input processed', list.length ? tok(sum(list, (s) => s.periodUsage.input)) : '—', 'recorded input in selected period')}
-        </section>
-        <section class="lx-grid" style="margin-top:var(--spacing-4)">
-          <div class="lx-card lx-span-8"><div class="lx-card-head"><h2>Peak input by session</h2><span class="lx-sub">Each point is a session at its last request</span>
-            <div class="lx-card-head-end lx-legend"><span><span class="lx-swatch" style="background:${CLIENTS.claude.fill}"></span>Claude Code</span><span><span class="lx-swatch" style="background:${CLIENTS.codex.fill}"></span>Codex</span><span><span class="lx-swatch-line"></span>150k inspection threshold</span></div></div>
-            <div data-role="scatter"></div></div>
-          <div class="lx-card lx-span-4"><div class="lx-card-head"><h2>Projects</h2><span class="lx-sub">Most sessions in this view</span></div><div data-role="projects"></div></div>
-          <div class="lx-card lx-span-12" style="padding:0;overflow-x:auto"><table class="lx-table" data-role="table"></table><div data-role="more"></div></div>
-        </section>`;
-      scatter(body.querySelector('[data-role="scatter"]'), list, PERIODS[state.period], open);
-      projects(body.querySelector('[data-role="projects"]'), list, (project) => {
-        state.query = project; root.querySelector('[data-role="query"]').value = project; render();
+      const matching = state.data.sessions.filter((s) => !q || `${s.name} ${s.project} ${s.id}`.toLowerCase().includes(q));
+      const automated = matching.filter((s) => s.automation).length;
+      const list = state.automated ? matching : matching.filter((s) => !s.automation);
+      const requests = sum(list, (s) => s.periodUsage.requests);
+      const eligible = sum(list, (s) => s.periodUsage.cacheEligibleInput);
+      const cache = eligible ? sum(list, (s) => s.periodUsage.cached) / eligible : null;
+      root.querySelector('[data-role="summary"]').innerHTML = `<b>${count(list.length)}</b> session${list.length === 1 ? '' : 's'}
+        · <b>${count(requests)}</b> requests in period${cache == null ? '' : ` · <b>${pct(cache)}</b> cache reads of cache-eligible input`}`;
+      const auto = root.querySelector('[data-role="automation"]');
+      auto.innerHTML = automated
+        ? `<span class="lx-secondary">${count(automated)} automated review${automated === 1 ? '' : 's'} ${state.automated ? 'shown' : 'hidden'}</span>
+          <button class="lx-btn" type="button" aria-pressed="${state.automated}" data-action="automation">${state.automated ? 'Hide automated' : 'Show all'}</button>`
+        : '';
+      auto.querySelector('button')?.addEventListener('click', () => {
+        state.automated = !state.automated; persist(); render();
+        root.querySelector('[data-action="automation"]')?.focus();
       });
 
+      const { key, dir } = state.sort;
       const sorted = [...list].sort((a, b) => {
-        const va = sortValue[state.sort.key](a);
-        const vb = sortValue[state.sort.key](b);
-        return (va < vb ? -1 : va > vb ? 1 : 0) * state.sort.dir;
+        const va = sortValue[key](a);
+        const vb = sortValue[key](b);
+        if (va == null || vb == null) return Number(va == null) - Number(vb == null);
+        return (va < vb ? -1 : va > vb ? 1 : 0) * dir;
       });
-      const th = (key, label, right) => {
-        const active = state.sort.key === key;
-        return `<th class="lx-sortable${right ? ' lx-right' : ''}" data-sort="${key}"${active ? ` aria-sort="${state.sort.dir < 0 ? 'descending' : 'ascending'}"` : ''}>${label}${active ? (state.sort.dir < 0 ? ' ↓' : ' ↑') : ''}</th>`;
+      if (state.focus) {
+        const at = sorted.findIndex((s) => s.id === state.focus);
+        if (at >= state.shown) state.shown = Math.ceil((at + 1) / PAGE) * PAGE;
+      }
+      const th = (k, label, cls = '') => {
+        const active = key === k;
+        return `<th scope="col" class="${cls}"${active ? ` aria-sort="${dir < 0 ? 'descending' : 'ascending'}"` : ''}><button type="button" class="lx-sort" data-sort="${k}">${label}<span aria-hidden="true">${active ? (dir < 0 ? ' ↓' : ' ↑') : ''}</span></button></th>`;
       };
-      const table = body.querySelector('[data-role="table"]');
       const rows = sorted.slice(0, state.shown);
       const emptyText = state.data.roots === 0
         ? 'Lens found no Claude Code or Codex journal directory.'
-        : state.query ? 'No session matches the search in this period.' : 'Lens has not indexed a session in this period. Widen the period or start one with <span class="lx-mono">lens -- claude</span>.';
-      table.innerHTML = `<thead><tr>${th('name', 'Session')}<th>Client</th><th>Model</th>${th('last', 'Last request')}${th('created', 'Created')}${th('requests', 'Requests', true)}${th('peak', 'Peak input', true)}<th>Growth</th>${th('cache', 'Cache', true)}${th('compactions', 'Compactions', true)}${th('span', 'Active span', true)}</tr></thead>
-        <tbody>${rows.length ? rows.map((s) => `<tr data-id="${esc(s.id)}">
-            <td><div class="lx-name">${esc(s.name)}</div><div class="lx-path" title="${esc(s.project)}">${esc(s.short)} · ${esc(shortPath(s.project))}</div></td>
-            <td>${clientBadge(s.client)}</td>
-            <td class="lx-mono lx-secondary" style="font-size:var(--text-xs)">${esc(s.model || '—')}</td>
-            <td class="lx-num">${ago(s.last)}</td>
-            <td class="lx-num lx-secondary">${stamp(s.created)}</td>
-            <td class="lx-num lx-right">${s.requests.toLocaleString('en-US')}</td>
-            <td class="lx-right"><div class="lx-peak">${overFlag(s.peak ?? 0)}<span class="lx-num">${tok(s.peak)}</span><span class="lx-peakbar"><span style="width:${((s.peak ?? 0) / maxPeak) * 100}%"></span><i style="left:${(THRESHOLD / maxPeak) * 100}%"></i></span></div></td>
-            <td>${sparkline(s)}</td>
-            <td class="lx-num lx-right">${pct(s.cacheShare)}</td>
-            <td class="lx-num lx-right">${s.compactions || '<span class="lx-muted">0</span>'}</td>
-            <td class="lx-num lx-right">${duration(s.span)}</td></tr>`).join('')
-          : `<tr><td colspan="11"><div class="lx-empty"><strong>No sessions</strong>${emptyText}</div></td></tr>`}</tbody>`;
+        : matching.length && !list.length ? `All ${count(matching.length)} matching sessions are automated reviews. Use Show all to include them.`
+          : state.query ? 'No session matches the search in this period.'
+            : 'Lens has not indexed a session in this period. Widen the period or start one with <span class="lx-mono">lens -- claude</span>.';
+      body.innerHTML = `<div class="lx-card lx-table-card">
+          <table class="lx-table lx-queue" aria-label="Sessions" aria-describedby="lifetime-note">
+            <thead><tr>${th('name', 'Session')}<th scope="col">Client · model</th>${th('last', 'Last request')}${th('peak', 'Peak input', 'lx-right')}${th('requests', 'Requests', 'lx-right')}${th('compactions', 'Compactions', 'lx-right')}<th scope="col">Recording</th></tr></thead>
+            <tbody>${rows.length ? rows.map((s) => `<tr data-id="${esc(s.id)}">
+              <td class="lx-queue-name"><a class="lx-row-link" href="${esc(link('session.html', { id: s.id }))}" data-id="${esc(s.id)}">${esc(s.name)}</a>
+                <span class="lx-row-meta">${esc(shortPath(s.project))} · <span class="lx-mono">${esc(s.short)}</span>${s.automation ? ' · <span class="lx-tag">Automated review</span>' : ''}</span></td>
+              <td>${clientBadge(s.client)}<span class="lx-row-meta lx-mono">${esc(s.model || 'Model unavailable')}</span></td>
+              <td class="lx-num" title="${esc(stamp(s.last))}">${ago(s.last)}<span class="lx-row-meta">${esc(stamp(s.last))}</span></td>
+              <td class="lx-num lx-right">${count(s.peak)}${s.peakRequest ? `<span class="lx-row-meta">at #${s.peakRequest}</span>` : ''}</td>
+              <td class="lx-num lx-right">${count(s.requests)}</td>
+              <td class="lx-num lx-right">${s.compactions ? count(s.compactions) : '<span class="lx-muted">0</span>'}</td>
+              <td>${recordingBadge(s.recordingStatus)}</td></tr>`).join('')
+              : `<tr><td colspan="7"><div class="lx-empty"><strong>No sessions</strong>${emptyText}</div></td></tr>`}</tbody>
+          </table>
+          <div data-role="more"></div>
+        </div>
+        <p class="lx-footnote" id="lifetime-note">Peak input, requests and compactions describe each whole session. The period selects sessions active in it; the summary counts only requests timestamped inside the period. Input counts come from provider usage samples.</p>`;
       const more = body.querySelector('[data-role="more"]');
       more.innerHTML = sorted.length > state.shown
-        ? `<div class="lx-empty" style="padding:var(--spacing-3)"><button class="lx-btn" type="button">Show ${Math.min(PAGE, sorted.length - state.shown)} more of ${sorted.length - state.shown}</button></div>` : '';
+        ? `<div class="lx-more"><button class="lx-btn" type="button">Show ${Math.min(PAGE, sorted.length - state.shown)} more of ${sorted.length - state.shown}</button></div>` : '';
       more.querySelector('button')?.addEventListener('click', () => { state.shown += PAGE; render(); });
-      table.querySelectorAll('[data-sort]').forEach((h) => h.addEventListener('click', () => {
-        const key = h.dataset.sort;
-        state.sort = { key, dir: state.sort.key === key ? -state.sort.dir : (key === 'name' ? 1 : -1) };
-        render();
+      body.querySelectorAll('[data-sort]').forEach((h) => h.addEventListener('click', () => {
+        const k = h.dataset.sort;
+        state.sort = { key: k, dir: state.sort.key === k ? -state.sort.dir : (k === 'name' ? 1 : -1) };
+        persist(); render();
+        body.querySelector(`[data-sort="${k}"]`)?.focus();
       }));
-      table.querySelectorAll('tbody tr[data-id]').forEach((tr) => tr.addEventListener('click', () => open(tr.dataset.id)));
+      // The whole row is a target; the name link carries keyboard focus and
+      // middle-click.
+      body.querySelectorAll('tbody tr[data-id]').forEach((tr) => tr.addEventListener('click', (e) => {
+        if (e.target.closest('a')) return;
+        if (getSelection()?.toString()) return;
+        remember(tr.dataset.id);
+        location.href = tr.querySelector('a').href;
+      }));
+      body.querySelectorAll('a.lx-row-link').forEach((a) => a.addEventListener('click', () => remember(a.dataset.id)));
     }
 
-    root.querySelector('[data-role="query"]').addEventListener('input', (e) => { state.query = e.target.value; if (state.data) render(); });
-    root.querySelectorAll('[data-role="period"] button').forEach((b) => b.addEventListener('click', () => { state.period = b.dataset.value; load(); }));
-    root.querySelectorAll('[data-role="client"] button').forEach((b) => b.addEventListener('click', () => { state.client = b.dataset.value; load(); }));
-    window.addEventListener('resize', () => state.data && render());
-    load();
-  }
-
-  function sparkline(s) {
-    const w = 96; const h = 24;
-    const g = s.growth.length ? s.growth : [0];
-    const max = Math.max(1, ...g);
-    const n = Math.max(1, g.length - 1);
-    const pts = g.map((v, i) => [((i / n) * (w - 4) + 2), (h - 2 - (v / max) * (h - 6))]);
-    const pi = g.indexOf(Math.max(...g));
-    return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" aria-hidden="true"><polyline points="${pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ')}" style="fill:none;stroke:var(--colors-ink-muted);stroke-width:1.5;stroke-linejoin:round"/><circle cx="${pts[pi][0].toFixed(1)}" cy="${pts[pi][1].toFixed(1)}" r="2.5" style="fill:var(--colors-series1)"/></svg>`;
-  }
-
-  function projects(host, list, onPick) {
-    const by = new Map();
-    for (const s of list) {
-      const p = by.get(s.project) || { project: s.project, sessions: 0, peak: 0 };
-      p.sessions += 1; p.peak = Math.max(p.peak, s.peak ?? 0); by.set(s.project, p);
+    // Return to the row that was opened, at the saved scroll position.
+    function restore() {
+      if (!state.focus) return;
+      const target = body.querySelector(`a.lx-row-link[data-id="${CSS.escape(state.focus)}"]`);
+      if (scrollY) window.scrollTo(0, scrollY);
+      if (target) {
+        target.focus({ preventScroll: !!scrollY });
+        if (!scrollY) target.scrollIntoView({ block: 'center' });
+        target.closest('tr').classList.add('lx-hot');
+      }
+      state.focus = null;
+      scrollY = 0;
+      saveParams({ focus: null, y: null });
     }
-    const rows = [...by.values()].sort((a, b) => b.sessions - a.sessions || b.peak - a.peak).slice(0, 9);
-    const max = rows[0]?.sessions || 1;
-    host.innerHTML = rows.length ? `<table class="lx-table">${rows.map((p) => `<tr data-project="${esc(p.project)}" title="${esc(p.project)}">
-        <td style="padding-left:0"><div class="lx-name" style="max-width:190px">${esc(p.project.split('/').pop() || p.project)}</div></td>
-        <td style="width:40%"><span class="lx-peakbar" style="width:100%;display:block"><span style="width:${(p.sessions / max) * 100}%"></span></span></td>
-        <td class="lx-num lx-right">${p.sessions}</td>
-        <td class="lx-num lx-right lx-muted" title="Largest peak">${tok(p.peak)}</td></tr>`).join('')}</table>`
-      : '<div class="lx-empty">No projects in this view</div>';
-    host.querySelectorAll('tr[data-project]').forEach((tr) => tr.addEventListener('click', () => onPick(tr.dataset.project)));
-  }
 
-  function scatter(host, list, days, open) {
-    const W = host.clientWidth || 880;
-    const H = 260;
-    const m = { l: 52, r: 16, t: 12, b: 28 };
-    const lasts = list.map((s) => s.last).filter((t) => t != null);
-    const DAYMS = 1440 * MIN;
-    const span = Number.isFinite(days) ? days * DAYMS : Math.max(DAYMS, NOW - Math.min(NOW - DAYMS, ...lasts)) * 1.02;
-    const x0 = NOW - span;
-    const yMax = niceCeil(Math.max(200000, ...list.map((s) => s.peak ?? 0)));
-    const x = (t) => m.l + ((t - x0) / span) * (W - m.l - m.r);
-    const y = (v) => m.t + (1 - v / yMax) * (H - m.t - m.b);
-    const grid = [0, 0.25, 0.5, 0.75, 1].map((f) => f * yMax).map((v) => `<line class="lx-grid-line" x1="${m.l}" x2="${W - m.r}" y1="${y(v)}" y2="${y(v)}"/><text x="${m.l - 8}" y="${y(v) + 4}" text-anchor="end">${tok(v)}</text>`).join('');
-    const ticks = [];
-    const dayStep = span <= DAYMS ? 0 : Math.max(1, Math.round(span / DAYMS / 7));
-    if (dayStep) for (let t = NOW; t >= x0; t -= dayStep * DAYMS) ticks.push(t);
-    else for (let t = NOW; t >= x0; t -= 4 * 60 * MIN) ticks.push(t);
-    const xl = ticks.map((t) => `<text x="${x(t)}" y="${H - 8}" text-anchor="middle">${dayStep ? (t === NOW ? 'now' : `${MONTHS[new Date(t).getMonth()]} ${new Date(t).getDate()}`) : clock(t)}</text>`).join('');
-    const r = list.length > 150 ? 4 : 6;
-    const pts = list.filter((s) => s.last != null).map((s) => `<circle class="lx-point" data-id="${esc(s.id)}" cx="${x(s.last).toFixed(1)}" cy="${y(s.peak ?? 0).toFixed(1)}" r="${r}" style="fill:${(CLIENTS[s.client] || CLIENTS.claude).fill}"/>`).join('');
-    host.innerHTML = `<svg class="lx-chart" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Peak input by session">
-      ${grid}<line class="lx-axis-line" x1="${m.l}" x2="${W - m.r}" y1="${y(0)}" y2="${y(0)}"/>
-      <line class="lx-threshold" x1="${m.l}" x2="${W - m.r}" y1="${y(THRESHOLD)}" y2="${y(THRESHOLD)}"/>
-      ${xl}${pts}
-      ${list.length ? '' : `<text x="${W / 2}" y="${H / 2}" text-anchor="middle">No sessions in this view</text>`}
-    </svg>`;
-    const byId = new Map(list.map((s) => [s.id, s]));
-    const page = host.closest('.lx-page');
-    host.querySelectorAll('.lx-point').forEach((el) => {
-      const s = byId.get(el.dataset.id);
-      el.addEventListener('mousemove', (ev) => {
-        tooltip(`<b>${esc(s.name)}</b><div class="lx-tt-muted">${CLIENTS[s.client]?.label || s.client} · ${esc(s.model || '—')}</div>${ttRow('peak input', `${tok(s.peak)}${s.peakRequest ? ` · #${s.peakRequest}` : ''}`)}${ttRow('requests', s.requests)}${ttRow('last request', ago(s.last))}<div class="lx-tt-muted" style="margin-top:4px">Click to open</div>`, ev);
-        page.querySelector(`tr[data-id="${CSS.escape(s.id)}"]`)?.classList.add('lx-hot');
-      });
-      el.addEventListener('mouseleave', () => { tooltip(null); page.querySelectorAll('tr.lx-hot').forEach((tr) => tr.classList.remove('lx-hot')); });
-      el.addEventListener('click', () => open(s.id));
+    root.querySelector('[data-role="query"]').addEventListener('input', (e) => { state.query = e.target.value; persist(); if (state.data) render(); });
+    root.querySelectorAll('[data-role="period"] button').forEach((b) => b.addEventListener('click', () => { state.period = b.dataset.value; persist(); load(); }));
+    root.querySelectorAll('[data-role="client"] button').forEach((b) => b.addEventListener('click', () => { state.client = b.dataset.value; persist(); load(); }));
+    document.addEventListener('keydown', (e) => {
+      if (e.key === '/' && !e.target.closest?.('input, select, textarea')) {
+        e.preventDefault();
+        root.querySelector('[data-role="query"]').focus();
+      }
     });
+    persist();
+    load();
   }
 
   // ---------------------------------------------------------------- session page
@@ -357,9 +432,9 @@
     free: { label: 'Free space', fill: 'free', note: 'Window minus reported input; reserves are not split out' },
   };
   const CTX_ORDER = ['startup', 'system', 'result', 'prompt', 'attachment', 'call', 'thinking', 'assistant', 'summary'];
-  const ctxSwatch = (cat) => (CTX[cat].fill === 'hatch' ? swatch('unattr')
-    : CTX[cat].fill === 'free' ? '<span class="lx-swatch lx-cell-free"></span>'
-      : `<span class="lx-swatch" style="background:${CTX[cat].fill}"></span>`);
+  const ctxSwatch = (cat) => (CTX[cat].fill === 'hatch' ? hatchSwatch
+    : CTX[cat].fill === 'free' ? '<span class="lx-swatch lx-cell-free" aria-hidden="true"></span>'
+      : `<span class="lx-swatch" style="background:${CTX[cat].fill}" aria-hidden="true"></span>`);
 
   function hydrateV2(d) {
     const turnPrompt = (t) => (t > 0 && d.turns[t - 1] ? d.turns[t - 1].prompt : 'Before the first recorded prompt');
@@ -394,133 +469,468 @@
       followupsAt.get(f.n).push(f);
     }
     for (const it of iterations) it.followups = sum(it.requests, (q) => (followupsAt.get(q.n) || []).length);
-    return { ...d, requests: reqs, peak, iterations, shapes: d.shapes || [], followups, followupsAt };
+    const byKey = new Map(reqs.map((q) => [q.key, q]));
+    return {
+      ...d, requests: reqs, peak, iterations, shapes: d.shapes || [], followups, followupsAt, byKey,
+      pendingFollowups: d.pendingFollowups || [], gaps: d.gaps || {}, startup: d.startup || { groups: [] },
+    };
   }
 
-  function sessionPageV2(root) {
+  // Session: one browser tab with Context and Timing views. The selected
+  // request travels as its stable key (`request`), the view as `view`.
+  function sessionPage(root) {
     applyTheme();
-    const id = params.get('id') || '';
-    root.innerHTML = `${topbar(`<a href="${link('sessions.html')}">Sessions</a><span>/</span><span class="lx-current" data-role="crumb">${esc(id)}</span>`)}
-      <main class="lx-page" data-role="body">${loading('the session')}</main>`;
+    // Board frames name their synthetic session and view on the root; the
+    // served page always takes them from the URL.
+    const id = params.get('id') || (fixture && root.dataset.boardSession) || '';
+    const view = params.get('view') || (fixture && root.dataset.boardView);
+    const state = {
+      s: null, key: null, view: view === 'timing' ? 'timing' : 'context',
+      mode: 'input', open: new Set(), openReq: new Set(), expanded: new Set(['result']),
+      ctx: new Map(), timing: null, timingFilter: 'all', notice: null, staleRetry: false,
+    };
+    root.innerHTML = `${topbar(`<a href="${esc(listHref(id))}" data-role="back">Sessions</a><span aria-hidden="true">/</span><span class="lx-current" data-role="crumb">${esc(id || 'Session')}</span>`)}
+      <main class="lx-page lx-session-page" data-role="body">${loading('the session')}</main>`;
     const body = root.querySelector('[data-role="body"]');
-    let state = null;
     let loadId = 0;
+    let timingId = 0;
+
+    const current = () => state.s?.byKey.get(state.key) || null;
+    const requestHref = (key) => link('session.html', { id: state.s.id, request: key });
+    const viewHref = (view) => link('session.html', { id: state.s?.id || id, request: state.key, view: view === 'timing' ? 'timing' : null });
+    const reqLink = (key, n) => `<a href="${esc(requestHref(key))}" data-key="${esc(key)}">#${n}</a>`;
+    const defaultKey = (s) => (s.largestRise && s.byKey.has(s.largestRise.key) ? s.largestRise.key : s.peak.key);
 
     async function load() {
-      const idAtStart = ++loadId;
+      const token = ++loadId;
+      if (!id) { status(root, ''); body.innerHTML = failure({ code: 'session-id-required' }); return; }
       status(root, 'Reading the journal…');
       try {
         const raw = await source.session(id);
-        if (idAtStart !== loadId) return;
-        const s = hydrateV2(raw);
-        NOW = s.now || Date.now();
-        if (!s.peak) {
-          state = null;
-          status(root, 'No recorded usage', false);
-          body.innerHTML = failure('This journal has no recorded model requests yet.');
-          return;
-        }
-        const previous = state?.s.requests[state.req - 1];
-        const selected = previous && s.requests.find((q) => q.key === previous.key);
-        const req = selected?.n ?? s.peak.n;
-        const it = s.requests[req - 1].turn;
-        const sameRevision = state?.s.revision === s.revision;
-        const open = sameRevision ? state.open : new Set();
-        const openReq = sameRevision ? state.openReq : new Set();
-        state = { s, req, mode: state?.mode || 'input', open, openReq, expanded: state?.expanded || new Set(['result']), items: new Map() };
-        open.add(it);
-        openReq.add(req);
-        status(root, s.gaps?.unavailable ? 'Tool evidence unavailable' : `Journal read · ${clock(NOW)}`, !s.gaps?.unavailable);
-        document.title = `Lens · ${s.name}`;
-        render();
+        if (token !== loadId) return;
+        accept(raw);
       } catch (error) {
-        if (idAtStart !== loadId) return;
-        status(root, state ? 'Refresh failed · showing earlier results' : 'Load failed', false);
-        if (!state) body.innerHTML = failure(error);
+        if (token !== loadId) return;
+        if (state.s) {
+          status(root, 'Refresh failed · showing earlier results', false);
+          showNotice(`Refresh failed: ${error.message}. This view shows the last successful read; use Refresh to try again.`, 'error');
+        } else {
+          status(root, 'Load failed', false);
+          body.innerHTML = failure(error);
+        }
+        return;
       }
+      if (state.view === 'timing') loadTiming();
     }
     bindTopbar(root, load);
 
-    function render() {
-      const { s } = state;
+    function accept(raw) {
+      NOW = raw.now || Date.now();
+      const s = hydrateV2(raw);
+      const previous = state.s;
+      if (previous?.revision !== s.revision) state.ctx.clear();
+      state.s = s;
+      document.title = `Lens · ${s.name}`;
       root.querySelector('[data-role="crumb"]').textContent = s.name;
-      const cap = s.peak.window;
-      const stackable = s.membership === 'snapshot';
-      body.innerHTML = `<div class="lx-header"><div>
-          <h1>${esc(s.name)}</h1>
-          <div class="lx-meta">${clientBadge(s.client)}
-            <span class="lx-badge">${s.recordingStatus === 'unavailable' ? 'Recording unavailable' : s.recorded ? 'Recorded' : 'Journal only'}</span>
-            <span class="lx-mono">${esc(s.model || '—')}</span>
-            <span><span class="lx-label">Project</span><span class="lx-mono">${esc(s.project)}</span></span>
-            <span><span class="lx-label">ID</span><span class="lx-mono">${esc(s.short)}</span></span>
-            <span><span class="lx-label">Created</span>${stamp(s.created)}</span>
-          </div></div>
-          <div class="lx-header-end"><button class="lx-btn" type="button" data-action="copy">${ICON.copy}Copy ID</button></div>
-        </div>
-        <section class="lx-kpis" style="grid-template-columns:repeat(5,1fr)">
-          ${kpi('Peak input', tok(s.peak.input), `request #${s.peak.n}${s.peak.window ? ` · ${pct(s.peak.input / s.peak.window)} of window` : ''}`)}
-          ${kpi('Iterations', s.iterations.length, `${s.requests.length} requests`)}
-          ${kpi('Compactions', s.observedCompactions, s.compactions.length ? `compared after #${s.compactions.join(', #')}` : s.observedCompactions ? 'no comparable pairs' : 'none observed')}
-          ${kpi('Window', cap ? tok(cap) : '—', cap ? (s.peak.windowSource === 'journal' ? 'recorded in the journal' : 'reference from a startup baseline') : 'not recorded')}
-          ${kpi('Journal span', duration(s.span), s.recorded ? 'timing recorded by Lens' : 'first to last activity')}
-        </section>
-        <div class="lx-card"><div class="lx-card-head"><h2>Context by request</h2><span class="lx-sub">Shaded bands are iterations: one user message and everything until the next</span>
-          <div class="lx-card-head-end"><div class="lx-legend" data-role="chart-legend"></div>
-          <div class="lx-seg" data-role="mode"><button type="button" data-value="input">Input</button><button type="button" data-value="stack"${stackable ? '' : ' disabled title="This journal does not record which items each request contained"'}>Composition</button></div></div></div>
-          <div data-role="chart"></div></div>
-        <section class="lx-grid">
-          <div class="lx-card lx-span-7"><div class="lx-card-head"><h2>Iterations</h2><span class="lx-sub">Newest first, with the tools each request called in order</span>
-            <div class="lx-card-head-end"><button class="lx-btn" type="button" data-action="expand">Expand all</button><button class="lx-btn" type="button" data-action="collapse">Collapse</button></div></div>
-            <div class="lx-tree" data-role="tree"></div></div>
-          <div class="lx-card lx-span-5" data-role="panel"></div>
-        </section>`;
-      body.querySelector('[data-action="copy"]').addEventListener('click', () => navigator.clipboard?.writeText(s.id));
-      body.querySelectorAll('[data-role="mode"] button').forEach((b) => b.addEventListener('click', () => { if (b.disabled) return; state.mode = b.dataset.value; renderChart(); }));
-      body.querySelector('[data-action="expand"]').addEventListener('click', () => { s.iterations.forEach((it) => state.open.add(it.turn)); renderTree(); });
-      body.querySelector('[data-action="collapse"]').addEventListener('click', () => { state.open.clear(); state.openReq.clear(); renderTree(); });
-      renderAll();
+      root.querySelector('[data-role="back"]').setAttribute('href', listHref(s.id));
+      root.querySelector('[data-role="home"]').setAttribute('href', listHref(s.id));
+      state.notice = null;
+      if (!s.requests.length) {
+        state.key = null;
+        status(root, 'No recorded usage', false);
+        renderShell();
+        return;
+      }
+      let wanted = state.key || params.get('request');
+      if (!wanted && params.get('n')) wanted = s.requests[Number(params.get('n')) - 1]?.key;
+      const found = wanted && s.byKey.has(wanted);
+      if (wanted && !found) {
+        state.notice = {
+          text: previous
+            ? 'The selected request is no longer in this journal revision. Showing the largest rise instead.'
+            : 'The linked request is not in this journal. Showing the largest rise instead.',
+          tone: 'warn',
+        };
+      }
+      state.key = found ? wanted : defaultKey(s);
+      const q = current();
+      state.open.add(q.turn);
+      state.openReq.add(q.n);
+      saveParams({ request: state.key, n: null });
+      status(root, s.gaps.unavailable ? 'Tool evidence unavailable' : `Journal read · ${clock(NOW)}`, !s.gaps.unavailable);
+      renderShell();
     }
 
-    const select = (n, reveal = true) => {
-      state.req = n;
-      const it = state.s.requests[n - 1].turn;
-      state.open.add(it);
-      state.openReq.add(n);
-      renderAll(reveal);
-    };
+    function showNotice(text, tone = 'warn') {
+      state.notice = text ? { text, tone } : null;
+      renderNotice();
+    }
+    function renderNotice() {
+      const host = body.querySelector('[data-role="notice"]');
+      if (!host) return;
+      const n = state.notice;
+      host.innerHTML = n ? `<div class="lx-notice lx-notice-${n.tone}" role="status">${ICON.warn}<span>${esc(n.text)}</span>
+        <button class="lx-btn lx-btn-quiet" type="button" data-action="dismiss" aria-label="Dismiss">×</button></div>` : '';
+    }
 
-    function renderAll(reveal = false) {
+    function renderShell() {
+      const { s } = state;
+      body.innerHTML = `<div class="lx-header lx-session-head"><div>
+          <h1>${esc(s.name)}</h1>
+          <div class="lx-meta">${clientBadge(s.client)}${recordingBadge(s.recordingStatus)}
+            <span class="lx-mono" title="Latest logged model">${esc(s.model || 'Model unavailable')}</span>
+            <span><span class="lx-label">Project</span><span class="lx-mono lx-wrap">${esc(s.project)}</span></span>
+            <span><span class="lx-label">ID</span><span class="lx-mono">${esc(s.short)}</span><button class="lx-btn lx-btn-quiet lx-icon" type="button" data-action="copy" aria-label="Copy the full session ID" title="Copy the full session ID">${ICON.copy}</button></span>
+            <span><span class="lx-label">Created</span>${stamp(s.created)}</span>
+            <span><span class="lx-label">Journal span</span>${duration(s.span)}</span>
+            ${s.peak ? `<span><span class="lx-label">Peak</span><span class="lx-num">${count(s.peak.input)}</span> at ${reqLink(s.peak.key, s.peak.n)}</span>` : ''}
+          </div></div></div>
+        <nav class="lx-tabs" aria-label="Session views">
+          <a href="${esc(viewHref('context'))}" data-view="context"${state.view === 'context' ? ' aria-current="page"' : ''}>Context</a>
+          <a href="${esc(viewHref('timing'))}" data-view="timing"${state.view === 'timing' ? ' aria-current="page"' : ''}>Timing</a>
+          <span class="lx-tabs-end">${count(s.requests.length)} requests · ${count(s.iterations.length)} iterations · ${s.observedCompactions ? `${count(s.observedCompactions)} compaction${s.observedCompactions === 1 ? '' : 's'} observed` : 'no compaction observed'}</span>
+        </nav>
+        <div data-role="notice"></div>
+        <div data-role="view" class="lx-view"></div>`;
+      renderNotice();
+      renderView();
+    }
+
+    function renderView() {
+      if (state.view === 'timing') { renderTiming(); return; }
+      if (!state.s.requests.length) {
+        body.querySelector('[data-role="view"]').innerHTML = '<div class="lx-card"><div class="lx-empty"><strong>No recorded model requests yet</strong>The journal has no usage sample. Use Refresh after the client sends a request.</div></div>';
+        return;
+      }
+      renderContext();
+    }
+
+    function switchView(view, focusTab = true) {
+      if (view === state.view) return;
+      state.view = view;
+      saveParams({ view: view === 'timing' ? 'timing' : null });
+      renderShell();
+      if (view === 'timing') loadTiming();
+      if (focusTab) body.querySelector(`.lx-tabs [data-view="${view}"]`)?.focus();
+    }
+
+    // ------------------------------------------------------------ context
+    function renderContext() {
+      const { s } = state;
+      const host = body.querySelector('[data-role="view"]');
+      const stackable = s.membership === 'snapshot';
+      host.innerHTML = `<div class="lx-ctx-grid">
+          <section class="lx-card lx-chart-card" aria-labelledby="chart-title">
+            <div class="lx-card-head"><h2 id="chart-title">Input by request</h2><span class="lx-sub">Provider-reported, including cache</span>
+              <div class="lx-card-head-end">
+                <div class="lx-stepper">
+                  <button class="lx-btn lx-icon" type="button" data-step="-1" aria-label="Previous request">‹</button>
+                  <label><span class="lx-sr">Selected request</span><select data-role="picker">${s.requests.map((q) => `<option value="${esc(q.key)}">#${q.n}</option>`).join('')}</select></label>
+                  <button class="lx-btn lx-icon" type="button" data-step="1" aria-label="Next request">›</button>
+                </div>
+                <div class="lx-seg" data-role="mode" role="group" aria-label="Chart"><button type="button" data-value="input">Input</button><button type="button" data-value="stack"${stackable ? '' : ' disabled title="This journal does not record which items each request contained"'}>Composition</button></div>
+              </div></div>
+            <div class="lx-chart-host" data-role="chart" tabindex="0" role="group" aria-labelledby="chart-title" aria-describedby="chart-help"></div>
+            <p class="lx-sr" id="chart-help">Left and right arrows choose the previous or next request. Home and End choose the first or last.</p>
+            <div class="lx-chart-foot"><div class="lx-legend" data-role="chart-legend"></div><div class="lx-jumps" data-role="jumps"></div></div>
+          </section>
+          <section class="lx-card lx-change-card" aria-labelledby="change-title" data-role="change"></section>
+        </div>
+        <section class="lx-card" id="evidence" aria-labelledby="evidence-title" data-role="evidence"></section>
+        <div class="lx-grid lx-lower">
+          <section class="lx-card lx-span-7" aria-labelledby="tree-title"><div class="lx-card-head"><h2 id="tree-title">Iterations</h2><span class="lx-sub">Newest first · calls in execution order</span>
+            <div class="lx-card-head-end"><button class="lx-btn" type="button" data-action="expand">Expand all</button><button class="lx-btn" type="button" data-action="collapse">Collapse all</button></div></div>
+            <div class="lx-tree" data-role="tree"></div></section>
+          <section class="lx-card lx-span-5 lx-panel" data-role="panel" aria-labelledby="panel-title"></section>
+        </div>`;
+      host.querySelector('[data-role="picker"]').addEventListener('change', (e) => select(e.target.value));
+      host.querySelectorAll('[data-step]').forEach((b) => b.addEventListener('click', () => step(Number(b.dataset.step))));
+      host.querySelectorAll('[data-role="mode"] button').forEach((b) => b.addEventListener('click', () => { if (b.disabled) return; state.mode = b.dataset.value; renderChart(); }));
+      host.querySelector('[data-action="expand"]').addEventListener('click', () => { s.iterations.forEach((it) => state.open.add(it.turn)); renderTree(); });
+      host.querySelector('[data-action="collapse"]').addEventListener('click', () => { state.open.clear(); state.openReq.clear(); renderTree(); });
+      renderJumps();
+      renderSelection();
+    }
+
+    function renderJumps() {
+      const { s } = state;
+      const links = [];
+      if (s.largestRise && s.byKey.has(s.largestRise.key)) links.push(`<a href="${esc(requestHref(s.largestRise.key))}" data-key="${esc(s.largestRise.key)}">Largest rise #${s.largestRise.n} <span class="lx-num">${signed(s.largestRise.delta)}</span></a>`);
+      links.push(`<a href="${esc(requestHref(s.peak.key))}" data-key="${esc(s.peak.key)}">Peak #${s.peak.n} <span class="lx-num">${tok(s.peak.input)}</span></a>`);
+      const bounds = s.requests.filter((q) => q.n > 1 && q.boundary && q.boundary !== 'insufficient-baseline');
+      for (const q of bounds.slice(0, 5)) links.push(`<a href="${esc(requestHref(q.key))}" data-key="${esc(q.key)}">${esc(BOUNDARY[q.boundary])} #${q.n}</a>`);
+      if (bounds.length > 5) links.push(`<span class="lx-muted">+${bounds.length - 5} more boundaries in the tree</span>`);
+      body.querySelector('[data-role="jumps"]').innerHTML = links.join('');
+    }
+
+    function step(delta) {
+      const q = current();
+      const next = q && state.s.requests[q.n - 1 + delta];
+      if (next) select(next.key);
+    }
+
+    function select(key, opts = {}) {
+      const q = state.s?.byKey.get(key);
+      if (!q) return;
+      state.key = key;
+      if (state.notice?.tone !== 'error') state.notice = null;
+      state.open.add(q.turn);
+      state.openReq.add(q.n);
+      saveParams({ request: key, n: null });
+      if (state.view !== 'context') {
+        state.view = 'context';
+        saveParams({ view: null });
+        renderShell();
+      } else {
+        renderNotice();
+        renderSelection(opts.reveal);
+      }
+      body.querySelectorAll('.lx-tabs [data-view]').forEach((a) => a.setAttribute('href', viewHref(a.dataset.view)));
+      if (opts.focus === 'change') {
+        const title = body.querySelector('#change-title');
+        title?.focus({ preventScroll: true });
+        title?.closest('section').scrollIntoView({ block: 'nearest' });
+      } else if (opts.focus === 'chart') body.querySelector('[data-role="chart"]')?.focus({ preventScroll: true });
+    }
+
+    function renderSelection(reveal = false) {
+      const q = current();
+      const picker = body.querySelector('[data-role="picker"]');
+      if (picker) picker.value = q.key;
+      body.querySelector('[data-step="-1"]').disabled = q.n === 1;
+      body.querySelector('[data-step="1"]').disabled = q.n === state.s.requests.length;
+      ensureContext(q.key);
       renderChart();
-      renderPanel();
+      renderDetail();
       renderTree();
-      if (reveal) body.querySelector(`[data-req="${state.req}"]`)?.scrollIntoView({ block: 'nearest' });
+      if (reveal) revealInTree(q.n);
+    }
+
+    // Change, evidence and composition depend on /api/context.
+    function renderDetail() {
+      renderChange();
+      renderEvidence();
+      renderPanel();
     }
 
     function renderChart() {
       const { s } = state;
+      const host = body.querySelector('[data-role="chart"]');
+      if (!host) return;
       body.querySelectorAll('[data-role="mode"] button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.value === state.mode));
       const stack = state.mode === 'stack';
-      const hasWindow = stepChart(body.querySelector('[data-role="chart"]'), s, state.req, stack, select);
-      body.querySelector('[data-role="chart-legend"]').innerHTML = stack
+      const q = current();
+      host.setAttribute('aria-label', `Input by request. Selected #${q.n}, ${count(q.input)} tokens.`);
+      const hasWindow = stepChart(host, s, q.n, stack, (n) => select(s.requests[n - 1].key, { focus: 'chart' }));
+      const breaks = s.requests.some((r) => r.n > 1 && r.boundary && r.boundary !== 'insufficient-baseline');
+      body.querySelector('[data-role="chart-legend"]').innerHTML = (stack
         ? [...CTX_ORDER, 'unattr'].map((c) => `<span>${ctxSwatch(c)}${CTX[c].label}</span>`).join('')
-        : `<span><span class="lx-swatch" style="background:var(--colors-series1)"></span>Reported input</span>${hasWindow ? `<span><span class="lx-swatch-line" style="border-color:var(--colors-ink-muted)"></span>Window</span>` : ''}`;
+        : `<span><span class="lx-swatch" style="background:var(--colors-series1)" aria-hidden="true"></span>Reported input</span>${hasWindow ? `<span><span class="lx-swatch-line lx-swatch-window" aria-hidden="true"></span>Window${s.requests.some((r) => r.windowSource === 'baseline') ? ' (reference)' : ''}</span>` : ''}`)
+        + (breaks ? '<span><span class="lx-swatch-line lx-swatch-boundary" aria-hidden="true"></span>Boundary</span>' : '')
+        + (s.followups.length ? '<span><span class="lx-swatch lx-swatch-followup" aria-hidden="true"></span>Follow-up</span>' : '');
     }
 
-    function fetchItems(n) {
-      const active = state;
-      if (active.items.has(n)) return;
-      active.items.set(n, null);
-      const request = active.s.requests[n - 1];
-      source.context(active.s.id, n, active.s.revision, request.key).then((r) => {
-        if (state !== active) return;
-        state.items.set(n, r.items);
-        if (state.req === n) renderPanel();
-      }).catch(() => { if (state === active) active.items.delete(n); });
+    function ensureContext(key) {
+      const { s } = state;
+      const hit = state.ctx.get(key);
+      if (hit && hit.status !== 'error') return;
+      const entry = { status: 'loading' };
+      state.ctx.set(key, entry);
+      const revision = s.revision;
+      source.context(s.id, key, revision).then((data) => {
+        if (state.ctx.get(key) !== entry || state.s.revision !== revision) return;
+        entry.status = 'ok';
+        entry.data = data;
+        state.staleRetry = false;
+        if (state.key === key && state.view === 'context') renderDetail();
+      }).catch((error) => {
+        if (state.ctx.get(key) !== entry) return;
+        entry.status = 'error';
+        entry.error = error;
+        if (error.code === 'session-changed' && !state.staleRetry) {
+          // The journal advanced: reread it, then reopen the same key.
+          state.staleRetry = true;
+          status(root, 'Journal changed · refreshing…');
+          load();
+          return;
+        }
+        if (state.key === key && state.view === 'context') renderDetail();
+      });
+    }
+
+    const contextError = (error) => {
+      if (error?.code === 'request-unavailable') return 'This request is unavailable in the current journal revision. Choose another request or use Refresh.';
+      if (error?.code === 'session-changed') return 'The journal changed again while Lens read it. Use Refresh to reopen this request.';
+      return `Lens could not read this request: ${error?.message || error}`;
+    };
+
+    // Sizes for one call: snapshot-calibrated when the snapshot observed the
+    // call, otherwise the journal estimates. Both stay visible.
+    function callSizes(call) {
+      const snap = call.snapshotArgumentTokens !== undefined || call.snapshotResultTokens !== undefined || call.snapshotAttachments !== undefined;
+      return {
+        snap,
+        args: snap ? call.snapshotArgumentTokens ?? null : call.argumentTokens ?? null,
+        result: snap ? call.snapshotResultTokens ?? null : call.resultTokens ?? null,
+        journalArgs: call.argumentTokens ?? null,
+        journalResult: call.resultTokens ?? null,
+        attachments: snap ? call.snapshotAttachments || 0 : null,
+        attach: snap ? (call.snapshotAttachments || 0) > 0 : !!call.attach,
+      };
+    }
+    const callWeight = (call) => { const z = callSizes(call); return Math.max(z.args || 0, z.result || 0); };
+
+    const WHY = {
+      'first-request': 'The first request has no earlier request to compare.',
+      compaction: 'A compaction separates these requests. Categories are compared only within one compaction segment.',
+      'model-change': 'The model changed. Categories and windows are compared only within one model.',
+      'compaction-and-model-change': 'A compaction and a model change separate these requests, so categories are not compared.',
+      'request-source-change': 'The recorded request source changed, so these requests are not comparable.',
+      'insufficient-baseline': 'The previous request has no usable usage sample, so categories are not compared.',
+    };
+
+    function renderChange() {
+      const host = body.querySelector('[data-role="change"]');
+      if (!host) return;
+      const { s } = state;
+      const q = current();
+      const prev = s.requests[q.n - 2];
+      const entry = state.ctx.get(q.key);
+      const data = entry?.status === 'ok' ? entry.data : null;
+      const change = data?.change;
+      const reported = change ? change.reportedDelta : q.delta;
+      const boundary = change ? change.boundary : q.boundary;
+      let breakdown;
+      if (entry?.status === 'error') breakdown = `<p class="lx-inline-error" role="alert">${esc(contextError(entry.error))}</p>`;
+      else if (!data) breakdown = '<p class="lx-secondary">Loading estimates…</p>';
+      else if (change.categoryDeltas) breakdown = deltaBars(change);
+      else {
+        const why = boundary ? WHY[boundary] || 'These requests are not comparable.'
+          : change.membership === 'mixed' ? 'Mixed sources: one request has recorded membership and the other journal order. The reported change stands; category changes are unavailable.'
+            : 'Category changes are unavailable for this pair.';
+        breakdown = `<p class="lx-change-why">${esc(why)}</p>`;
+      }
+      host.innerHTML = `<div class="lx-card-head"><h2 id="change-title" tabindex="-1">Change at #${q.n}</h2>
+          <span class="lx-sub">${q.turn ? `Iteration ${q.turn}` : 'Before the first prompt'} · ${clock(q.at)}</span></div>
+        ${boundary
+    // Across a boundary the difference is not a comparable change: lead
+    // with the boundary and the two separate usage values.
+    ? `<div class="lx-change-figure"><span class="lx-change-value">${esc(BOUNDARY[boundary] || 'Boundary')}</span></div>
+          <div class="lx-change-figure">${prev && boundary !== 'first-request'
+    ? `<span class="lx-secondary">#${prev.n}</span> <span class="lx-num">${count(prev.input)}</span><span class="lx-secondary">· #${q.n}</span> <span class="lx-num">${count(q.input)}</span><span class="lx-secondary">reported input, not compared</span>`
+    : `<span class="lx-num">${count(q.input)}</span><span class="lx-secondary">reported input</span>`}</div>`
+    : `<div class="lx-change-figure"><span class="lx-change-value lx-num">${reported == null ? '—' : signedCount(reported)}</span>
+          <span class="lx-secondary">${reported == null ? 'reported change unavailable' : 'reported input tokens'}</span></div>`}
+        <p class="lx-change-path">${prev ? `${reqLink(prev.key, prev.n)} → ` : ''}<b>#${q.n}</b> · <span class="lx-num">${prev ? `${count(prev.input)} → ` : ''}${count(q.input)}</span> input${q.window ? ` · ${pct(q.input / q.window)} of ${tok(q.window)}${q.windowSource === 'baseline' ? ' reference' : ''} window` : ''}
+          · <span class="lx-mono lx-nowrap">${esc(q.model || 'Model unavailable')}</span></p>
+        ${breakdown}
+        ${nextAction(data, q)}`;
+    }
+
+    function deltaBars(change) {
+      const rows = [];
+      if (change.startupDelta) rows.push(['startup', change.startupDelta]);
+      for (const cat of CTX_ORDER) {
+        if (cat === 'startup') continue;
+        const v = change.categoryDeltas[cat];
+        if (v) rows.push([cat, v]);
+      }
+      const residual = change.unattributedDelta;
+      const max = Math.max(1, ...rows.map(([, v]) => Math.abs(v)), Math.abs(residual || 0));
+      const bar = (v, fill, hatched) => {
+        if (v === 0) return '<span class="lx-delta-bar" aria-hidden="true"></span>';
+        const w = (Math.abs(v) / max) * 50;
+        return `<span class="lx-delta-bar" aria-hidden="true"><i class="${hatched ? 'lx-cell-hatch' : ''}" style="left:${v < 0 ? 50 - w : 50}%;width:${Math.max(w, 0.5)}%${hatched ? '' : `;background:${fill}`}"></i></span>`;
+      };
+      const list = rows.length ? rows.map(([cat, v]) => `<div class="lx-delta-row"><span class="lx-cat">${ctxSwatch(cat)}${esc(CTX[cat].label)}</span>${bar(v, CTX[cat].fill)}<span class="lx-num lx-right">~${signedCount(v)}</span></div>`).join('')
+        : '<p class="lx-secondary">No estimated category changed.</p>';
+      const resid = `<div class="lx-delta-row lx-delta-residual" title="Reported change minus the estimated category changes. It includes sources the journal cannot attribute and estimation error.">
+          <span class="lx-cat">${hatchSwatch}Unattributed residual</span>${residual == null ? '<span class="lx-muted">startup size known on one side only</span>' : bar(residual, null, true)}
+          <span class="lx-num lx-right">${residual == null ? '—' : signedCount(residual)}</span></div>`;
+      const notes = [change.membership === 'snapshot' ? 'Recorded membership: compared by message identity.' : 'Journal order: messages counted by their position in the journal.', '~ marks local estimates of visible text.'];
+      if (change.added || change.removed) {
+        const total = (x) => sum(Object.values(x?.tokens || {}), (v) => v);
+        const missing = (change.added?.missing || 0) + (change.removed?.missing || 0);
+        notes.push(`Messages added ~${count(total(change.added))}, removed ~${count(total(change.removed))}${missing ? `; ${count(missing)} referenced bodies missing` : ''}.`);
+      }
+      return `<div class="lx-delta-list">${list}${resid}</div><p class="lx-footnote">${esc(notes.join(' '))}</p>`;
+    }
+
+    function nextAction(data, q) {
+      if (!data) return '';
+      const incoming = data.incoming || [];
+      const jump = (text) => `<a href="#evidence" data-jump="evidence">${text}</a>`;
+      if (!incoming.length) {
+        return `<div class="lx-next"><span class="lx-secondary">No tool results are linked to #${q.n}.</span>${q.issued.length ? ` ${jump(`${q.issued.length} call${q.issued.length === 1 ? '' : 's'} issued here ↓`)}` : ''}</div>`;
+      }
+      const top = [...incoming].sort((a, b) => callWeight(b) - callWeight(a))[0];
+      const z = callSizes(top);
+      return `<div class="lx-next"><div class="lx-next-label">Largest linked call</div>
+        <div class="lx-next-call"><span class="lx-mono">${esc(top.description || top.tool)}</span></div>
+        <div class="lx-next-sizes"><span>arguments <b class="lx-num">${est(z.args)}</b></span><span>result text <b class="lx-num">${z.result == null && z.attach ? 'attachment' : est(z.result)}</b></span><span>issued at ${top.fromKey ? reqLink(top.fromKey, top.from) : `#${top.from}`}</span></div>
+        ${jump(`All ${incoming.length} linked call${incoming.length === 1 ? '' : 's'} ↓`)}</div>`;
+    }
+
+    function renderEvidence() {
+      const host = body.querySelector('[data-role="evidence"]');
+      if (!host) return;
+      const { s } = state;
+      const q = current();
+      const entry = state.ctx.get(q.key);
+      const data = entry?.status === 'ok' ? entry.data : null;
+      const gaps = s.gaps || {};
+      const membership = (call) => (call.resultMembership === 'snapshot' ? 'Recorded snapshot' : 'Journal order');
+      let incoming;
+      if (gaps.unavailable) incoming = '<p class="lx-secondary">Lens could not read tool calls from this journal. Reported input is unaffected.</p>';
+      else if (entry?.status === 'error') incoming = `<p class="lx-inline-error">${esc(contextError(entry.error))}</p>`;
+      else if (!data) incoming = '<p class="lx-secondary">Loading linked calls…</p>';
+      else if (!data.incoming.length) incoming = `<p class="lx-secondary">No tool results are linked to #${q.n}.</p>`;
+      else {
+        const rows = [...data.incoming].sort((a, b) => callWeight(b) - callWeight(a)).map((call) => {
+          const z = callSizes(call);
+          const meta = [];
+          if (z.attach) meta.push(z.attachments ? `${z.attachments} attachment${z.attachments === 1 ? '' : 's'}` : 'attachment present');
+          if (q.n - call.from > 1) meta.push(`arrived ${q.n - call.from} requests after the call`);
+          const journal = (snapValue, journalValue) => (z.snap && journalValue != null && journalValue !== snapValue ? `<span class="lx-row-meta">journal ~${count(journalValue)}</span>` : '');
+          return `<tr><td class="lx-ev-call"><span class="lx-mono">${esc(call.description || call.tool)}</span>${meta.length ? `<span class="lx-row-meta">${esc(meta.join(' · '))}</span>` : ''}</td>
+            <td class="lx-num lx-right" title="${z.snap ? 'Snapshot-calibrated estimate' : 'Journal estimate'} of the arguments">${est(z.args)}${journal(z.args, z.journalArgs)}</td>
+            <td class="lx-num lx-right" title="${z.snap ? 'Snapshot-calibrated estimate' : 'Journal estimate'} of the visible result text">${z.result == null && z.attach ? '<span class="lx-muted">attachment</span>' : est(z.result)}${journal(z.result, z.journalResult)}</td>
+            <td class="lx-num lx-nowrap">${call.fromKey ? reqLink(call.fromKey, call.from) : `#${call.from}`} → #${q.n}</td>
+            <td>${membership(call)}</td></tr>`;
+        }).join('');
+        incoming = `<div class="lx-table-scroll"><table class="lx-table lx-static lx-ev-table"><thead><tr><th scope="col">Call</th><th scope="col" class="lx-right">Arguments</th><th scope="col" class="lx-right">Result text</th><th scope="col">Issued → received</th><th scope="col">Membership</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+      }
+      const receipt = (call) => {
+        if (call.toKey) return `${reqLink(call.toKey, call.to)}${call.to - q.n > 1 ? ` <span class="lx-muted">${call.to - q.n} later</span>` : ''}`;
+        if (call.state === 'unconfirmed') return '<span class="lx-muted" title="Recorded membership did not establish which request received this result">Receipt unconfirmed</span>';
+        if (call.state === 'unlinked') return '<span class="lx-muted">Result without a request link</span>';
+        return '<span class="lx-muted">Result not observed</span>';
+      };
+      const issued = q.issued.length
+        ? `<div class="lx-table-scroll"><table class="lx-table lx-static lx-ev-table"><thead><tr><th scope="col">Call</th><th scope="col" class="lx-right">Arguments</th><th scope="col" class="lx-right">Result text</th><th scope="col">Received at</th></tr></thead><tbody>${q.issued.map((call) => `<tr>
+            <td class="lx-ev-call"><span class="lx-mono">${esc(call.description || call.tool)}</span>${call.attach ? '<span class="lx-row-meta">attachment present</span>' : ''}</td>
+            <td class="lx-num lx-right">${est(call.argumentTokens)}</td>
+            <td class="lx-num lx-right">${call.resultTokens == null && call.attach ? '<span class="lx-muted">attachment</span>' : est(call.resultTokens)}</td>
+            <td class="lx-num">${receipt(call)}</td></tr>`).join('')}</tbody></table></div>`
+        : `<p class="lx-secondary">${gaps.unavailable ? 'Tool calls are unavailable.' : `#${q.n} issued no tool calls.`}</p>`;
+      const gapText = [];
+      if (gaps.unmatched) gapText.push(`${count(gaps.unmatched)} tool result${gaps.unmatched === 1 ? '' : 's'} in this journal lack a matching request`);
+      if (gaps.partial) gapText.push(`${count(gaps.partial)} lack some visible text`);
+      if (gaps.unassignedCalls) gapText.push(`${count(gaps.unassignedCalls)} call${gaps.unassignedCalls === 1 ? '' : 's'} lack an issuing request`);
+      host.innerHTML = `<div class="lx-card-head"><h2 id="evidence-title" tabindex="-1">Tool evidence for #${q.n}</h2><span class="lx-sub">Arguments and result text are estimated separately</span></div>
+        <div class="lx-evidence-grid">
+          <div><h3>Reached #${q.n}${data ? ` <span class="lx-muted">${data.incoming.length}</span>` : ''}</h3>${incoming}</div>
+          <div><h3>Issued by #${q.n} <span class="lx-muted">${q.issued.length}</span></h3>${issued}</div>
+        </div>
+        ${gapText.length ? `<p class="lx-footnote">${esc(`Session gaps: ${gapText.join('; ')}.`)}</p>` : ''}`;
     }
 
     function renderPanel() {
       const { s } = state;
-      const q = s.requests[state.req - 1];
+      const q = current();
+      const panel = body.querySelector('[data-role="panel"]');
+      if (!panel) return;
+      const entry = state.ctx.get(q.key);
       const window = q.window;
       const denominator = window || q.input;
       // When the estimates exceed the reported input, the grid shows their
@@ -530,8 +940,8 @@
       const parts = [...CTX_ORDER.map((c) => ({ cat: c, value: q.comp[c] || 0 })), { cat: 'unattr', value: Math.max(0, q.remainder) }];
       if (window) parts.push({ cat: 'free', value: Math.max(0, window - q.input) });
       const cells = allocate(parts.map((p) => (p.cat === 'free' || p.cat === 'unattr' ? p : { ...p, value: p.value * fit })), denominator, 100);
-      const loaded = state.items.get(q.n);
-      if (loaded === undefined && state.expanded.size) fetchItems(q.n);
+      // null while loading, undefined when the request could not be read.
+      const loaded = entry?.status === 'ok' ? entry.data.items : entry?.status === 'loading' ? null : undefined;
       const startupGroups = q.ctx.shape != null ? (s.shapes[q.ctx.shape] || [])
         : q.ctx.startupSource === 'journal-estimate' ? s.startup.groups : [];
       const grouped = (cat) => {
@@ -539,7 +949,7 @@
           if (!startupGroups.length) return [{ label: q.seg === 1 ? 'First request input' : 'Startup', value: q.comp.startup }];
           return startupGroups.map((g) => ({ label: g.group, value: sum(g.items, (x) => x.tokens), children: [...g.items].sort((a, b) => b.tokens - a.tokens).slice(0, 8).map((x) => ({ label: x.name, value: x.tokens })) }));
         }
-        if (!loaded) return loaded === null ? [{ label: 'Loading…', value: null }] : [];
+        if (!loaded) return [{ label: loaded === null ? 'Loading…' : 'Items unavailable', value: null }];
         const list = loaded.filter((m) => m.kind === cat);
         const byKey = (m) => (['result', 'call', 'attachment'].includes(cat) ? (m.tool || 'tool') : m.label);
         const top = new Map();
@@ -561,16 +971,17 @@
         if (!n) return '';
         return ` <span class="lx-muted">${n} unsized</span>`;
       };
-      const rows = parts.filter((p) => p.value > 0 || q.unsized[p.cat]).map((p) => {
+      const rows = parts.filter((p) => p.value > 0 || q.unsized[p.cat] || (p.cat === 'unattr' && q.remainder)).map((p) => {
         const expandable = p.cat !== 'unattr' && p.cat !== 'free';
         const sub = expandable && state.expanded.has(p.cat) ? grouped(p.cat) : [];
         const est = p.cat === 'unattr' || p.cat === 'free' ? '' : '~';
         const name = p.cat === 'unattr' ? unattrLabel : CTX[p.cat].label;
-        return `<div class="lx-ctx-row${expandable ? ' lx-expandable' : ''}" data-cat="${p.cat}" title="${esc(CTX[p.cat].note)}">
-            <span class="lx-caret">${expandable ? (state.expanded.has(p.cat) ? '▾' : '▸') : ''}</span>
+        const tag = expandable ? 'button' : 'div';
+        return `<${tag} class="lx-ctx-row${expandable ? ' lx-expandable' : ''}" data-cat="${p.cat}" title="${esc(CTX[p.cat].note)}"${expandable ? ` type="button" aria-expanded="${state.expanded.has(p.cat)}"` : ''}>
+            <span class="lx-caret" aria-hidden="true">${expandable ? (state.expanded.has(p.cat) ? '▾' : '▸') : ''}</span>
             <span class="lx-cat">${ctxSwatch(p.cat)}${esc(name)}${unsizedNote(p.cat)}</span>
-            <span class="lx-num lx-right">${p.value ? est + tok(p.value) : '—'}</span>
-            <span class="lx-num lx-right lx-muted">${p.value ? pct(p.value / denominator) : ''}</span></div>
+            <span class="lx-num lx-right">${p.cat === 'unattr' ? signed(q.remainder) : p.value ? est + tok(p.value) : '—'}</span>
+            <span class="lx-num lx-right lx-muted">${p.value ? pct(p.value / denominator) : ''}</span></${tag}>
           ${sub.map((x) => `<div class="lx-ctx-row lx-ctx-sub"><span></span><span class="lx-ellipsis">${esc(x.label)}</span><span class="lx-num lx-right">${x.value == null ? '' : est + tok(x.value)}</span><span></span></div>
             ${(x.children || []).map((c) => `<div class="lx-ctx-row lx-ctx-sub2"><span></span><span class="lx-ellipsis lx-mono">${esc(c.label)}</span><span class="lx-num lx-right lx-muted">${est}${tok(c.value)}</span><span></span></div>`).join('')}`).join('')}`;
       }).join('');
@@ -586,7 +997,7 @@
       const results = loaded ? grouped('result') : [];
       const messagesKnown = q.known - q.comp.startup;
       const topTool = results[0];
-      body.querySelector('[data-role="panel"]').innerHTML = `<div class="lx-card-head"><h2>Context at request #${q.n}</h2><span class="lx-sub">${esc(q.model || s.model || '')}</span></div>
+      panel.innerHTML = `<div class="lx-card-head"><h2 id="panel-title">Composition at #${q.n}</h2><span class="lx-sub lx-mono">${esc(q.model || s.model || '')}</span></div>
         <div class="lx-ctx-top">
           <div class="lx-cells" role="img" aria-label="Context window fill">${cells.map((c) => `<span class="lx-cell${c === 'free' ? ' lx-cell-free' : c === 'unattr' ? ' lx-cell-hatch' : ''}"${c !== 'free' && c !== 'unattr' ? ` style="background:${CTX[c].fill}"` : ''} title="${c === 'unattr' ? unattrLabel : CTX[c].label}"></span>`).join('')}</div>
           <div class="lx-ctx-summary"><div class="lx-req-figure">${tok(q.input)}${window ? `<span class="lx-muted"> / ${tok(window)}</span>` : ''}</div>
@@ -596,68 +1007,334 @@
         <div class="lx-ctx-list">${rows}</div>
         ${topTool && messagesKnown > 0 ? `<div class="lx-gap-note">${ICON.warn}<div><b>${esc(topTool.label)} results are ~${pct(topTool.value / messagesKnown)} of the estimated messages</b> (~${tok(topTool.value)} of ~${tok(messagesKnown)}).</div></div>` : ''}
         <div class="lx-footnote">${notes.map(esc).join(' ')}</div>`;
-      body.querySelectorAll('[data-role="panel"] .lx-expandable').forEach((row) => row.addEventListener('click', () => {
+      panel.querySelectorAll('.lx-expandable').forEach((row) => row.addEventListener('click', () => {
         const c = row.dataset.cat;
         if (state.expanded.has(c)) state.expanded.delete(c); else state.expanded.add(c);
         renderPanel();
+        panel.querySelector(`.lx-expandable[data-cat="${c}"]`)?.focus();
       }));
     }
 
+    // Newest first: iterations and their requests run from the latest down.
+    // Calls inside a request keep their execution order.
     function renderTree() {
       const { s } = state;
-      const comp = new Set(s.compactions);
-      // Newest first: iterations and their requests run from the latest down.
-      // Calls inside a request keep their execution order.
+      const tree = body.querySelector('[data-role="tree"]');
+      if (!tree) return;
+      const sel = current();
+      const receipt = (c) => (c.toKey ? `<a href="${esc(requestHref(c.toKey))}" data-key="${esc(c.toKey)}">→ #${c.to}</a>`
+        : `<span class="lx-muted">${c.state === 'unconfirmed' ? 'unconfirmed' : c.state === 'unlinked' ? 'no link' : 'no result'}</span>`);
+      const pending = s.pendingFollowups.map((f) => `<div class="lx-followup lx-followup-pending" title="Sent while the agent was working; no usage sample has recorded it yet"><span>↳ pending</span><span class="lx-ellipsis">“${esc(f.text)}”</span><span class="lx-num lx-muted">no request yet</span></div>`).join('');
       const html = [...s.iterations].reverse().map((it) => {
         const open = state.open.has(it.turn);
-        const hasSel = it.requests.some((q) => q.n === state.req);
-        const head = `<div class="lx-it${hasSel ? ' lx-it-sel' : ''}" data-turn="${it.turn}">
-            <span class="lx-caret">${open ? '▾' : '▸'}</span>
+        const hasSel = it.requests.includes(sel);
+        const head = `<button type="button" class="lx-it${hasSel ? ' lx-it-sel' : ''}" data-turn="${it.turn}" aria-expanded="${open}">
+            <span class="lx-caret" aria-hidden="true">${open ? '▾' : '▸'}</span>
             <span class="lx-it-title"><b>${it.turn ? `Iteration ${it.turn}` : 'Before the first prompt'}</b> <span class="lx-ellipsis">“${esc(it.prompt)}”</span></span>
             <span class="lx-num lx-muted">#${it.first.n}${it.last.n !== it.first.n ? `–#${it.last.n}` : ''}</span>
             <span class="lx-num lx-muted">${it.requests.length} req${it.followups ? ` · <span class="lx-followup-count" title="Messages sent while the agent was working">${it.followups} follow-up${it.followups > 1 ? 's' : ''}</span>` : ''}</span>
             <span class="lx-num">${tok(it.peak)}</span>
-            <span class="lx-num lx-right">${it.growth == null ? '<span class="lx-muted">n/c</span>' : signed(it.growth)}</span></div>`;
+            <span class="lx-num lx-right" title="${it.growth == null ? 'Not comparable: the iteration crosses a boundary' : 'Reported input change across the iteration'}">${it.growth == null ? '<span class="lx-muted">n/c</span>' : signed(it.growth)}</span></button>`;
         if (!open) return head;
         const rows = [...it.requests].reverse().map((q) => {
           const ropen = state.openReq.has(q.n);
-          const cut = q.segmentStart ? `<div class="lx-cut"><span>compacted · ${tok(s.requests[q.n - 2].input)} → ${tok(q.input)}</span></div>` : '';
+          const prev = s.requests[q.n - 2];
+          const cut = q.segmentStart && prev ? `<div class="lx-cut"><span>compacted · ${tok(prev.input)} → ${tok(q.input)}</span></div>`
+            : q.modelChanged ? `<div class="lx-cut lx-cut-soft"><span>model · ${esc(prev?.model || '—')} → ${esc(q.model || '—')}</span></div>` : '';
           const calls = ropen ? (q.issued.length ? q.issued.map((c, i) => `<div class="lx-call"><span class="lx-num lx-muted">${i + 1}</span>
-              <span class="lx-cat">${ctxSwatch(c.attach ? 'attachment' : 'result')}<span class="lx-mono lx-ellipsis">${esc(c.description)}</span></span>
-              <span class="lx-num lx-right">${c.value == null ? `<span class="lx-muted">${c.attach ? 'image' : '—'}</span>` : `~${tok(c.value)}`}</span>
-              <span class="lx-num lx-muted">${c.to ? `→ #${c.to}` : c.state === 'unconfirmed' ? 'unconfirmed' : c.state === 'unlinked' ? 'no link' : 'no result'}</span></div>`).join('')
-            : `<div class="lx-call lx-muted"><span></span><span>${s.gaps?.unavailable ? 'Tool evidence unavailable' : 'No tool calls recorded'}</span></div>`) : '';
-          return `<div class="lx-rq${q.n === state.req ? ' lx-rq-sel' : ''}" data-req="${q.n}">
-              <span class="lx-caret">${q.issued.length ? (ropen ? '▾' : '▸') : ''}</span>
+              <span class="lx-cat">${ctxSwatch(c.attach ? 'attachment' : 'result')}<span class="lx-mono lx-ellipsis" title="${esc(c.description)}">${esc(c.description)}</span></span>
+              <span class="lx-num lx-right" title="Estimated arguments">${c.argumentTokens == null ? '—' : `~${tok(c.argumentTokens)}`}</span>
+              <span class="lx-num lx-right" title="Estimated result text">${c.resultTokens == null ? `<span class="lx-muted">${c.attach ? 'attach' : '—'}</span>` : `~${tok(c.resultTokens)}`}</span>
+              <span class="lx-num">${receipt(c)}</span></div>`).join('')
+            : `<div class="lx-call lx-muted"><span></span><span>${s.gaps.unavailable ? 'Tool evidence unavailable' : 'No tool calls recorded'}</span></div>`) : '';
+          const isSel = q === sel;
+          return `<button type="button" class="lx-rq${isSel ? ' lx-rq-sel' : ''}" data-req="${q.n}"${isSel ? ' aria-current="true"' : ''}${q.issued.length ? ` aria-expanded="${ropen}"` : ''}>
+              <span class="lx-caret" aria-hidden="true">${q.issued.length ? (ropen ? '▾' : '▸') : ''}</span>
               <span class="lx-num">#${q.n}</span><span class="lx-num lx-muted">${clock(q.at)}</span>
               <span class="lx-num">${tok(q.input)}</span>
               <span class="lx-num lx-muted">${q.segmentStart ? 'reset' : q.comparable ? signed(q.delta) : 'n/c'}</span>
               <span class="lx-muted lx-ellipsis">${q.issued.length ? q.issued.map((c) => esc(c.tool)).join(' · ') : 'text'}</span>
-              <span class="lx-num lx-muted lx-right">out ${tok(q.output)}</span></div>${calls}${(s.followupsAt.get(q.n) || []).map((f) => `<div class="lx-followup" title="Sent while the agent was working; next recorded request #${q.n}"><span>↳ follow-up</span><span class="lx-ellipsis">“${esc(f.text)}”</span><span class="lx-num lx-muted">→ #${q.n}</span></div>`).join('')}${cut}`;
+              <span class="lx-num lx-muted lx-right">out ${tok(q.output)}</span></button>${calls}${(s.followupsAt.get(q.n) || []).map((f) => `<div class="lx-followup" title="Sent while the agent was working; next recorded request #${q.n}"><span>↳ follow-up</span><span class="lx-ellipsis">“${esc(f.text)}”</span><span class="lx-num lx-muted">→ #${q.n}</span></div>`).join('')}${cut}`;
         }).join('');
-        const after = comp.has(it.last.n) ? '' : '';
-        return head + `<div class="lx-it-body">${rows}${after}</div>`;
+        return `${head}<div class="lx-it-body">${rows}</div>`;
       }).join('');
-      const tree = body.querySelector('[data-role="tree"]');
-      tree.innerHTML = html;
-      tree.querySelectorAll('.lx-it').forEach((el) => el.addEventListener('click', () => {
-        const t = Number(el.dataset.turn);
-        if (state.open.has(t)) state.open.delete(t); else state.open.add(t);
-        renderTree();
-      }));
-      tree.querySelectorAll('.lx-rq').forEach((el) => el.addEventListener('click', () => {
-        const n = Number(el.dataset.req);
-        if (state.req === n && state.openReq.has(n)) { state.openReq.delete(n); renderTree(); return; }
-        select(n, false);
-      }));
+      const focused = document.activeElement && tree.contains(document.activeElement)
+        ? (document.activeElement.dataset.req ? `[data-req="${document.activeElement.dataset.req}"]` : document.activeElement.dataset.turn != null ? `[data-turn="${document.activeElement.dataset.turn}"]` : null) : null;
+      tree.innerHTML = pending + html;
+      if (focused) tree.querySelector(focused)?.focus({ preventScroll: true });
     }
 
-    document.addEventListener('keydown', (e) => {
-      if (!state || e.target.closest?.('input')) return;
-      if (e.key === 'ArrowRight' && state.req < state.s.requests.length) select(state.req + 1);
-      if (e.key === 'ArrowLeft' && state.req > 1) select(state.req - 1);
+    function revealInTree(n) {
+      const tree = body.querySelector('[data-role="tree"]');
+      const row = tree?.querySelector(`[data-req="${n}"]`);
+      if (!row) return;
+      const top = row.offsetTop - tree.offsetTop;
+      if (top < tree.scrollTop) tree.scrollTop = top - 8;
+      else if (top + row.offsetHeight > tree.scrollTop + tree.clientHeight) tree.scrollTop = top + row.offsetHeight - tree.clientHeight + 8;
+    }
+
+    // ------------------------------------------------------------ timing
+    async function loadTiming() {
+      const s = state.s;
+      if (!s) return;
+      const token = ++timingId;
+      if (state.view === 'timing') renderTiming();
+      status(root, 'Reading timing…');
+      try {
+        const data = await source.timing(s.id);
+        if (token !== timingId) return;
+        state.timing = { data, error: null };
+        status(root, `Timing read · ${clock(Date.now())}`);
+      } catch (error) {
+        if (token !== timingId) return;
+        if (state.timing?.data) {
+          state.timing.error = error;
+          status(root, 'Timing refresh failed · showing earlier results', false);
+        } else state.timing = { data: null, error };
+      }
+      if (state.view === 'timing') renderTiming();
+    }
+
+    const LANES = [
+      ['Journal', 'Journal'], ['Span', 'Execution spans'], ['Log', 'Telemetry logs'],
+      ['ApprovalStream', 'Host approval stream'], ['Harness', 'Harness hooks'],
+    ];
+    const LANE_NAME = Object.fromEntries(LANES);
+    const OUTCOME = { Ok: 'OK', Failed: 'Failed', Allowed: 'Allowed', Denied: 'Denied', Cancelled: 'Cancelled', allow: 'Allowed', deny: 'Denied', cancel: 'Cancelled', reply: 'Replied', resolve: 'Resolved', end: 'Ended' };
+    const failed = (e) => ['Failed', 'Denied', 'deny'].includes(e.outcome) || e.kind === 'Failure';
+    const describe = (e) => {
+      if (e.source === 'Journal' && (e.kind === 'Tool' || e.kind === 'Question')) return 'journal call → result, includes waiting';
+      if (e.source === 'Span') return 'execution span';
+      if (e.source === 'ApprovalStream') return 'host response, may be automatic';
+      if (e.kind === 'Wait') return 'verified permission wait';
+      if (e.source === 'Log') return 'telemetry log';
+      if (e.source === 'Harness') return 'hook log';
+      return 'journal';
+    };
+
+    function sourceStates(d) {
+      const recorded = d.recordings.length > 0;
+      const hooks = { available: ['Available', 'ok'], partial: ['Partial', 'partial'], missing: ['Not recorded', 'off'], unavailable: ['Unreadable', 'bad'] }[d.sources.hooks] || ['Unknown', 'off'];
+      return {
+        Journal: d.sources.journal ? ['Available', 'ok'] : ['Unreadable', 'bad'],
+        Span: d.sources.otlpTraces ? ['Available', 'ok'] : [recorded ? 'Not received' : 'No recording', 'off'],
+        Log: d.sources.otlpLogs ? ['Available', 'ok'] : [recorded ? 'Not received' : 'No recording', 'off'],
+        ApprovalStream: d.sources.approvalStream ? ['Available', 'ok'] : ['Not observed', 'off'],
+        Harness: hooks,
+      };
+    }
+
+    function renderTiming() {
+      const host = body.querySelector('[data-role="view"]');
+      if (!host) return;
+      const { s } = state;
+      const t = state.timing;
+      if (!t) { host.innerHTML = loading('timing'); return; }
+      if (!t.data) {
+        host.innerHTML = `${failure(t.error, false)}<div class="lx-more"><button class="lx-btn" type="button" data-action="timing-retry">Try again</button></div>`;
+        host.querySelector('[data-action="timing-retry"]').addEventListener('click', loadTiming);
+        return;
+      }
+      const d = t.data;
+      const aligned = d.revision === s.revision;
+      const states = sourceStates(d);
+      const events = [
+        ...d.events.map((e) => ({ ...e })),
+        ...d.approvals.map((a) => ({
+          source: 'ApprovalStream', kind: 'Approval', run: a.run, start: a.start, end: a.end ?? a.start,
+          elapsedMs: a.end == null ? null : a.end - a.start, outcome: a.resolution, clock: a.clock, pending: a.pending,
+          label: a.pending ? 'Awaiting host response' : 'Host response',
+        })),
+      ].sort((a, b) => a.start - b.start || (a.end ?? a.start) - (b.end ?? b.start));
+      events.forEach((e, i) => { e.i = i; });
+      const t0 = events.length ? events[0].start : null;
+      const t1 = events.reduce((m, e) => Math.max(m, e.end ?? e.start), t0 ?? 0);
+      const span = Math.max(1, t1 - (t0 ?? t1));
+      const runs = d.recordings;
+      const fact = (label, value, note) => `<div class="lx-fact"><dt>${label}</dt><dd><span class="lx-fact-value">${value}</span><span class="lx-fact-note">${note}</span></dd></div>`;
+      const launch = runs.length === 1
+        ? fact('Launch wall time', esc(runs[0].wallMs == null ? (runs[0].live ? 'Running' : 'Unavailable') : elapsed(runs[0].wallMs)), esc(`launch #${runs[0].id}${runs[0].sessionCount > 1 ? ` · covers ${runs[0].sessionCount} sessions` : ''} · off the journal scale`))
+        : runs.length ? fact('Launch wall time', `${runs.length} launches`, 'listed below · off the journal scale') : fact('Launch wall time', 'No recorded launch', esc(RECORDING[d.recordingStatus] || ''));
+      const wait = d.permissionWait;
+      const hostR = d.hostResponse;
+      const facts = `<dl class="lx-card lx-facts">
+          ${fact('Journal span', esc(elapsed(d.journalSpanMs)), 'first to last journal activity')}
+          ${launch}
+          ${fact('Permission wait', esc(elapsed(wait.elapsedMs)), wait.samples ? `${count(wait.samples)} verified wait span${wait.samples === 1 ? '' : 's'}, overlaps merged` : 'no verified wait span')}
+          ${fact('Host response', esc(elapsed(hostR.elapsedMs)), hostR.pending == null ? 'no approval stream' : `host replies, may be automatic${hostR.pending ? ` · ${count(hostR.pending)} pending` : ''}`)}
+        </dl>`;
+      const tickCount = 4;
+      const ticks = events.length ? Array.from({ length: tickCount + 1 }, (_, k) => {
+        const at = t0 + (span * k) / tickCount;
+        return `<span style="left:${(k / tickCount) * 100}%"><b>${esc(k ? `+${elapsed(at - t0)}` : '0')}</b>${clock(at)}</span>`;
+      }).join('') : '';
+      const mark = (e) => {
+        const left = ((e.start - t0) / span) * 100;
+        const width = e.end != null && e.end > e.start ? ((e.end - e.start) / span) * 100 : 0;
+        const cls = ['lx-mark', width ? 'lx-mark-interval' : 'lx-mark-point'];
+        if (e.kind === 'Wait' || e.source === 'ApprovalStream') cls.push('lx-mark-wait');
+        if (failed(e)) cls.push('lx-mark-failed');
+        if (e.source === 'Journal' && e.kind === 'Model') cls.push('lx-mark-request');
+        return `<i class="${cls.join(' ')}" data-event="${e.i}" style="left:${left.toFixed(3)}%${width ? `;width:${width.toFixed(3)}%` : ''}"></i>`;
+      };
+      const lanes = LANES.map(([key, name]) => {
+        const items = events.filter((e) => e.source === key);
+        const [label, tone] = states[key];
+        return `<div class="lx-lane"><div class="lx-lane-name"><span>${name}</span><span class="lx-source lx-source-${tone}">${label}</span></div>
+          <div class="lx-track">${items.length ? items.map(mark).join('') : `<span class="lx-track-empty">${tone === 'ok' ? 'No events in this session' : 'No events'}</span>`}</div></div>`;
+      }).join('');
+      const slow = events.filter((e) => e.elapsedMs != null && !(e.source === 'Journal' && e.kind === 'Model')).sort((a, b) => b.elapsedMs - a.elapsedMs).slice(0, 8);
+      const checks = events.filter((e) => e.kind === 'Hook' || e.kind === 'Command');
+      const checkFails = checks.filter(failed);
+      const evLink = (e, text) => `<a href="#ev-${e.i}" data-event-link="${e.i}">${esc(text)}</a>`;
+      const present = LANES.filter(([key]) => events.some((e) => e.source === key));
+      const filter = present.some(([key]) => key === state.timingFilter) ? state.timingFilter : 'all';
+      const listed = filter === 'all' ? events : events.filter((e) => e.source === filter);
+      const label = (e) => {
+        const m = aligned && e.source === 'Journal' && e.kind === 'Model' ? /^Request #(\d+)$/.exec(e.label) : null;
+        const q = m && s.requests[Number(m[1]) - 1];
+        return q ? `<a href="${esc(requestHref(q.key))}" data-key="${esc(q.key)}">${esc(e.label)}</a>` : esc(e.label);
+      };
+      const notes = [
+        'Elapsed time starts at the first observed event. Points are timestamps; bars are recorded intervals. Gaps stay blank: Lens does not infer active time from them.',
+        'Journal call → result time includes everything between the call and its result, waiting too. Execution spans come from native telemetry.',
+        'A host response can be automatic, so it describes the host rather than a person.',
+      ];
+      if (!aligned) notes.unshift('Timing was read from a different journal revision than Context, so request events are not linked. Use Refresh to align them.');
+      host.innerHTML = `${t.error ? `<div class="lx-notice lx-notice-error" role="status">${ICON.warn}<span>${esc(`Timing refresh failed: ${t.error.message}. Showing the last successful read.`)}</span></div>` : ''}
+        ${facts}
+        <section class="lx-card" aria-labelledby="timeline-title">
+          <div class="lx-card-head"><h2 id="timeline-title">Observed timeline</h2><span class="lx-sub">${events.length ? `${count(events.length)} events over ${esc(elapsed(t1 - t0))}` : 'No observed events'}</span>
+            <div class="lx-card-head-end lx-legend"><span><span class="lx-swatch lx-mark-point-key" aria-hidden="true"></span>Point</span><span><span class="lx-swatch" style="background:var(--colors-series1)" aria-hidden="true"></span>Interval</span><span><span class="lx-swatch" style="background:var(--colors-series4)" aria-hidden="true"></span>Wait or host response</span><span><span class="lx-swatch" style="background:var(--colors-status-critical)" aria-hidden="true"></span>Failed or denied</span></div></div>
+          <div class="lx-timeline" data-role="timeline">${lanes}${events.length ? `<div class="lx-lane lx-axis"><div></div><div class="lx-ticks">${ticks}</div></div>` : ''}</div>
+          <div class="lx-footnote">${notes.map(esc).join(' ')}</div>
+        </section>
+        <div class="lx-grid">
+          <section class="lx-card lx-span-7" aria-labelledby="slow-title"><div class="lx-card-head"><h2 id="slow-title">Longest intervals</h2><span class="lx-sub">What each interval measures is stated beside it</span></div>
+            ${slow.length ? `<table class="lx-table lx-static"><tbody>${slow.map((e) => `<tr><td class="lx-ev-call">${evLink(e, e.label)}<span class="lx-row-meta">${esc(describe(e))}</span></td><td class="lx-num lx-right">${esc(elapsed(e.elapsedMs))}</td><td>${e.outcome ? esc(OUTCOME[e.outcome] || e.outcome) : '<span class="lx-muted">—</span>'}</td></tr>`).join('')}</tbody></table>` : '<p class="lx-secondary">No measured interval in this session.</p>'}</section>
+          <section class="lx-card lx-span-5" aria-labelledby="checks-title"><div class="lx-card-head"><h2 id="checks-title">Hooks and checks</h2><span class="lx-sub">${checks.length ? `${count(checks.length)} observed · ${count(checkFails.length)} failed` : states.Harness[0]}</span></div>
+            ${checks.length ? `<table class="lx-table lx-static"><tbody>${[...checkFails, ...checks.filter((e) => !failed(e))].slice(0, 8).map((e) => `<tr><td class="lx-ev-call">${evLink(e, e.label)}<span class="lx-row-meta">${esc(e.kind === 'Hook' ? 'hook' : 'check command')} · ${clock(e.start)}</span></td><td>${e.outcome ? `<span class="${failed(e) ? 'lx-outcome-bad' : ''}">${esc(OUTCOME[e.outcome] || e.outcome)}</span>` : '<span class="lx-muted">no outcome</span>'}</td></tr>`).join('')}</tbody></table>${checks.length > 8 ? `<p class="lx-footnote">${count(checks.length - 8)} more in the event list.</p>` : ''}` : `<p class="lx-secondary">${d.sources.hooks === 'missing' ? 'No hook log for this session.' : d.sources.hooks === 'unavailable' ? 'The hook log could not be read.' : 'No hook or check command observed.'}</p>`}</section>
+        </div>
+        <section class="lx-card" aria-labelledby="events-title">
+          <div class="lx-card-head"><h2 id="events-title">Observed events</h2><span class="lx-sub">Chronological</span>
+            <div class="lx-card-head-end"><div class="lx-seg" role="group" aria-label="Event source" data-role="event-filter"><button type="button" data-value="all" aria-pressed="${filter === 'all'}">All</button>${present.map(([key, name]) => `<button type="button" data-value="${key}" aria-pressed="${filter === key}">${name}</button>`).join('')}</div></div></div>
+          <div class="lx-table-scroll lx-event-list" role="region" tabindex="0" aria-labelledby="events-title">
+            <table class="lx-table lx-static"><thead><tr><th scope="col" class="lx-right">Elapsed</th><th scope="col">Time</th><th scope="col">Event</th><th scope="col" class="lx-right">Duration</th><th scope="col">Source</th><th scope="col">Outcome</th></tr></thead>
+            <tbody>${listed.length ? listed.map((e) => `<tr id="ev-${e.i}" tabindex="-1"${failed(e) ? ' class="lx-row-bad"' : ''}><td class="lx-num lx-right">${esc(elapsed(e.start - t0))}</td><td class="lx-num lx-muted">${clock(e.start)}</td>
+              <td class="lx-ev-call">${label(e)}${e.elapsedMs != null ? `<span class="lx-row-meta">${esc(describe(e))}</span>` : ''}</td>
+              <td class="lx-num lx-right">${e.elapsedMs == null ? (e.pending ? 'pending' : '<span class="lx-muted">—</span>') : esc(elapsed(e.elapsedMs))}</td>
+              <td>${esc(LANE_NAME[e.source] || e.source)}${e.clock === 'stream-arrival' ? '<span class="lx-row-meta">stream arrival time</span>' : ''}</td>
+              <td>${e.outcome ? `<span class="${failed(e) ? 'lx-outcome-bad' : ''}">${esc(OUTCOME[e.outcome] || e.outcome)}</span>` : '<span class="lx-muted">—</span>'}</td></tr>`).join('')
+              : '<tr><td colspan="6"><div class="lx-empty">No observed events</div></td></tr>'}</tbody></table></div>
+        </section>
+        ${runs.length ? `<section class="lx-card" aria-labelledby="runs-title"><div class="lx-card-head"><h2 id="runs-title">Recorded launches</h2><span class="lx-sub">A launch can include several sessions; its wall time covers the whole client process</span></div>
+          <div class="lx-table-scroll"><table class="lx-table lx-static"><thead><tr><th scope="col">Launch</th><th scope="col">Started</th><th scope="col" class="lx-right">Wall time</th><th scope="col" class="lx-right">Sessions</th><th scope="col">Status</th><th scope="col">Telemetry</th><th scope="col">Versions</th></tr></thead>
+          <tbody>${runs.map((r) => `<tr><td class="lx-num">#${r.id}</td><td class="lx-num">${stamp(r.started)}</td><td class="lx-num lx-right">${esc(r.wallMs == null ? (r.live ? 'running' : '—') : elapsed(r.wallMs))}</td><td class="lx-num lx-right">${count(r.sessionCount)}</td>
+            <td>${esc(r.status)}${r.exitCode != null && r.exitCode !== 0 ? `<span class="lx-row-meta">exit ${r.exitCode}</span>` : ''}</td>
+            <td>${r.captureRequested ? esc([r.logsReceived ? 'logs' : null, r.tracesReceived ? 'traces' : null].filter(Boolean).join(' + ') || 'none received') : 'not requested'}${r.rejected ? `<span class="lx-row-meta">${count(r.rejected)} rejected</span>` : ''}</td>
+            <td class="lx-mono lx-secondary">${esc([r.clientVersion && `client ${r.clientVersion}`, r.harnessVersion && `harness ${r.harnessVersion}`, r.kernelVersion && `kernel ${r.kernelVersion}`].filter(Boolean).join(' · ') || '—')}</td></tr>`).join('')}</tbody></table></div></section>` : ''}`;
+      host.querySelectorAll('[data-role="event-filter"] button').forEach((b) => b.addEventListener('click', () => {
+        state.timingFilter = b.dataset.value;
+        renderTiming();
+        body.querySelector(`[data-role="event-filter"] [data-value="${b.dataset.value}"]`)?.focus();
+      }));
+      const timeline = host.querySelector('[data-role="timeline"]');
+      timeline.addEventListener('mousemove', (ev) => {
+        const m = ev.target.closest?.('[data-event]');
+        if (!m) { tooltip(null); return; }
+        const e = events[Number(m.dataset.event)];
+        tooltip(`<b>${esc(e.label)}</b><div class="lx-tt-muted">${esc(LANE_NAME[e.source] || e.source)} · ${esc(describe(e))}</div>${ttRow('at', `+${esc(elapsed(e.start - t0))} · ${clock(e.start)}`)}${e.elapsedMs != null ? ttRow('duration', esc(elapsed(e.elapsedMs))) : ''}${e.outcome ? ttRow('outcome', esc(OUTCOME[e.outcome] || e.outcome)) : ''}<div class="lx-tt-muted">Click to find it in the list</div>`, ev);
+      });
+      timeline.addEventListener('mouseleave', () => tooltip(null));
+      timeline.addEventListener('click', (ev) => {
+        const m = ev.target.closest?.('[data-event]');
+        if (m) focusEvent(Number(m.dataset.event));
+      });
+    }
+
+    function focusEvent(i) {
+      let row = body.querySelector(`#ev-${i}`);
+      if (!row && state.timingFilter !== 'all') { state.timingFilter = 'all'; renderTiming(); row = body.querySelector(`#ev-${i}`); }
+      if (!row) return;
+      body.querySelectorAll('.lx-event-list tr.lx-hot').forEach((r) => r.classList.remove('lx-hot'));
+      row.classList.add('lx-hot');
+      const list = row.closest('.lx-event-list');
+      list.scrollTop = row.offsetTop - list.clientHeight / 3;
+      list.scrollIntoView({ block: 'nearest' });
+      row.focus({ preventScroll: true });
+    }
+
+    // ------------------------------------------------------------ shared events
+    body.addEventListener('click', (e) => {
+      if (e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      const req = e.target.closest('a[data-key]');
+      if (req) {
+        e.preventDefault();
+        const fromTree = !!req.closest('[data-role="tree"]');
+        select(req.dataset.key, fromTree ? { reveal: true } : { focus: 'change' });
+        if (fromTree) body.querySelector(`[data-req="${state.s.byKey.get(req.dataset.key)?.n}"]`)?.focus({ preventScroll: true });
+        return;
+      }
+      const tab = e.target.closest('.lx-tabs a[data-view]');
+      if (tab) { e.preventDefault(); switchView(tab.dataset.view); return; }
+      const jump = e.target.closest('[data-jump="evidence"]');
+      if (jump) {
+        e.preventDefault();
+        const title = body.querySelector('#evidence-title');
+        title?.closest('section').scrollIntoView({ block: 'start' });
+        title?.focus({ preventScroll: true });
+        return;
+      }
+      const ev = e.target.closest('[data-event-link]');
+      if (ev) { e.preventDefault(); focusEvent(Number(ev.dataset.eventLink)); return; }
+      if (e.target.closest('[data-action="dismiss"]')) { showNotice(null); return; }
+      if (e.target.closest('[data-action="copy"]')) {
+        const done = () => status(root, 'Session ID copied');
+        if (navigator.clipboard) navigator.clipboard.writeText(state.s.id).then(done, () => status(root, 'Copy failed', false));
+        return;
+      }
+      const it = e.target.closest('.lx-it');
+      if (it) {
+        const t = Number(it.dataset.turn);
+        if (state.open.has(t)) state.open.delete(t); else state.open.add(t);
+        renderTree();
+        return;
+      }
+      const rq = e.target.closest('.lx-rq');
+      if (rq) {
+        const q = state.s.requests[Number(rq.dataset.req) - 1];
+        if (q === current() && q.issued.length) {
+          if (state.openReq.has(q.n)) state.openReq.delete(q.n); else state.openReq.add(q.n);
+          renderTree();
+          return;
+        }
+        select(q.key);
+      }
     });
-    window.addEventListener('resize', () => state && renderChart());
+
+    document.addEventListener('keydown', (e) => {
+      if (!state.s?.requests.length || state.view !== 'context') return;
+      if (e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return;
+      if (e.target.closest?.('input, select, textarea, .lx-tabs, .lx-seg')) return;
+      const q = current();
+      const inChart = !!e.target.closest?.('[data-role="chart"]');
+      const last = state.s.requests.length;
+      let n = null;
+      if (e.key === 'ArrowRight') n = q.n + 1;
+      else if (e.key === 'ArrowLeft') n = q.n - 1;
+      else if (inChart && e.key === 'Home') n = 1;
+      else if (inChart && e.key === 'End') n = last;
+      if (n == null || n < 1 || n > last || n === q.n) return;
+      e.preventDefault();
+      const inTree = !!e.target.closest?.('[data-role="tree"]');
+      select(state.s.requests[n - 1].key, { reveal: true, focus: inChart ? 'chart' : null });
+      if (inTree) body.querySelector(`[data-req="${n}"]`)?.focus({ preventScroll: true });
+    });
+    let resizeFrame = 0;
+    window.addEventListener('resize', () => {
+      cancelAnimationFrame(resizeFrame);
+      resizeFrame = requestAnimationFrame(() => { if (state.s?.requests.length && state.view === 'context') renderChart(); });
+    });
     load();
   }
 
@@ -673,9 +1350,9 @@
   }
 
   function stepChart(host, s, selected, stack, onSelect) {
-    const W = host.clientWidth || 1360;
-    const H = 320;
-    const m = { l: 56, r: 16, t: 30, b: 30 };
+    const W = host.clientWidth || 860;
+    const H = 236;
+    const m = { l: 48, r: 8, t: 24, b: 24 };
     const reqs = s.requests;
     const N = Math.max(2, reqs.length);
     const ceiling = Math.max(...reqs.map((q) => q.window || 0));
@@ -690,9 +1367,9 @@
       const label = x1 - x0 > 22 ? `<text x="${(x0 + x1) / 2}" y="${m.t - 10}" text-anchor="middle" class="lx-annot">${it.turn || '·'}</text>` : '';
       return `<rect class="lx-band${k % 2 ? ' lx-band-odd' : ''}" data-turn="${it.turn}" x="${x0}" y="${m.t}" width="${x1 - x0}" height="${y(0) - m.t}"/>${label}<line class="lx-step" x1="${x0}" x2="${x0}" y1="${y(0)}" y2="${y(0) + 6}"/>`;
     }).join('');
-    // Segments break at compactions.
+    // The line breaks across a compaction or a model change.
     const segments = [];
-    for (const q of reqs) { if (!segments.length || q.segmentStart) segments.push([]); segments[segments.length - 1].push(q); }
+    for (const q of reqs) { if (!segments.length || q.segmentStart || q.modelChanged) segments.push([]); segments[segments.length - 1].push(q); }
     const stepPath = (seg, value) => seg.map((q, i) => {
       const xa = m.l + band * (q.n - 1);
       const xb = m.l + band * q.n;
@@ -736,17 +1413,27 @@
     }
     if (run.length) windowSegments.push(run);
     const windows = windowSegments.map((seg) => `<path d="${stepPath(seg, (q) => q.window)}" style="fill:none;stroke:var(--colors-ink-muted);stroke-width:1.5;stroke-dasharray:6 4"/>`).join('');
-    const cuts = s.compactions.map((after) => {
-      const cx = m.l + band * after;
-      return `<line class="lx-cut-line" x1="${cx}" x2="${cx}" y1="${m.t - 4}" y2="${y(0)}"/><text class="lx-cut-label" transform="translate(${cx - 6} ${m.t + 8}) rotate(-90)" text-anchor="end">compacted</text>`;
+    // Observed boundaries: a labelled dashed line before the first request
+    // of the new segment, model or request source.
+    const BREAKS = { compaction: 'compacted', 'model-change': 'model', 'compaction-and-model-change': 'compacted · model', 'request-source-change': 'source' };
+    let lastLabel = -Infinity;
+    const cuts = reqs.filter((q) => q.n > 1 && BREAKS[q.boundary]).map((q) => {
+      const cx = m.l + band * (q.n - 1);
+      const label = cx - lastLabel > 16 ? `<text class="lx-cut-label" transform="translate(${cx - 4} ${m.t + 6}) rotate(-90)" text-anchor="end">${BREAKS[q.boundary]}</text>` : '';
+      if (label) lastLabel = cx;
+      return `<line class="lx-cut-line${q.boundary === 'request-source-change' ? ' lx-cut-soft' : ''}" x1="${cx}" x2="${cx}" y1="${m.t}" y2="${y(0)}"><title>#${q.n} · ${esc(BOUNDARY[q.boundary])}</title></line>${label}`;
     }).join('');
-    const followMarks = (s.followups || []).map((f) => `<path class="lx-followup-mark" d="M${x(f.n - 1) - 5} ${m.t - 2} L${x(f.n - 1) + 5} ${m.t - 2} L${x(f.n - 1)} ${m.t + 6} Z"><title>Follow-up before #${f.n}: ${esc(f.text)}</title></path>`).join('');
-    const every = Math.max(1, Math.ceil(reqs.length / 12));
-    const xTicks = reqs.filter((_, i) => i % every === 0).map((q) => `<text x="${x(q.n - 1)}" y="${H - 8}" text-anchor="middle">#${q.n}</text>`).join('');
+    const followMarks = (s.followups || []).map((f) => `<path class="lx-followup-mark" d="M${x(f.n - 1) - 4} ${m.t - 6} L${x(f.n - 1) + 4} ${m.t - 6} L${x(f.n - 1)} ${m.t} Z"><title>Follow-up before #${f.n}: ${esc(f.text)}</title></path>`).join('');
+    const every = Math.max(1, Math.ceil(reqs.length / Math.max(4, Math.floor((W - m.l) / 72))));
+    const xTicks = reqs.filter((_, i) => i % every === 0).map((q) => `<text x="${x(q.n - 1)}" y="${H - 6}" text-anchor="middle">#${q.n}</text>`).join('');
     const sel = reqs[selected - 1];
-    host.innerHTML = `<svg class="lx-chart" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Context by request">
+    const sx = x(sel.n - 1);
+    host.innerHTML = `<svg class="lx-chart" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" aria-hidden="true">
       ${bands}${grid}${marks}${windows}${cuts}${followMarks}
-      <rect x="${m.l + band * (sel.n - 1)}" y="${m.t}" width="${Math.max(2, band)}" height="${y(0) - m.t}" style="fill:none;stroke:var(--colors-accent);stroke-width:2"/>
+      <rect class="lx-sel-band" x="${m.l + band * (sel.n - 1)}" y="${m.t}" width="${Math.max(2, band)}" height="${y(0) - m.t}"/>
+      <line class="lx-selected-line" x1="${sx}" x2="${sx}" y1="${m.t}" y2="${y(0)}"/>
+      <circle class="lx-sel-dot" cx="${sx}" cy="${y(sel.input)}" r="5"/>
+      <text class="lx-sel-label" x="${Math.min(W - m.r - 4, Math.max(m.l + 4, sx))}" y="${Math.max(m.t + 12, y(sel.input) - 10)}" text-anchor="${sx > W - 80 ? 'end' : sx < m.l + 80 ? 'start' : 'middle'}">#${sel.n} · ${tok(sel.input)}</text>
       <line class="lx-axis-line" x1="${m.l}" x2="${W - m.r}" y1="${y(0)}" y2="${y(0)}"/>${xTicks}
       <line class="lx-crosshair" data-role="cross" x1="0" x2="0" y1="${m.t}" y2="${y(0)}" style="display:none"/>
       <rect class="lx-hit" x="${m.l}" y="${m.t}" width="${W - m.l - m.r}" height="${y(0) - m.t}"/>
@@ -762,15 +1449,15 @@
     hit.addEventListener('mousemove', (ev) => {
       const q = reqs[at(ev)];
       cross.setAttribute('x1', x(q.n - 1)); cross.setAttribute('x2', x(q.n - 1)); cross.style.display = '';
-      tooltip(`<b>Request #${q.n}</b> · iteration ${q.turn || '—'}<div class="lx-tt-muted">${esc(clip(q.prompt, 52))}</div>${ttRow('input', tok(q.input))}${q.window ? ttRow(q.windowSource === 'baseline' ? 'reference window' : 'window', `${pct(q.input / q.window)} of ${tok(q.window)}`) : ''}${ttRow('change', q.comparable ? signed(q.delta) : esc(q.boundary || 'unavailable'))}${ttRow('tool calls', q.issued.length ? esc(q.issued.map((c) => c.tool).join(', ')) : 'none recorded')}${(s.followupsAt?.get(q.n) || []).map((f) => ttRow('follow-up', esc(clip(f.text, 40)))).join('')}${ttRow('time', clock(q.at))}`, ev);
+      tooltip(`<b>Request #${q.n}</b> · iteration ${q.turn || '—'}<div class="lx-tt-muted">${esc(clip(q.prompt, 52))}</div>${ttRow('input', tok(q.input))}${q.window ? ttRow(q.windowSource === 'baseline' ? 'reference window' : 'window', `${pct(q.input / q.window)} of ${tok(q.window)}`) : ''}${ttRow('change', q.comparable ? signed(q.delta) : esc(BOUNDARY[q.boundary] || 'unavailable'))}${ttRow('tool calls', q.issued.length ? esc(q.issued.map((c) => c.tool).join(', ')) : 'none recorded')}${(s.followupsAt?.get(q.n) || []).map((f) => ttRow('follow-up', esc(clip(f.text, 40)))).join('')}${ttRow('time', clock(q.at))}`, ev);
     });
     hit.addEventListener('mouseleave', () => { cross.style.display = 'none'; tooltip(null); });
     hit.addEventListener('click', (ev) => onSelect(reqs[at(ev)].n));
     return windowSegments.length > 0;
   }
 
-  window.Lens = { sessions: sessionsPage, session: sessionPageV2 };
+  window.Lens = { sessions: sessionsPage, session: sessionPage };
   const app = document.querySelector('[data-lens-page]');
   if (app?.dataset.lensPage === 'sessions') sessionsPage(app);
-  if (app?.dataset.lensPage === 'session') sessionPageV2(app);
+  if (app?.dataset.lensPage === 'session') sessionPage(app);
 })();

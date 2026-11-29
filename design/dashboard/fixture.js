@@ -261,12 +261,50 @@
       largestRise: rise ? { n: rise.n, key: rise.key, delta: rise.delta } : null,
       followups: tiny ? [] : turns.slice(1, 3).map((t, k) => ({ n: requests.find((q) => q.turn === t.n + 1 - 1)?.n + 2 + k, text: k ? 'And keep the old layout as a fallback' : 'Also check the dark theme' })).filter((x) => x.n && x.n <= requests.length),
       membership: client === 'claude' ? 'snapshot' : 'journal-order',
-      pendingFollowups: [],
-      gaps: { unmatched: 0, partial: 0, unassignedCalls: 0 },
+      pendingFollowups: evidenceCase ? [{ text: 'Then rerun the screenshots' }] : [],
+      gaps: evidenceCase ? { unmatched: 1, partial: 0, unassignedCalls: 0 } : { unmatched: 0, partial: 0, unassignedCalls: 0 },
     };
   }
 
   const DETAILS_V2 = ROWS.map(buildV2);
+
+  // Errors mirror the API: an HTTP status and a stable `code`.
+  const fail = (status, code, message) => Object.assign(new Error(message), { status, code });
+
+  // Board scenarios for Refresh, chosen with ?fixture=… on a session frame:
+  //   append    each Refresh appends one request and a new revision
+  //   rewrite   each Refresh rewrites the journal: every request key changes
+  //   fail-once the first Refresh fails, later ones succeed
+  //   missing   the session ID is unknown (session-unavailable)
+  // ?request=<key> opens a saved request link; an unknown key falls back.
+  const scenario = new URLSearchParams(location.search).get('fixture');
+  const reads = new Map();
+  function revise(d, read) {
+    if (!read || !['append', 'rewrite'].includes(scenario)) return d;
+    if (scenario === 'rewrite') {
+      const key = (q) => `${d.short}/r${read}/${q.n}`;
+      const remap = (k) => (k ? k.replace(/\/(?:r\d+\/)?(\d+)$/, (_, n) => `/r${read}/${n}`) : k);
+      const requests = d.requests.map((q) => ({
+        ...q, key: key(q),
+        issued: q.issued.map((c) => ({ ...c, fromKey: remap(c.fromKey), toKey: remap(c.toKey) })),
+      }));
+      return { ...d, revision: `fixture-rewrite-${read}`, requests, largestRise: d.largestRise && { ...d.largestRise, key: key(d.largestRise) } };
+    }
+    const requests = [...d.requests];
+    for (let k = 0; k < read; k++) {
+      const last = requests.at(-1);
+      const n = last.n + 1;
+      const input = last.input + 900 + k * 40;
+      requests.push({
+        ...last, n, key: `${d.short}/${n}`, at: last.at + MIN, input, delta: input - last.input,
+        comparable: true, boundary: null, segmentStart: false, modelChanged: false, issued: [],
+        ctx: { ...last.ctx, remainder: last.ctx.remainder + 900 + k * 40 },
+      });
+    }
+    return { ...d, revision: `fixture-append-${read}`, requests, last: requests.at(-1).at, ranges: [...d.ranges, ...requests.slice(d.requests.length).map(() => d.ranges.at(-1))] };
+  }
+  const current = new Map();
+  const find = (id) => DETAILS_V2.find((x) => x.id === id || x.short === id);
 
   window.LensFixture = {
     sessions({ period = '7d', client = 'all', state } = {}) {
@@ -276,12 +314,15 @@
         .map((d) => summary(d, NOW - days * 1440 * MIN));
       return { now: NOW, periodStart: Number.isFinite(days) ? NOW - days * 1440 * MIN : null, sessions, empty: 0, unreadable: 0, roots: 2 };
     },
+    // n is the ordinal lookup; request (a key) takes precedence, as in the API.
     context(id, n, revision, request) {
-      const d = DETAILS_V2.find((x) => x.id === id || x.short === id) || DETAILS_V2[0];
-      if (revision != null && revision !== d.revision) throw new Error('session-changed');
+      const base = find(id);
+      if (!base) throw fail(404, 'session-unavailable', 'The session is unavailable.');
+      const d = current.get(base.id) || base;
+      if (revision != null && revision !== d.revision) throw fail(409, 'session-changed', 'The session changed. Refresh it before reopening the request.');
       if (request != null) n = d.requests.find((q) => q.key === request)?.n;
       const q = d.requests[n - 1];
-      if (!q) throw new Error('request-unavailable');
+      if (!q) throw fail(404, 'request-unavailable', 'The selected request is unavailable.');
       const [from, to] = d.ranges[n - 1] || [0, 0];
       const before = d.requests[n - 2];
       const change = { from: before?.n, fromKey: before?.key, reportedDelta: q.delta, boundary: q.boundary };
@@ -310,11 +351,20 @@
       };
     },
     session(id) {
-      const found = DETAILS_V2.find((d) => d.id === id || d.short === id) || DETAILS_V2[0];
-      return found;
+      const base = find(id);
+      if (!id) throw fail(400, 'session-id-required', 'A session ID is required.');
+      if (!base || scenario === 'missing') throw fail(404, 'session-unavailable', 'The session is unavailable.');
+      const read = reads.get(base.id) ?? 0;
+      reads.set(base.id, read + 1);
+      if (scenario === 'fail-once' && read === 1) throw fail(500, null, 'The journal could not be read (board scenario).');
+      const d = revise(base, read);
+      current.set(base.id, d);
+      return d;
     },
     timing(id) {
-      const d = this.session(id);
+      const base = find(id);
+      if (!base) throw fail(404, 'session-unavailable', 'The session is unavailable.');
+      const d = current.get(base.id) || base;
       const measured = d.short === 'c41d8e';
       const start = d.requests[0].at;
       return {
@@ -326,7 +376,7 @@
           harnessVersion: null, kernelVersion: null,
         }] : [],
         sources: { journal: true, hooks: measured ? 'partial' : 'missing', otlpLogs: measured, otlpTraces: false, approvalStream: measured },
-        permissionWait: { samples: 0, elapsedMs: null },
+        permissionWait: measured ? { samples: 1, elapsedMs: 9400 } : { samples: 0, elapsedMs: null },
         hostResponse: { pending: measured ? 0 : null, elapsedMs: measured ? 2600 : null },
         approvals: measured ? [{ run: 8, start, end: start + 2600, clock: 'native', resolution: 'allow', pending: false }] : [],
         events: [
@@ -346,6 +396,12 @@
           ...(measured ? [{
             source: 'Harness', run: null, kind: 'Hook', start, end: start,
             elapsedMs: null, outcome: 'Ok', label: 'Guide observed',
+          }, {
+            source: 'Journal', run: null, kind: 'Command', start: d.requests[3].at, end: d.requests[3].at + 42000,
+            elapsedMs: 42000, outcome: 'Failed', label: 'make check',
+          }, {
+            source: 'Log', run: 8, kind: 'Wait', start: d.requests[2].at, end: d.requests[2].at + 9400,
+            elapsedMs: 9400, outcome: 'Allowed', label: 'Permission wait',
           }, {
             source: 'Log', run: 8, kind: 'Turn', start: d.requests[4].at, end: d.requests[6].at,
             elapsedMs: d.requests[6].at - d.requests[4].at, outcome: 'Ok', label: 'Turn completed',

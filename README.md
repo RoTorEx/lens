@@ -19,21 +19,25 @@ takes no options: choose the period, client and session in the browser. The
 server answers only requests addressed to that loopback host and sends no
 cross-origin headers.
 
-- **Sessions** lists the indexed journals for a period and client, with a
-  search, a peak scatter against the 150k inspection threshold, the projects
-  with the most sessions and a sortable table. Click a row or a point to open
-  the session.
-- **Session** shows the session as iterations: one user message and every
-  request until the next. The chart draws input per request as steps over
-  shaded iteration bands, with each compaction as a labelled reset and the
-  window when it is known; Composition stacks the estimated categories for
-  Claude. The panel on the right breaks down the selected request like
-  `/context`: a window grid and categories that expand into startup groups,
-  tools, files and commands. The tree lists iterations, their requests and
-  the tools each request called, in order, with result sizes. Click the
-  chart or a request, or use ← and →, to select a request.
+- **Sessions** starts with the searchable, sortable session list. Choose
+  a period and client, then open a session by name. Automated reviews are
+  hidden by default. Show all includes them. The Sessions breadcrumb
+  returns to the same filters, sort and focused row.
+- **Context** shows input by request, selected before and after counts,
+  category estimates and the largest linked call. Select a request on the
+  chart, pick it by number or use ← and →. Follow a tool link to trace the
+  issuing and receiving requests. The evidence separates argument and result
+  estimates and labels attachments and sources. The tree shows the newest
+  iterations first, with follow-ups inside their original iteration. Composition
+  expands the selected request into startup groups, tools, files and commands.
+- **Timing** locates observed events on source lanes. Inspect launch wall
+  time, the journal span, measured waits, host replies, long intervals,
+  hooks and check outcomes. Click an event to find its entry and its
+  source. Request events open Context when both views use the same revision.
 
-Refresh rereads the journals. The dashboard follows the system theme and has a
+Refresh rereads the journals and keeps the selected request when it remains
+available. After a transient failure, the dashboard shows the last successful
+read and the error. The dashboard follows the system theme and has a
 light/dark toggle.
 
 ## Terminal viewer

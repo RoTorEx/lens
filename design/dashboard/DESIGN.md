@@ -131,8 +131,12 @@ system theme and offers a light/dark toggle.
   (blue), Claude Code `series2` (orange).
 - `structure1`/`structure2` fill non-leaf nodes in the call tree (session,
   turn, request).
-- Status colours are reserved for the 150k inspection threshold and
-  failures. They always appear with an icon and a label.
+- Status colours are reserved for warnings and failures (a failed check, a
+  denied approval, a failed refresh). They always appear with an icon or
+  glyph and a label. The global 150k inspection threshold is retired.
+- Timing marks: points `inkSecondary`, intervals `series1`, waits and host
+  responses `series4`, failures `statusCritical`; every lane is labelled
+  with its source and coverage, and the event list repeats each mark as text.
 
 ## Data visualisation
 
@@ -173,7 +177,11 @@ zoom over `motion.base` is an open decision. No other motion.
 ## Components
 
 Top bar, page header, filter bar (search, segmented controls, select),
-KPI tile, card, data table with sortable headers, client badge, peak bar,
-sparkline, scatter, growth chart, donut with legend, call tree (icicle),
-detail table, tooltip. Styles live in `components.css` under the `lx-`
+session queue, card, data table with sortable header buttons, client and
+recording badges, tag, notice, tabs, request stepper, growth chart with
+labelled boundaries, signed delta bars with a hatched residual row, next
+evidence block, evidence tables, iteration tree, composition panel, timing
+facts, source lanes, event list, tooltip. KPI tiles, the scatter, the
+sparkline and the peak bar remain in `components.css` for reuse but are no
+longer on the default pages. Styles live in `components.css` under the `lx-`
 prefix; hover, focus, selected and disabled states stay with the component.
