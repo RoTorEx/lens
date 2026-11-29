@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- Explain Qwen background task notifications in Context and link their
+  recorded originating calls. Show unsized attachment changes separately
+  from the token balance.
+
 - Record native Qwen Code and Kimi Code launches. Compare their provider
   counters, journal-order context categories, tool calls and compactions
   beside Codex and Claude Code in Sessions and Context.

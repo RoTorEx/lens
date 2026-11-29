@@ -910,6 +910,10 @@ fn kimi_item(part: &Value, kind: Kind) -> Option<Item> {
 pub(crate) fn provider_inputs(client: Client, record: &Value) -> Vec<Item> {
     match (client, record["type"].as_str()) {
         (Client::Qwen, Some("user")) => {
+            if providers::qwen_notifications(record).is_some() {
+                // The attribution collector supplies these as background results.
+                return Vec::new();
+            }
             let kind = if providers::qwen_user(record) {
                 Kind::Prompt
             } else {

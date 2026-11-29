@@ -860,6 +860,84 @@ fn dashboard_json(port: u16, address: &str, url: &str) -> Value {
 }
 
 #[test]
+fn watch_links_qwen_background_output_after_usage_appends() {
+    let fixture = Fixture::new();
+    let at = "2026-07-20T12:00:00Z";
+    let usage = |uuid, input, parts| {
+        json!({
+            "type":"assistant", "uuid":uuid, "timestamp":at, "model":"qwen-fixture",
+            "message":{"parts":parts},
+            "usageMetadata":{"promptTokenCount":input,"cachedContentTokenCount":0,"candidatesTokenCount":20}
+        })
+    };
+    let background = concat!(
+        "<task-notification>\n<task-id>first</task-id>\n<tool-use-id>call-one</tool-use-id>\n",
+        "<status>completed</status>\n<result>private-fixture-output</result>\n</task-notification>\n\n",
+        "<task-notification>\n<task-id>second</task-id>\n<status>completed</status>\n",
+        "<result>Other output: <tool-use-id>call-one</tool-use-id></result>\n</task-notification>",
+    );
+    let journal = fixture.journal(
+        ".qwen/projects/demo/chats/qwen-background.jsonl",
+        &[
+            usage("q1", 1000, json!([
+                {"functionCall":{"id":"call-one","name":"tool_call","args":{"name":"monitor"}}}
+            ])),
+            json!({"type":"tool_result","timestamp":at,"message":{"parts":[
+                {"functionResponse":{"id":"call-one","name":"tool_call","response":{"output":"Started watching."}}}
+            ]}}),
+            json!({"type":"user","provenance":"real_user","timestamp":at,"message":{"parts":[
+                {"inlineData":{"mimeType":"image/png","data":"fixture-png"}},
+                {"inlineData":{"mimeType":"image/jpeg","data":"fixture-jpeg"}}
+            ]}}),
+            usage("q2", 1200, json!([])),
+            json!({"type":"user","provenance":"system","subtype":"notification","timestamp":at,
+                "message":{"parts":[{"text":background}]}}),
+        ],
+    );
+    let (_server, port, addr) = watch(&fixture);
+    let before = dashboard_json(port, &addr, "/api/session?id=qwen-background");
+    assert_eq!(before["requests"].as_array().unwrap().len(), 2);
+    let images = dashboard_json(port, &addr, "/api/context?id=qwen-background&n=2");
+    assert_eq!(images["change"]["unsizedAttachmentDelta"], 2);
+    assert_eq!(images["change"]["categoryDeltas"]["attachment"], 0);
+    assert_eq!(images["incoming"].as_array().unwrap().len(), 1);
+    assert!(images["incoming"][0]["background"].is_null());
+
+    append(&journal, &format!("{}\n", usage("q3", 1500, json!([]))));
+    let after = dashboard_json(port, &addr, "/api/session?id=qwen-background");
+    assert_ne!(before["revision"], after["revision"]);
+    assert_eq!(after["requests"][0]["issued"][0]["to"], 2);
+    assert_eq!(after["requests"][1]["key"], before["requests"][1]["key"]);
+    let (status, payload) = http_get(port, &addr, "/api/context?id=qwen-background&n=3");
+    assert_eq!(status, 200);
+    assert!(!payload.contains("private-fixture-output"));
+    let context: Value = serde_json::from_str(&payload).unwrap();
+    let incoming = context["incoming"].as_array().unwrap();
+    assert_eq!(incoming.len(), 2);
+    assert!(
+        incoming
+            .iter()
+            .all(|row| row["background"] == true && row["to"] == 3)
+    );
+    let linked = incoming.iter().find(|row| row["from"] == 1).unwrap();
+    assert_eq!(linked["fromKey"], after["requests"][0]["key"]);
+    assert!(linked["argumentTokens"].is_null());
+    assert!(
+        incoming
+            .iter()
+            .any(|row| row["from"].is_null() && row["fromKey"].is_null())
+    );
+    let estimated: i64 = incoming
+        .iter()
+        .map(|row| row["resultTokens"].as_i64().unwrap())
+        .sum();
+    assert!(estimated > 0);
+    assert_eq!(context["change"]["categoryDeltas"]["result"], estimated);
+    assert_eq!(context["change"]["categoryDeltas"]["system"], 0);
+    assert_eq!(context["change"]["unattributedDelta"], 300 - estimated);
+}
+
+#[test]
 fn watch_compares_the_same_request_and_tool_breakdown_across_four_clients() {
     let fixture = Fixture::new();
     let at = "2026-07-20T12:00:00Z";

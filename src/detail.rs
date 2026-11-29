@@ -39,6 +39,7 @@ pub struct Output {
     pub tool: Tool,
     pub issuer: Option<usize>,
     pub estimate: Option<i64>,
+    pub(crate) background: bool,
     attachments: Attachments,
     missing_text: bool,
 }
@@ -62,6 +63,10 @@ pub enum ResultState {
 }
 
 impl Output {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
     pub fn route(&self, received: usize) -> String {
         let source = self
             .issuer
@@ -370,6 +375,7 @@ impl Collector<'_> {
             tool: call.tool.clone(),
             issuer: call.location.map(|(issuer, _)| issuer),
             estimate,
+            background: false,
             attachments: measure.attachments,
             missing_text: measure.missing_text,
         };
@@ -378,6 +384,41 @@ impl Collector<'_> {
         } else {
             self.data.unmatched += 1;
             self.data.unlinked_outputs.push(output);
+        }
+    }
+
+    fn qwen_background(&mut self, offset: i64, notices: Vec<providers::QwenNotification<'_>>) {
+        let Some(request) = recipient(
+            Client::Qwen,
+            self.requests,
+            self.compactions,
+            offset,
+            offset,
+        ) else {
+            return;
+        };
+        let bpe = o200k_base_singleton();
+        for (slot, notice) in notices.into_iter().enumerate() {
+            let source = notice.call_id.and_then(|id| self.calls.get(id));
+            let name = "Background task output";
+            let description = source.map_or_else(
+                || name.to_owned(),
+                |call| format!("{name} · {}", call.tool.description),
+            );
+            self.data.by_request[request].push(Output {
+                id: format!("background:{offset}:{slot}"),
+                tool: Tool {
+                    name: name.into(),
+                    description,
+                },
+                issuer: source
+                    .and_then(|call| call.location)
+                    .map(|(issuer, _)| issuer),
+                estimate: Some(estimate_text(notice.text, bpe)),
+                background: true,
+                attachments: Attachments::default(),
+                missing_text: false,
+            });
         }
     }
 
@@ -481,6 +522,12 @@ impl Collector<'_> {
         let Some(record) = providers::read_record(line, markers) else {
             return;
         };
+        if client == Client::Qwen
+            && let Some(notices) = providers::qwen_notifications(&record)
+        {
+            self.qwen_background(offset, notices);
+            return;
+        }
         if let Some(preview) = providers::prompt(client, &record) {
             self.data.prompts.push(Prompt { offset, preview });
         }

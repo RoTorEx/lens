@@ -191,6 +191,48 @@ pub(crate) fn qwen_user(record: &Value) -> bool {
             .is_none_or(|kind| kind == "real_user")
 }
 
+pub(crate) struct QwenNotification<'a> {
+    pub text: &'a str,
+    pub call_id: Option<&'a str>,
+}
+
+pub(crate) fn qwen_notifications(record: &Value) -> Option<Vec<QwenNotification<'_>>> {
+    if record["type"] != "user"
+        || record["provenance"] != "system"
+        || record["subtype"] != "notification"
+    {
+        return None;
+    }
+    let [part] = record["message"]["parts"].as_array()?.as_slice() else {
+        return None;
+    };
+    let mut remaining = part["text"].as_str()?;
+    let mut notifications = Vec::new();
+    while !remaining.trim().is_empty() {
+        let body = remaining.trim_start().strip_prefix("<task-notification>")?;
+        let (body, tail) = body.split_once("</task-notification>")?;
+        let (_, header) = body
+            .trim_start()
+            .strip_prefix("<task-id>")?
+            .split_once("</task-id>")?;
+        // A call ID in the native header can identify the source. Text inside
+        // the notification result may contain arbitrary tags.
+        let call_id = header
+            .trim_start()
+            .strip_prefix("<tool-use-id>")
+            .and_then(|id| id.split_once("</tool-use-id>"))
+            .map(|(id, _)| id.trim())
+            .filter(|id| !id.is_empty());
+        let tail = tail.trim_start();
+        notifications.push(QwenNotification {
+            text: &remaining[..remaining.len() - tail.len()],
+            call_id,
+        });
+        remaining = tail;
+    }
+    (!notifications.is_empty()).then_some(notifications)
+}
+
 pub(crate) fn prompt(client: Client, record: &Value) -> Option<String> {
     let (text, attachment) = match client {
         Client::Qwen if qwen_user(record) => (

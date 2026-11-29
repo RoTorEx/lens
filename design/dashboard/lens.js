@@ -855,7 +855,14 @@
         const missing = (change.added?.missing || 0) + (change.removed?.missing || 0);
         notes.push(`Messages added ~${count(total(change.added))}, removed ~${count(total(change.removed))}${missing ? `; ${count(missing)} referenced bodies missing` : ''}.`);
       }
-      return `<div class="lx-delta-list">${list}${resid}</div><p class="lx-footnote">${esc(notes.join(' '))}</p>`;
+      const unsized = change.unsizedAttachmentDelta || 0;
+      const attachments = unsized ? `<p class="lx-secondary">${count(Math.abs(unsized))} attachment${Math.abs(unsized) === 1 ? '' : 's'} ${unsized > 0 ? 'added' : 'removed'} · token count unavailable</p>` : '';
+      return `<div class="lx-delta-list">${list}${resid}</div>${attachments}<p class="lx-footnote">${esc(notes.join(' '))}</p>`;
+    }
+
+    function callOrigin(call) {
+      if (call.fromKey) return reqLink(call.fromKey, call.from);
+      return call.from == null ? '<span class="lx-muted">Origin unavailable</span>' : `#${call.from}`;
     }
 
     function nextAction(data, q) {
@@ -867,10 +874,10 @@
       }
       const top = [...incoming].sort((a, b) => callWeight(b) - callWeight(a))[0];
       const z = callSizes(top);
-      return `<div class="lx-next"><div class="lx-next-label">Largest linked call</div>
+      return `<div class="lx-next"><div class="lx-next-label">${top.background ? 'Largest background result' : 'Largest linked call'}</div>
         <div class="lx-next-call"><span class="lx-mono">${esc(top.description || top.tool)}</span></div>
-        <div class="lx-next-sizes"><span>arguments <b class="lx-num">${est(z.args)}</b></span><span>result text <b class="lx-num">${z.result == null && z.attach ? 'attachment' : est(z.result)}</b></span><span>issued at ${top.fromKey ? reqLink(top.fromKey, top.from) : `#${top.from}`}</span></div>
-        ${jump(`All ${incoming.length} linked call${incoming.length === 1 ? '' : 's'} ↓`)}</div>`;
+        <div class="lx-next-sizes">${top.background ? '' : `<span>arguments <b class="lx-num">${est(z.args)}</b></span>`}<span>result text <b class="lx-num">${z.result == null && z.attach ? 'attachment' : est(z.result)}</b></span><span>${top.from == null ? '' : 'issued at '}${callOrigin(top)}</span></div>
+        ${jump(`All ${incoming.length} result${incoming.length === 1 ? '' : 's'} ↓`)}</div>`;
     }
 
     function renderEvidence() {
@@ -892,12 +899,12 @@
           const z = callSizes(call);
           const meta = [];
           if (z.attach) meta.push(z.attachments ? `${z.attachments} attachment${z.attachments === 1 ? '' : 's'}` : 'attachment present');
-          if (q.n - call.from > 1) meta.push(`arrived ${q.n - call.from} requests after the call`);
+          if (call.from != null && q.n - call.from > 1) meta.push(`arrived ${q.n - call.from} requests after the call`);
           const journal = (snapValue, journalValue) => (z.snap && journalValue != null && journalValue !== snapValue ? `<span class="lx-row-meta">journal ~${count(journalValue)}</span>` : '');
           return `<tr><td class="lx-ev-call"><span class="lx-mono">${esc(call.description || call.tool)}</span>${meta.length ? `<span class="lx-row-meta">${esc(meta.join(' · '))}</span>` : ''}</td>
             <td class="lx-num lx-right" title="${z.snap ? 'Snapshot-calibrated estimate' : 'Journal estimate'} of the arguments">${est(z.args)}${journal(z.args, z.journalArgs)}</td>
             <td class="lx-num lx-right" title="${z.snap ? 'Snapshot-calibrated estimate' : 'Journal estimate'} of the visible result text">${z.result == null && z.attach ? '<span class="lx-muted">attachment</span>' : est(z.result)}${journal(z.result, z.journalResult)}</td>
-            <td class="lx-num lx-nowrap">${call.fromKey ? reqLink(call.fromKey, call.from) : `#${call.from}`} → #${q.n}</td>
+            <td class="lx-num lx-nowrap">${callOrigin(call)} → #${q.n}</td>
             <td>${membership(call)}</td></tr>`;
         }).join('');
         incoming = `<div class="lx-table-scroll"><table class="lx-table lx-static lx-ev-table"><thead><tr><th scope="col">Call</th><th scope="col" class="lx-right">Arguments</th><th scope="col" class="lx-right">Result text</th><th scope="col">Issued → received</th><th scope="col">Membership</th></tr></thead><tbody>${rows}</tbody></table></div>`;

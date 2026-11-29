@@ -77,6 +77,8 @@ request, rewrite every key, fail the first Refresh, or an unknown session.
 | Residual unknown on one side | Residual row says so |
 | Residual exactly zero | No filled bar segment; tiny nonzero values keep a visible sliver |
 | Unconfirmed result | “Receipt unconfirmed”, no receiving link |
+| Qwen background task notification | Show the estimated output and the originating requests that the journal identifies. Show an unavailable origin if the notification does not identify a call. |
+| Attachment with no size | Show the net count of unsized attachments below the estimated changes, separate from the token balance. |
 | Tool evidence unavailable | Status and evidence card say so; input is unaffected |
 | Timing source absent | Lane labelled Not recorded, Not received, Not observed or Unreadable; values Unavailable; no inferred coverage |
 | Timing revision differs | Note; request events are not linked |
