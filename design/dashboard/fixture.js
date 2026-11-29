@@ -140,6 +140,8 @@
     const messages = [];
     const turns = [];
     const compactions = [];
+    const deferred = new Map();
+    const evidenceCase = id === 'a3f9c1';
     let context = startup;
     let carry = [];
     for (let t = 0; t < turnCount; t++) {
@@ -148,7 +150,7 @@
       const count = tiny ? 1 : 3 + Math.floor(r() * 10 * Math.min(size, 1.3));
       for (let k = 0; k < count; k++) {
         const n = requests.length + 1;
-        const arriving = [...carry];
+        const arriving = [...carry, ...(deferred.get(n) || [])];
         carry = [];
         if (k === 0) arriving.push({ kind: 'prompt', label: prompt, tokens: tiny ? 4 : between(r, [40, 1600]) });
         let segmentStart = false;
@@ -158,26 +160,40 @@
           arriving.push({ kind: 'summary', label: 'Compaction summary', tokens: null });
         }
         const visible = arriving.reduce((u, m) => u + (m.tokens ?? 0), 0);
-        const hidden = segmentStart ? between(r, [9000, 16000]) : Math.max(0, Math.round((r() - 0.35) * 700));
+        const remainder = segmentStart ? between(r, [9000, 16000]) : Math.max(0, Math.round((r() - 0.35) * 700));
+        const hidden = evidenceCase && n === 18 ? -120 : remainder;
         context += visible + hidden;
         for (const m of arriving) messages.push({ ...m, n });
         const issued = [];
         const callCount = tiny ? 0 : (k === count - 1 ? 0 : 1 + Math.floor(r() * 3.4));
         for (let c = 0; c < callCount; c++) {
           const tool = weighted(r, TOOLS[client]);
-          const target = pick(r, tool[3]);
-          const value = between(r, tool[2]);
-          const description = `${tool[0]} · ${target}${tool[4] ? ' · 1 image' : ''}`;
-          const lost = r() < 0.03;
-          const argumentTokens = between(r, [30, 260]);
+          const sampleTarget = pick(r, tool[3]);
+          const sampleValue = between(r, tool[2]);
+          const write = evidenceCase && n === 16 && c === 0;
+          const delayed = evidenceCase && n === 14 && c === 0;
+          const unconfirmed = evidenceCase && n === 16 && c === 1;
+          const name = write ? 'Write' : tool[0];
+          const target = write ? 'dashboard.js' : sampleTarget;
+          const value = write ? 67 : sampleValue;
+          const attach = !write && !!tool[4];
+          const description = `${name} · ${target}${attach ? ' · 1 image' : ''}`;
+          const lost = r() < 0.03 && !write && !delayed && !unconfirmed;
+          const sampleArgs = between(r, [30, 260]);
+          const argumentTokens = write ? 28019 : sampleArgs;
+          const to = lost || unconfirmed ? null : delayed ? n + 5 : n + 1;
           issued.push({
-            key: `${requestKey(n)}:${c + 1}`, from: n, fromKey: requestKey(n), tool: tool[0], description,
+            key: `${requestKey(n)}:${c + 1}`, from: n, fromKey: requestKey(n), tool: name, description,
             argumentTokens, resultTokens: lost ? null : value, value: lost ? null : value,
-            to: lost ? null : n + 1, toKey: lost ? null : requestKey(n + 1),
-            state: lost ? 'unlinked' : 'linked', attach: !!tool[4],
+            to, toKey: to == null ? null : requestKey(to),
+            state: unconfirmed ? 'unconfirmed' : lost ? 'unlinked' : 'linked', attach,
           });
-          carry.push({ kind: 'call', tool: tool[0], label: description, tokens: argumentTokens });
-          if (!lost) carry.push({ kind: tool[4] ? 'attachment' : 'result', tool: tool[0], label: description, tokens: tool[4] ? null : value });
+          carry.push({ kind: 'call', tool: name, label: description, tokens: argumentTokens });
+          if (to != null) {
+            const receipt = { kind: attach ? 'attachment' : 'result', tool: name, label: description, tokens: attach ? null : value };
+            if (delayed) deferred.set(to, [receipt]);
+            else carry.push(receipt);
+          }
         }
         const output = tiny ? 9 : between(r, [120, 1500]);
         const text = Math.round(output * (0.3 + r() * 0.4));
@@ -186,11 +202,15 @@
         carry.push({ kind: 'thinking', label: 'Thinking', tokens: sized ? output - text : null });
         const previous = requests[requests.length - 1];
         const delta = previous ? context - previous.input : null;
+        const requestModel = evidenceCase && n >= 55 ? 'claude-sonnet-5-5' : model;
+        const modelChanged = !!previous && previous.model !== requestModel;
+        const boundary = !previous ? 'first-request' : segmentStart && modelChanged ? 'compaction-and-model-change'
+          : segmentStart ? 'compaction' : modelChanged ? 'model-change' : null;
         requests.push({
-          n, key: requestKey(n), at: 0, model, input: context, output, cached: Math.round(context * 0.94),
+          n, key: requestKey(n), at: 0, model: requestModel, input: context, output, cached: Math.round(context * 0.94),
           window, windowSource: client === 'codex' ? 'journal' : 'baseline',
-          delta, comparable: !!previous && !segmentStart, boundary: segmentStart ? 'compaction' : !previous ? 'first-request' : null,
-          segmentStart, modelChanged: false, turn: t + 1, issued,
+          delta, comparable: boundary == null, boundary,
+          segmentStart, modelChanged, turn: t + 1, issued,
         });
         if (context > compactAt) compactions.push(n);
       }
@@ -215,11 +235,12 @@
         cursor += 1;
       }
       const known = startup + Object.values(running.tokens).reduce((total, tokens) => total + tokens, 0);
+      const exact = client === 'claude' && !(evidenceCase && q.n === 52);
       q.ctx = {
         tokens: { ...running.tokens }, unsized: { ...running.unsized }, missing: 0,
-        exact: client === 'claude', startup, known, remainder: q.input - known,
-        startupSource: client === 'claude' ? 'request-shape' : 'journal-estimate',
-        shape: client === 'claude' ? 0 : null,
+        exact, startup, known, remainder: q.input - known,
+        startupSource: exact ? 'request-shape' : 'journal-estimate',
+        shape: exact ? 0 : null,
       };
       ranges.push([start, cursor]);
     }
@@ -229,7 +250,7 @@
     return {
       ranges, messages,
       now: NOW, version: 2, id: `${client}:${id}`, revision: 'fixture-v2', status: 'available',
-      short: id, name, client, model, created, last,
+      short: id, name, client, model: requests.at(-1).model, created, last,
       project: `~/Documents/WorkSpace/Development/personal/projects/${project}`,
       recorded, recordingStatus: recorded ? 'recorded' : 'journal-only',
       span: last - created, cacheShare: tiny ? null : 0.86 + r() * 0.11,
@@ -255,23 +276,37 @@
         .map((d) => summary(d, NOW - days * 1440 * MIN));
       return { now: NOW, periodStart: Number.isFinite(days) ? NOW - days * 1440 * MIN : null, sessions, empty: 0, unreadable: 0, roots: 2 };
     },
-    context(id, n) {
+    context(id, n, revision, request) {
       const d = DETAILS_V2.find((x) => x.id === id || x.short === id) || DETAILS_V2[0];
-      const [from, to] = d.ranges[n - 1] || [0, 0];
+      if (revision != null && revision !== d.revision) throw new Error('session-changed');
+      if (request != null) n = d.requests.find((q) => q.key === request)?.n;
       const q = d.requests[n - 1];
+      if (!q) throw new Error('request-unavailable');
+      const [from, to] = d.ranges[n - 1] || [0, 0];
       const before = d.requests[n - 2];
       const change = { from: before?.n, fromKey: before?.key, reportedDelta: q.delta, boundary: q.boundary };
+      const membership = q.ctx.exact ? 'snapshot' : 'journal-order';
       if (q.comparable) {
-        change.membership = d.membership;
-        change.categoryDeltas = Object.fromEntries(KINDS.map((kind) => [kind, q.ctx.tokens[kind] - before.ctx.tokens[kind]]));
+        change.membership = q.ctx.exact === before.ctx.exact ? membership : 'mixed';
         change.startupDelta = q.ctx.startup - before.ctx.startup;
-        change.unattributedDelta = q.ctx.remainder - before.ctx.remainder;
+        if (change.membership !== 'mixed') {
+          change.categoryDeltas = Object.fromEntries(KINDS.map((kind) => [kind, q.ctx.tokens[kind] - before.ctx.tokens[kind]]));
+          change.unattributedDelta = q.ctx.remainder - before.ctx.remainder;
+        }
       }
       return {
-        n, key: q.key, revision: d.revision, membership: d.membership, change,
+        n, key: q.key, revision: d.revision, membership, change,
         items: d.messages.slice(from, to).map(({ kind, tool, label, tokens }) => ({ kind, tool, label, tokens })),
-        incoming: (before?.issued ?? []).filter((call) => call.to === n)
-          .map((call) => ({ ...call, resultMembership: d.membership })),
+        incoming: d.requests.slice(0, n - 1).flatMap((q) => q.issued)
+          .filter((call) => call.to === n)
+          .map((call) => ({
+            ...call, resultMembership: membership,
+            ...(q.ctx.exact && {
+              snapshotArgumentTokens: call.argumentTokens,
+              snapshotResultTokens: call.attach ? null : call.resultTokens,
+              snapshotAttachments: Number(call.attach),
+            }),
+          })),
       };
     },
     session(id) {
@@ -294,10 +329,28 @@
         permissionWait: { samples: 0, elapsedMs: null },
         hostResponse: { pending: measured ? 0 : null, elapsedMs: measured ? 2600 : null },
         approvals: measured ? [{ run: 8, start, end: start + 2600, clock: 'native', resolution: 'allow', pending: false }] : [],
-        events: d.requests.map((q) => ({
-          source: 'Journal', run: null, kind: 'Model', start: q.at, end: q.at,
-          elapsedMs: null, outcome: null, label: `Request #${q.n}`,
-        })),
+        events: [
+          ...d.requests.map((q) => ({
+            source: 'Journal', run: null, kind: 'Model', start: q.at, end: q.at,
+            elapsedMs: null, outcome: null, label: `Request #${q.n}`,
+          })),
+          ...[1, 2, 4].flatMap((index) => {
+            const q = d.requests[index];
+            const call = q?.issued[0];
+            const next = d.requests[index + 1];
+            if (!call || !next) return [];
+            const ms = Math.round((next.at - q.at) * 0.75);
+            return [{ source: 'Journal', run: null, kind: 'Tool', start: q.at, end: q.at + ms,
+              elapsedMs: ms, outcome: null, label: call.tool }];
+          }),
+          ...(measured ? [{
+            source: 'Harness', run: null, kind: 'Hook', start, end: start,
+            elapsedMs: null, outcome: 'Ok', label: 'Guide observed',
+          }, {
+            source: 'Log', run: 8, kind: 'Turn', start: d.requests[4].at, end: d.requests[6].at,
+            elapsedMs: d.requests[6].at - d.requests[4].at, outcome: 'Ok', label: 'Turn completed',
+          }] : []),
+        ].sort((a, b) => a.start - b.start),
       };
     },
   };

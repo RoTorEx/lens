@@ -44,3 +44,31 @@ and, on the board, `?state=empty`.
 | Window | Codex `model_context_window` per request; for Claude, the baseline's window as a reference |
 | Prompts and turns | Recorded prompt previews, held in memory |
 | Active span | First to last journal activity |
+
+## Beta review proposal
+
+The daily path is **Sessions → Context → request evidence**, with **Timing**
+as a sibling view. Use the existing board and synthetic data to review the
+proposal before changing the served dashboard.
+
+| Operator question | View | Data |
+| --- | --- | --- |
+| Which of my sessions should I open? | Search and sort the session queue. The list starts directly after the filters and a compact period summary. Show recording status beside the session and disclose hidden automated reviews. | Session identity, client, model, last request, peak, automation and recording status. The summary uses the displayed sessions' period request counts and cache-eligible input. |
+| When did the context grow? | Select a request on the stepped input chart, by arrow key, or from its iteration. Mark compactions and model changes with labelled boundaries. | Reported input per request and the observed boundary. Break the line across a boundary or a missing sample. |
+| What caused that change? | Show before and after counts, a signed breakdown, and linked incoming tool evidence. Keep full request composition and the newest-first iteration tree one action away. | `change.reportedDelta`, category estimates and the signed residual. Use argument and result estimates separately, their receiving request, and the recorded membership source. |
+| Where was time spent? | Open Timing in the same session. Show observed events by source on one elapsed-time scale with a chronological list beneath. Keep launch duration and journal span separate. | Timing sources, available run and wait measurements, native approvals, and event intervals or points. A host response may be automated. |
+
+Use an explicit empty list and journal-only state. A first request, a
+compaction or a model switch has no category comparison. Mixed sources can
+have a reported change with no category comparison. A negative residual
+stays signed. An unconfirmed tool result has no receiving link. Missing
+timing remains unavailable. Display which sources supplied events and leave
+gaps blank, with no percentage of active time inferred from gaps.
+
+At 1440×900 and 1024×768 in both themes, the first session row ends above
+400px, there is no page-level horizontal scroll, and the active request
+and its change are legible together. A keyboard can sort the list, choose a
+request, open its evidence and return to the filtered list. Request links
+carry the stable key. The board demonstrates the flow with synthetic
+data. The product pass verifies stale revisions, refresh recovery, and the
+same interactions against local journals.

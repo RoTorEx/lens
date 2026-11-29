@@ -37,19 +37,24 @@ const names = tokenNames(tokens);
 
 // Components and scripts use tokens only.
 const problems = [];
-const css = read('components.css').replace(/\/\*[\s\S]*?\*\//g, '');
-for (const [, literal] of css.matchAll(/(#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?|oklch)\()/g)) problems.push(`components.css: raw colour ${literal}`);
-for (const [, prop, value] of css.matchAll(/(?:^|[;{\s])(color|background[a-z-]*|border[a-z-]*|fill|stroke|outline[a-z-]*):\s*([^;}]+)/g)) {
-  if (/\b(white|black|red|green|blue|gr[ae]y|orange|yellow|purple)\b/.test(value.replace(/var\([^)]*\)/g, ''))) problems.push(`components.css: named colour in ${prop}: ${value.trim()}`);
+const styles = ['components.css', 'beta.css'];
+const scripts = ['lens.js', 'beta.js'];
+for (const file of styles) {
+  const css = read(file).replace(/\/\*[\s\S]*?\*\//g, '');
+  for (const [, literal] of css.matchAll(/(#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?|oklch)\()/g)) problems.push(`${file}: raw colour ${literal}`);
+  for (const [, prop, value] of css.matchAll(/(?:^|[;{\s])(color|background[a-z-]*|border[a-z-]*|fill|stroke|outline[a-z-]*):\s*([^;}]+)/g)) {
+    if (/\b(white|black|red|green|blue|gr[ae]y|orange|yellow|purple)\b/.test(value.replace(/var\([^)]*\)/g, ''))) problems.push(`${file}: named colour in ${prop}: ${value.trim()}`);
+  }
+  for (const [, prop, value] of css.matchAll(/(font-size|font-weight|font-family|border-radius|box-shadow):\s*([^;}]+)/g)) {
+    if (!/var\(--/.test(value) && !/^(0|none|inherit|50%)$/.test(value.trim())) problems.push(`${file}: ${prop}: ${value.trim()} is not a token`);
+  }
 }
-for (const [, prop, value] of css.matchAll(/(font-size|font-weight|font-family|border-radius|box-shadow):\s*([^;}]+)/g)) {
-  if (!/var\(--/.test(value) && !/^(0|none|inherit|50%)$/.test(value.trim())) problems.push(`components.css: ${prop}: ${value.trim()} is not a token`);
+for (const file of scripts) {
+  for (const [, literal] of read(file).matchAll(/['"`](#[0-9a-fA-F]{3,8})\b/g)) problems.push(`${file}: raw colour ${literal}`);
 }
-const script = read('lens.js');
-for (const [, literal] of script.matchAll(/['"`](#[0-9a-fA-F]{3,8})\b/g)) problems.push(`lens.js: raw colour ${literal}`);
-for (const source of [['components.css', css], ['lens.js', script]]) {
-  for (const [, name] of source[1].matchAll(/var\((--[a-z0-9-]+)/g)) {
-    if (!names.has(name)) problems.push(`${source[0]}: unknown token ${name}`);
+for (const file of [...styles, ...scripts]) {
+  for (const [, name] of read(file).matchAll(/var\((--[a-z0-9-]+)/g)) {
+    if (!names.has(name)) problems.push(`${file}: unknown token ${name}`);
   }
 }
 
@@ -59,6 +64,10 @@ for (const file of htmlFiles) {
   const at = (needle) => html.indexOf(needle);
   assert.ok(at('href="tokens.css"') > 0 && at('href="components.css"') > at('href="tokens.css"'), `${file} must load tokens.css before components.css`);
   assert.ok(at('src="fixture.js"') > 0 && at('src="lens.js"') > at('src="fixture.js"'), `${file} must load fixture.js before lens.js`);
+  if (file.startsWith('beta-')) {
+    assert.ok(at('href="beta.css"') > at('href="components.css"'), `${file} must load beta.css after components.css`);
+    assert.ok(at('src="beta.js"') > at('src="lens.js"'), `${file} must load beta.js after lens.js`);
+  }
   for (const [, literal] of html.matchAll(/(#[0-9a-fA-F]{6}\b|rgba?\()/g)) problems.push(`${file}: raw colour ${literal}`);
 }
 

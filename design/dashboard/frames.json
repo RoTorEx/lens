@@ -19,6 +19,36 @@
       "id": "session-dark",
       "name": "Session \u00b7 dark",
       "file": "session-dark.html"
+    },
+    {
+      "id": "beta-sessions",
+      "name": "Beta proposal \u00b7 Sessions \u00b7 light",
+      "file": "beta-sessions.html"
+    },
+    {
+      "id": "beta-sessions-dark",
+      "name": "Beta proposal \u00b7 Sessions \u00b7 dark",
+      "file": "beta-sessions-dark.html"
+    },
+    {
+      "id": "beta-context",
+      "name": "Beta proposal \u00b7 Context \u00b7 light",
+      "file": "beta-context.html"
+    },
+    {
+      "id": "beta-context-dark",
+      "name": "Beta proposal \u00b7 Context \u00b7 dark",
+      "file": "beta-context-dark.html"
+    },
+    {
+      "id": "beta-timing",
+      "name": "Beta proposal \u00b7 Timing \u00b7 light",
+      "file": "beta-timing.html"
+    },
+    {
+      "id": "beta-timing-dark",
+      "name": "Beta proposal \u00b7 Timing \u00b7 dark",
+      "file": "beta-timing-dark.html"
     }
   ]
 }
