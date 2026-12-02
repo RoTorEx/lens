@@ -46,6 +46,11 @@ on request using local history.
   require retained logs. A host approval can be automatic. Overlapping
   sampled wait intervals count once within a launch. Launch wall time
   includes user idle time. The timing database is read in place.
+  The JSON field `capture_enabled` records whether the wrapper started
+  its telemetry receiver. A disabled Claude receiver can coexist with an
+  active native journal. Log-only Codex recordings leave sampled span
+  waits unknown. Compare the observed event interval with the entire
+  wrapper lifetime when investigating long recordings.
 - Guide frequency uses overlap with distinct checked sessions in the
   retained event sample. The sample dates and counts bound the claim.
   Current core drift is a separate point-in-time comparison. Quality

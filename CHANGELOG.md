@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- Show Claude's individual message inputs when its usage counter sums multiple
+  model iterations. Exclude these pairs from comparable context-growth examples.
+- Preserve Git-derived Harness labels in timing recordings and expose whether
+  the launch enabled telemetry capture in the JSON review.
+
 ## [0.4.1] - 2026-11-30
 
 - Explain Qwen background task notifications in Context and link their

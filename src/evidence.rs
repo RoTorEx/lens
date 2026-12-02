@@ -34,10 +34,15 @@ pub enum Row {
     Note(&'static str),
 }
 
+pub enum Boundary {
+    Source,
+    AggregatedUsage,
+}
+
 pub struct Report {
     pub rows: Vec<Row>,
     pub show_linked_balance: bool,
-    pub boundary: bool,
+    pub boundary: Option<Boundary>,
 }
 
 impl Report {
@@ -45,7 +50,7 @@ impl Report {
         Self {
             rows: vec![Row::Note(reason)],
             show_linked_balance: true,
-            boundary: false,
+            boundary: None,
         }
     }
 
@@ -53,7 +58,7 @@ impl Report {
         Self {
             rows: vec![Row::Note(reason)],
             show_linked_balance: false,
-            boundary: true,
+            boundary: Some(Boundary::Source),
         }
     }
 }
@@ -104,9 +109,13 @@ impl Query {
         .unwrap_or_else(|_| Report::unavailable("The selected journal range could not be read."))
     }
 
-    pub fn crosses_boundary(&self) -> bool {
-        self.boundary.is_some()
-            || (self.client == Client::Claude && claude(self, false).is_ok_and(|row| row.boundary))
+    pub fn comparison_boundary(&self) -> Option<Boundary> {
+        if self.boundary.is_some() {
+            return Some(Boundary::Source);
+        }
+        (self.client == Client::Claude)
+            .then(|| claude(self, false).ok()?.boundary)
+            .flatten()
     }
 }
 
@@ -342,6 +351,7 @@ fn snapshot<'a>(
 
 fn claude(query: &Query, include_details: bool) -> Result<Report> {
     let mut anchors = [None, None];
+    let mut iteration_inputs = [None, None];
     let mut requests = HashMap::new();
     let mut blobs = HashMap::new();
     let mut shapes = HashMap::new();
@@ -365,6 +375,11 @@ fn claude(query: &Query, include_details: bool) -> Result<Report> {
         }
         match record.kind {
             "assistant" => {
+                if let Some(index) = anchor {
+                    iteration_inputs[index] = record
+                        .message
+                        .and_then(journal::claude_message_iteration_inputs);
+                }
                 if let (Some(index), Some(id)) = (anchor, record.request_ref) {
                     anchors[index] = Some(Anchor {
                         offset,
@@ -411,6 +426,29 @@ fn claude(query: &Query, include_details: bool) -> Result<Report> {
         }
         Ok(())
     })?;
+    if iteration_inputs.iter().any(Option::is_some) {
+        let mut rows = vec![Row::Note(
+            "Claude summed multiple message iterations in a reported input. This pair cannot measure context growth.",
+        )];
+        for (label, inputs) in ["Previous iteration inputs", "Current iteration inputs"]
+            .into_iter()
+            .zip(iteration_inputs)
+        {
+            if let Some(inputs) = inputs {
+                let values = inputs
+                    .into_iter()
+                    .map(grouped)
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+                rows.push(Row::Fact(label, values));
+            }
+        }
+        return Ok(Report {
+            rows,
+            show_linked_balance: false,
+            boundary: Some(Boundary::AggregatedUsage),
+        });
+    }
     let [Some(before), Some(after)] = anchors else {
         return Ok(Report::unavailable(
             "Claude request references are unavailable for this pair.",
@@ -445,7 +483,7 @@ fn claude(query: &Query, include_details: bool) -> Result<Report> {
         return Ok(Report {
             rows: Vec::new(),
             show_linked_balance: true,
-            boundary: false,
+            boundary: None,
         });
     }
     let shape = match before.shape.zip(after.shape) {
@@ -522,7 +560,7 @@ fn claude(query: &Query, include_details: bool) -> Result<Report> {
     Ok(Report {
         rows,
         show_linked_balance: !has_visible_delta,
-        boundary: false,
+        boundary: None,
     })
 }
 
@@ -688,7 +726,7 @@ fn codex(query: &Query) -> Result<Report> {
     Ok(Report {
         rows,
         show_linked_balance: true,
-        boundary: false,
+        boundary: None,
     })
 }
 
@@ -747,6 +785,6 @@ fn provider_inputs(query: &Query) -> Result<Report> {
     Ok(Report {
         rows,
         show_linked_balance: true,
-        boundary: false,
+        boundary: None,
     })
 }

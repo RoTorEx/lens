@@ -435,12 +435,60 @@ fn weekly_review_picks_an_eligible_rise_after_a_claude_source_change() {
 }
 
 #[test]
+fn claude_aggregate_usage_separates_repeated_inputs_from_context_growth() {
+    let fixture = Fixture::new();
+    let mut repeated = claude_usage("repeated", 5, 6);
+    let usage = &mut repeated["message"]["usage"];
+    usage["cache_read_input_tokens"] = json!(200);
+    usage["iterations"] = json!([
+        {"type":"message","input_tokens":2,"cache_read_input_tokens":102,"output_tokens":2},
+        {"type":"advisor_message","input_tokens":210,"output_tokens":1},
+        {"type":"message","input_tokens":3,"cache_read_input_tokens":98,"cache_creation_input_tokens":10,"output_tokens":4}
+    ]);
+    let mut inconsistent = claude_usage("inconsistent", 180, 4);
+    inconsistent["message"]["usage"]["iterations"] = usage["iterations"].clone();
+    fixture.journal(
+        ".claude/projects/demo/55abba.jsonl",
+        &[
+            claude_usage("first", 100, 4),
+            repeated,
+            inconsistent,
+            claude_usage("last", 190, 4),
+        ],
+    );
+    let selected = fixture.output(&["show", "55abba", "--request", "2"]);
+    assert!(selected.contains("Reported input  215"));
+    assert!(selected.contains("104 + 111"));
+    assert!(!selected.contains("After linked text"));
+    let next = fixture.output(&["show", "55abba", "--request", "3"]);
+    assert!(next.contains("Previous iteration inputs"));
+    let review: Value = serde_json::from_str(&fixture.output(&[
+        "review",
+        "--since",
+        "1d",
+        "--until",
+        "2026-07-20T13:00:00Z",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(review["growth_examples_skipped_aggregate"], 1);
+    assert_eq!(review["growth_examples"][0]["request"], 4);
+    assert_eq!(review["clients"]["claude"]["peak"]["input_tokens"], 215);
+}
+
+#[test]
 fn weekly_review_requires_retained_logs_for_a_decision_count() {
     let fixture = Fixture::new();
     fixture.output(&["time"]);
     let timing = fixture.0.join(".toolbelt/lens/index.sqlite3.time");
     assert!(!timing.exists());
     let launcher = fixture.0.join("claude");
+    fs::create_dir(fixture.0.join(".claude")).unwrap();
+    fs::write(
+        fixture.0.join(".claude/CLAUDE.md"),
+        "---\nversion: \"2026-12-02+123456789abc\"\n---\n",
+    )
+    .unwrap();
     fs::write(&launcher, "#!/bin/sh\nprintf '%s\\n' '0.0.0 fixture'\n").unwrap();
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
     let recording = fixture
@@ -486,6 +534,8 @@ fn weekly_review_requires_retained_logs_for_a_decision_count() {
     ]);
     let review: Value = serde_json::from_str(&raw).unwrap();
     let run = &review["recordings_started_in_period"][0];
+    assert_eq!(run["harness"], "2026-12-02+123456789abc");
+    assert_eq!(run["capture_enabled"], true);
     assert_eq!(run["events_in_period"], 1);
     assert_eq!(run["user_decisions_observed"], Value::Null);
 }

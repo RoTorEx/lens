@@ -87,8 +87,9 @@ impl History {
             .collect();
         candidates.sort_unstable_by_key(|&(index, delta)| (std::cmp::Reverse(delta), index));
         let rise = candidates.into_iter().find(|&(index, _)| {
-            !evidence::Query::new(session, &requests, &markers, index)
-                .is_some_and(|query| query.crosses_boundary())
+            evidence::Query::new(session, &requests, &markers, index)
+                .and_then(|query| query.comparison_boundary())
+                .is_none()
         });
         Self {
             requests,
