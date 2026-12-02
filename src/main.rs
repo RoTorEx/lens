@@ -275,7 +275,9 @@ fn run(cli: Cli) -> Result<u8> {
         let config_dir = match client {
             Client::Claude => claude,
             Client::Codex => codex,
-            Client::Qwen | Client::Kimi | Client::Antigravity => client.config_dir(&home),
+            Client::Qwen | Client::Kimi | Client::Antigravity | Client::Gemini => {
+                client.config_dir(&home)
+            }
         };
         let program = program
             .as_deref()

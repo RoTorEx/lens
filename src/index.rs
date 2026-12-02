@@ -12,7 +12,7 @@ use crate::startup::{Baseline, Snapshot};
 
 const SESSION_FIELDS: &str = "
     key TEXT PRIMARY KEY,
-    client TEXT NOT NULL CHECK (client IN ('codex', 'claude', 'qwen', 'kimi', 'antigravity')),
+    client TEXT NOT NULL CHECK (client IN ('codex', 'claude', 'qwen', 'kimi', 'antigravity', 'gemini')),
     path TEXT NOT NULL,
     dev INTEGER NOT NULL,
     ino INTEGER NOT NULL,
@@ -213,7 +213,7 @@ impl Index {
                 tx.execute_batch(&format!("CREATE TABLE sessions ({SESSION_FIELDS});"))?;
                 tx.execute_batch(SCHEMA)?;
             }
-            1 | 2 => {
+            1..=3 => {
                 // Early v1 databases did not have a revision stamp.
                 let has_change_time: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'changed_at_ns')",
@@ -238,11 +238,11 @@ impl Index {
                 )?;
                 check_foreign_keys(&tx)?;
             }
-            3 => {}
+            4 => {}
             version => bail!("unsupported Lens index version {version}"),
         }
         tx.execute_batch(STARTUP_SCHEMA)?;
-        tx.pragma_update(None, "user_version", 3)?;
+        tx.pragma_update(None, "user_version", 4)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
         Ok(Self { db })
@@ -690,12 +690,12 @@ fn import(db: &Connection, journal: &Journal) -> Result<()> {
 
     let mut started: Option<i64> = None;
     let mut ended: Option<i64> = None;
-    let mut cwd = (journal.client == Client::Kimi)
-        .then(|| providers::kimi_metadata(&journal.path))
-        .flatten()
-        .and_then(|state| state.cwd);
+    let mut cwd = match journal.client {
+        Client::Kimi => providers::kimi_metadata(&journal.path).and_then(|state| state.cwd),
+        Client::Gemini => journal::gemini::project_root(&journal.path),
+        _ => None,
+    };
     let mut model: Option<String> = None;
-    let mut bad_records = 0;
     let mut put_request = db.prepare_cached(
         "INSERT INTO requests (session, sample, offset, at, model, input, cached, output)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -719,15 +719,7 @@ fn import(db: &Connection, journal: &Journal) -> Result<()> {
                 WHERE r.session = ?1 AND r.offset > c.offset)
          )",
     )?;
-    let new_offset = journal::scan(&journal.path, stamp, 0, stamp.size, |offset, line| {
-        let (at, event) = match journal::indexing(journal.client, line, offset) {
-            Ok(Some(entry)) => entry,
-            Ok(None) => return Ok(()),
-            Err(_) => {
-                bad_records += 1;
-                return Ok(());
-            }
-        };
+    let events = journal::events(journal, |offset, at, event| {
         if let Some(at) = at {
             started = Some(started.map_or(at, |start| start.min(at)));
             ended = Some(ended.map_or(at, |end| end.max(at)));
@@ -744,7 +736,7 @@ fn import(db: &Connection, journal: &Journal) -> Result<()> {
             // A repeated completed planner step revises its counters in place,
             // including downward corrections. Retain the first position in the timeline.
             let revised_step = journal.client == Client::Antigravity;
-            let request_model = if revised_step {
+            let request_model = if revised_step || journal.client == Client::Gemini {
                 event.model
             } else {
                 model.as_deref()
@@ -766,7 +758,7 @@ fn import(db: &Connection, journal: &Journal) -> Result<()> {
         }
         Ok(())
     });
-    let new_offset = new_offset.context("index a local journal")?;
+    let (new_offset, bad_records) = events.context("index a local journal")?;
     db.execute(
         "UPDATE sessions SET offset = ?2, started = ?3, ended = ?4, cwd = ?5, model = ?6,
                 bad_records = ?7 WHERE key = ?1",

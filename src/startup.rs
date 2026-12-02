@@ -250,7 +250,9 @@ pub fn from_session(
 ) -> Result<Option<SessionSample>> {
     match session.client {
         Client::Codex => codex::from_journal(session, first, instructions),
-        Client::Claude | Client::Qwen | Client::Kimi | Client::Antigravity => Ok(None),
+        Client::Claude | Client::Qwen | Client::Kimi | Client::Antigravity | Client::Gemini => {
+            Ok(None)
+        }
     }
 }
 
@@ -258,7 +260,7 @@ pub fn core_instructions(directory: &Path, client: Client) -> Option<String> {
     let name = match client {
         Client::Claude => "CLAUDE.md",
         Client::Codex => "AGENTS.md",
-        Client::Qwen | Client::Kimi | Client::Antigravity => return None,
+        Client::Qwen | Client::Kimi | Client::Antigravity | Client::Gemini => return None,
     };
     std::fs::read_to_string(directory.join(name)).ok()
 }
@@ -331,7 +333,7 @@ pub fn run(
                     index.refresh(&Discovery::read(home, claude_root, codex_root))?;
                     codex_control(index, id, codex_root)?
                 }
-                Client::Qwen | Client::Kimi | Client::Antigravity => {
+                Client::Qwen | Client::Kimi | Client::Antigravity | Client::Gemini => {
                     anyhow::bail!("startup baseline capture is available for Codex and Claude Code")
                 }
             };

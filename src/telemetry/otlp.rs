@@ -66,7 +66,7 @@ fn event(client: Client, signal: Signal, record: &Value) -> Option<(String, Even
         match client {
             Client::Claude => "session.id",
             Client::Codex => "conversation.id",
-            Client::Qwen | Client::Kimi | Client::Antigravity => return None,
+            Client::Qwen | Client::Kimi | Client::Antigravity | Client::Gemini => return None,
         },
     )?)?;
     let model = string(&attrs, "model").and_then(|value| identifier(value, 64));

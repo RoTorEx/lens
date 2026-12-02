@@ -1,4 +1,5 @@
 pub(crate) mod antigravity;
+pub(crate) mod gemini;
 pub(crate) mod providers;
 
 use std::borrow::Cow;
@@ -23,6 +24,7 @@ pub enum Client {
     Qwen,
     Kimi,
     Antigravity,
+    Gemini,
 }
 
 impl Client {
@@ -33,6 +35,7 @@ impl Client {
             Self::Qwen => "qwen",
             Self::Kimi => "kimi",
             Self::Antigravity => "antigravity",
+            Self::Gemini => "gemini",
         }
     }
 
@@ -43,6 +46,7 @@ impl Client {
             Self::Qwen => "Qwen Code",
             Self::Kimi => "Kimi Code",
             Self::Antigravity => "Antigravity CLI",
+            Self::Gemini => "Gemini CLI",
         }
     }
 
@@ -57,6 +61,7 @@ impl Client {
             "qwen" => Some(Self::Qwen),
             "kimi" => Some(Self::Kimi),
             "antigravity" => Some(Self::Antigravity),
+            "gemini" => Some(Self::Gemini),
             _ => None,
         }
     }
@@ -68,6 +73,12 @@ impl Client {
             Self::Qwen => ("QWEN_HOME", ".qwen"),
             Self::Kimi => ("KIMI_CODE_HOME", ".kimi-code"),
             Self::Antigravity => return home.join(".gemini/antigravity-cli"),
+            // GEMINI_CLI_HOME replaces the home directory, not the .gemini directory.
+            Self::Gemini => {
+                return configured_path("GEMINI_CLI_HOME", home)
+                    .unwrap_or_else(|| home.to_owned())
+                    .join(".gemini");
+            }
         };
         configured_path(variable, home).unwrap_or_else(|| home.join(default))
     }
@@ -136,6 +147,7 @@ impl Discovery {
         let qwen = configured_path("QWEN_RUNTIME_DIR", home)
             .or_else(|| providers::qwen_runtime_dir(&qwen, home))
             .unwrap_or(qwen);
+        let gemini = Client::Gemini.config_dir(home);
         let roots = [
             (Client::Claude, claude.join("projects")),
             (Client::Codex, codex.join("sessions")),
@@ -145,6 +157,12 @@ impl Discovery {
             (
                 Client::Antigravity,
                 Client::Antigravity.config_dir(home).join("brain"),
+            ),
+            (Client::Gemini, gemini.join("tmp")),
+            // The native macOS sandbox-exec runtime keeps journals in the cache.
+            (
+                Client::Gemini,
+                gemini.with_file_name(".cache").join(".gemini/tmp"),
             ),
         ];
         let mut discovery = Self {
@@ -201,7 +219,7 @@ impl Discovery {
                 let descend = match client {
                     Client::Claude => name != "subagents",
                     Client::Codex => true,
-                    Client::Qwen => depth == 0 || depth == 1 && name == "chats",
+                    Client::Qwen | Client::Gemini => depth == 0 || depth == 1 && name == "chats",
                     Client::Kimi => {
                         depth < 2 || depth == 2 && name == "agents" || depth == 3 && name == "main"
                     }
@@ -217,7 +235,11 @@ impl Discovery {
                 }
                 continue;
             }
-            if !kind.is_file() || path.extension().is_none_or(|ext| ext != "jsonl") {
+            if !kind.is_file()
+                || !path
+                    .extension()
+                    .is_some_and(|ext| ext == "jsonl" || client == Client::Gemini && ext == "json")
+            {
                 continue;
             }
             if path.to_str().is_none() {
@@ -233,7 +255,22 @@ impl Discovery {
             {
                 continue;
             }
+            let gemini_id;
             let native_id = match client {
+                Client::Gemini => {
+                    if depth != 2 || !name.starts_with("session-") {
+                        continue;
+                    }
+                    match gemini::session_id(&path) {
+                        Ok(Some(id)) => gemini_id = id,
+                        Ok(None) => continue,
+                        Err(_) => {
+                            self.unreadable += 1;
+                            continue;
+                        }
+                    }
+                    gemini_id.as_str()
+                }
                 Client::Antigravity => {
                     if depth != 3 || name != "transcript_full" {
                         continue;
@@ -265,7 +302,12 @@ impl Discovery {
             };
             let key = format!("{}:{native_id}", client.id());
             // The active root is read first. A duplicate archive is a second copy of that session.
-            if journals.contains_key(&key) {
+            // Gemini resumes a legacy .json document in a sibling .jsonl journal.
+            if let Some(existing) = journals.get(&key)
+                && !(client == Client::Gemini
+                    && existing.path.extension().is_some_and(|ext| ext == "json")
+                    && path.extension().is_some_and(|ext| ext == "jsonl"))
+            {
                 continue;
             }
             match entry.metadata() {
@@ -292,6 +334,31 @@ fn is_uuid(value: &str) -> bool {
             8 | 13 | 18 | 23 => byte == b'-',
             _ => byte.is_ascii_hexdigit(),
         })
+}
+
+pub(crate) fn events(
+    journal: &Journal,
+    mut visit: impl FnMut(i64, Option<i64>, IndexEvent<'_>) -> Result<()>,
+) -> Result<(i64, i64)> {
+    if journal.client == Client::Gemini {
+        return gemini::scan(&journal.path, journal.stamp, &journal.key, visit);
+    }
+    let mut bad = 0;
+    let offset = scan(
+        &journal.path,
+        journal.stamp,
+        0,
+        journal.stamp.size,
+        |offset, bytes| {
+            match indexing(journal.client, bytes, offset) {
+                Ok(Some((at, event))) => visit(offset, at, event)?,
+                Ok(None) => {}
+                Err(_) => bad += 1,
+            }
+            Ok(())
+        },
+    )?;
+    Ok((offset, bad))
 }
 
 pub fn indexing(

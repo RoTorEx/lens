@@ -925,6 +925,10 @@ fn journal_events(
             request.at?,
         ))
     }));
+    if session.client == Client::Gemini {
+        events.sort_by_key(|event| event.at);
+        return Ok(events);
+    }
     let mut calls = HashMap::new();
     let mut completed = HashSet::new();
     journal::scan(

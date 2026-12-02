@@ -1,7 +1,7 @@
 # Lens
 
 Lens is a local Rust CLI for inspecting context growth and timing in Codex,
-Claude Code, Qwen Code, Kimi Code and Antigravity CLI sessions.
+Claude Code, Qwen Code, Kimi Code, Antigravity CLI and Gemini CLI sessions.
 
     lens -- codex
     lens -- claude
@@ -116,6 +116,17 @@ Lens reads completed planner steps in the CLI's local transcript. Input
 includes cache reads, and reported output already includes thinking. Calls
 without native result IDs retain an unobserved result. Antigravity uses the
 journal reader and has no Lens launch recorder.
+
+Use `lens list --client gemini` to see metered Gemini CLI conversations. Lens
+reads current JSONL and older JSON chats under `~/.gemini/tmp/<project>/chats/`
+and the native macOS sandbox cache. `GEMINI_CLI_HOME` overrides the parent
+of `.gemini`. Input already includes cache reads. Output sums candidate and
+thought tokens. Startup capture, launch recording, and prompt/tool attribution
+are unavailable for this adapter.
+
+In `lens review --json`, `journal_files_seen_by_client` counts discovered
+sessions across all dates. A command-only journal appears there and adds no
+model request to the selected period.
 
 See the [Stage 3 decision](business/stage-3.md) for the decision on a
 continuous request proxy.
@@ -248,10 +259,10 @@ between events.
 
 Lens refreshes its SQLite index on demand. It reads Codex session journals and
 archives, Claude Code project journals, Qwen project chats, Kimi main-agent
-journals and Antigravity CLI's
+journals, Gemini CLI chats and Antigravity CLI's
 `~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl`.
 Set `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `QWEN_HOME`,
-`QWEN_RUNTIME_DIR` or `KIMI_CODE_HOME` when the respective client uses a
+`QWEN_RUNTIME_DIR`, `KIMI_CODE_HOME` or `GEMINI_CLI_HOME` when the respective client uses a
 custom location. The default index is `~/.toolbelt/lens/index.sqlite3`.
 On first use Lens upgrades older indexes and retains saved baselines and
 recordings. Give a previous Lens build its own `--db PATH` after an upgrade.

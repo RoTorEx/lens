@@ -186,7 +186,9 @@ fn prepare_recording(
         Client::Codex | Client::Kimi => "AGENTS.md",
         Client::Claude => "CLAUDE.md",
         Client::Qwen => "QWEN.md",
-        Client::Antigravity => anyhow::bail!("Antigravity CLI supports journal indexing only"),
+        Client::Antigravity | Client::Gemini => {
+            anyhow::bail!("{} supports journal indexing only", client.name())
+        }
     };
     let harness = harness_version(&config_dir.join(instructions));
     let cwd = env::current_dir()?;
@@ -203,7 +205,9 @@ fn prepare_recording(
     let session = match client {
         Client::Claude => prepare_claude_session(&mut command, args),
         Client::Codex => codex_resume_id(args),
-        Client::Qwen | Client::Kimi | Client::Antigravity => explicit_session(client, args),
+        Client::Qwen | Client::Kimi | Client::Antigravity | Client::Gemini => {
+            explicit_session(client, args)
+        }
     };
     let claude = if client == Client::Claude {
         local_claude_signals()
@@ -329,7 +333,7 @@ fn approval_protocol(client: Client, args: &[OsString]) -> Option<Protocol> {
         {
             Some(Protocol::Claude)
         }
-        Client::Claude | Client::Qwen | Client::Kimi | Client::Antigravity => None,
+        Client::Claude | Client::Qwen | Client::Kimi | Client::Antigravity | Client::Gemini => None,
     }
 }
 
@@ -463,7 +467,7 @@ fn configure(
                  log_sse_deltas=false,tool_result={{max_bytes=0}}}}"
             ));
         }
-        Client::Qwen | Client::Kimi | Client::Antigravity => {
+        Client::Qwen | Client::Kimi | Client::Antigravity | Client::Gemini => {
             unreachable!("these clients use their local journals")
         }
     }

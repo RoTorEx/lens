@@ -574,7 +574,7 @@ impl App {
             "last": session.last_request,
             "span": span(&session),
             "startup": startup,
-            "membership": if exact * 2 > requests.len() { "snapshot" } else { "journal-order" },
+            "membership": if session.client == Client::Gemini { "unavailable" } else if exact * 2 > requests.len() { "snapshot" } else { "journal-order" },
             "exactRequests": exact,
             "calibration": snapshot.as_ref().map(|s| s.ratio),
             "shapes": shapes,
@@ -778,7 +778,7 @@ impl SessionDetail {
             "n": row["n"],
             "key": row["key"],
             "revision": self.value["revision"],
-            "membership": if exact { "snapshot" } else { "journal-order" },
+            "membership": if exact { "snapshot" } else if self.value["membership"] == "unavailable" { "unavailable" } else { "journal-order" },
             "items": items.iter().map(|item| item.json()).collect::<Vec<_>>(),
             "incoming": incoming,
             "change": self.change(index, rows),
@@ -797,6 +797,10 @@ impl SessionDetail {
             "reportedDelta": after["delta"],
             "boundary": after["boundary"],
         });
+        if self.value["membership"] == "unavailable" {
+            change["membership"] = json!("unavailable");
+            return change;
+        }
         if after["comparable"] != true {
             return change;
         }
