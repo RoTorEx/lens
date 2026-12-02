@@ -2099,6 +2099,118 @@ fn a_growing_journal_reuses_no_counters_from_a_rewritten_prefix() {
 }
 
 #[test]
+fn antigravity_journals_index_steps_revisions_and_complete_lines() {
+    let fixture = Fixture::new();
+    let conversation = "12345678-9012-3456-7890-123456789012";
+    let logs = format!(".gemini/antigravity-cli/brain/{conversation}/.system_generated/logs");
+    let relative = format!("{logs}/transcript_full.jsonl");
+    let step = |index, uncached, cached, output| {
+        json!({
+            "type":"PLANNER_RESPONSE", "status":"DONE", "step_index":index,
+            "created_at":"2026-07-20T12:00:00Z", "model":"local-model",
+            "input_tokens":uncached, "cache_read_tokens":cached, "output_tokens":output
+        })
+    };
+    let mut first = step(2, 14, 9, 7);
+    first["tool_calls"] = json!([{"name":"read_file","args":{"Path":"private-tool-argument"}}]);
+    let private = "PRIVATE_AUTHORED_PROMPT_473947";
+    let prompt = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","step_index":0,
+        "created_at":"2026-07-20T11:59:59Z","content":format!("<USER_REQUEST>{private}</USER_REQUEST><ADDITIONAL_METADATA>private-metadata</ADDITIONAL_METADATA>")});
+    let path = fixture.journal(
+        &relative,
+        &[prompt, first.clone(), first.clone(), step(5, 28, 12, 4)],
+    );
+    fixture.journal(&format!("{logs}/transcript.jsonl"), &[step(8, 999, 0, 3)]);
+    fixture.journal(
+        &relative.replace(conversation, "not-a-conversation"),
+        &[step(1, 900, 0, 1)],
+    );
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(file, "malformed").unwrap();
+    write!(file, "{}", step(9, 7, 0, 2)).unwrap();
+    let review = || -> Value {
+        serde_json::from_str(&fixture.output(&[
+            "review",
+            "--since",
+            "1d",
+            "--until",
+            "2026-07-20T13:00:00Z",
+            "--json",
+        ]))
+        .unwrap()
+    };
+    let before = review();
+    assert_eq!(before["journal_roots_seen"], 1);
+    assert_eq!(before["unreadable_during_refresh"], 0);
+    assert_eq!(before["bad_records_in_active_journals"], 1);
+    assert_eq!(before["clients"]["antigravity"]["usage"]["requests"], 2);
+    assert_eq!(
+        before["clients"]["antigravity"]["usage"]["input_tokens"],
+        63
+    );
+    assert_eq!(
+        before["clients"]["antigravity"]["usage"]["cache_read_tokens"],
+        21
+    );
+    assert_eq!(
+        before["clients"]["antigravity"]["usage"]["output_tokens"],
+        11
+    );
+    assert!(
+        fixture
+            .output(&["list", "--all", "--client", "antigravity"])
+            .contains("Antigravity CLI")
+    );
+    let shown = fixture.output(&[
+        "show",
+        &format!("antigravity:{conversation}"),
+        "--request",
+        "1",
+    ]);
+    assert!(shown.contains("Reported input  23"));
+    writeln!(file).unwrap();
+    writeln!(file, "{}", step(2, 12, 8, 5)).unwrap();
+    drop(file);
+    let amended = review();
+    assert_eq!(amended["clients"]["antigravity"]["usage"]["requests"], 3);
+    assert_eq!(
+        amended["clients"]["antigravity"]["usage"]["input_tokens"],
+        67
+    );
+    let db = fixture.index();
+    let files = fs::read(fixture.0.join(".toolbelt/lens/index.sqlite3")).unwrap();
+    assert!(
+        !files
+            .windows(private.len())
+            .any(|bytes| bytes == private.as_bytes())
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT input FROM requests WHERE sample='step:2'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        20
+    );
+    assert!(
+        fixture
+            .run(&["record", "antigravity"])
+            .status
+            .code()
+            .is_some_and(|code| code != 0)
+    );
+    assert!(!fixture.0.join(".toolbelt/lens/index.sqlite3.time").exists());
+    fixture.journal(&relative, &[step(12, 11, 0, 2)]);
+    let replaced = review();
+    assert_eq!(replaced["clients"]["antigravity"]["usage"]["requests"], 1);
+    assert_eq!(
+        replaced["clients"]["antigravity"]["usage"]["input_tokens"],
+        11
+    );
+}
+
+#[test]
 fn an_existing_index_gains_revision_stamps_and_keeps_saved_controls() {
     let fixture = Fixture::new();
     fixture.journal(
@@ -2134,7 +2246,7 @@ fn an_existing_index_gains_revision_stamps_and_keeps_saved_controls() {
     let input: i64 = db
         .query_row("SELECT input FROM requests", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     assert!(stamp > 0);
     assert_eq!(input, 25);
     assert_eq!(baseline, "{\"old_schema\":true}");

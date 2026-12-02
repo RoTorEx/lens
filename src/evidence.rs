@@ -104,7 +104,7 @@ impl Query {
         match self.client {
             Client::Claude => claude(self, true),
             Client::Codex => codex(self),
-            Client::Qwen | Client::Kimi => provider_inputs(self),
+            Client::Qwen | Client::Kimi | Client::Antigravity => provider_inputs(self),
         }
         .unwrap_or_else(|_| Report::unavailable("The selected journal range could not be read."))
     }
@@ -731,7 +731,9 @@ fn codex(query: &Query) -> Result<Report> {
 }
 
 fn provider_inputs(query: &Query) -> Result<Report> {
-    let markers: &[&[u8]] = if query.client == Client::Qwen {
+    let markers: &[&[u8]] = if query.client == Client::Antigravity {
+        journal::antigravity::CONTEXT_RECORDS
+    } else if query.client == Client::Qwen {
         &[b"\"user\""]
     } else {
         &[b"\"context.append_message\""]

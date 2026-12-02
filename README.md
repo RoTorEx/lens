@@ -1,7 +1,7 @@
 # Lens
 
 Lens is a local Rust CLI for inspecting context growth and timing in Codex,
-Claude Code, Qwen Code and Kimi Code sessions.
+Claude Code, Qwen Code, Kimi Code and Antigravity CLI sessions.
 
     lens -- codex
     lens -- claude
@@ -103,13 +103,19 @@ harness context and user input. Lens estimates those typed entries in journal
 order. Exact request membership and removals are unavailable from these entries.
 Actions remains available for linked tool results and issued calls.
 
-Both views analyze existing journals locally. All four clients show reported
-input, output and cache usage when available, estimated visible context
-categories, linked tools and observed compactions. Claude Code can supply
+Both views analyze existing journals locally. They show reported input,
+output and cache usage, visible context categories, linked tools and
+compactions where the client supplies that evidence. Claude Code can supply
 exact request membership on supported journals. Codex, Qwen Code and Kimi
 Code use journal order for composition. Qwen records the context window on
 supported requests. Kimi leaves capacity unavailable. Startup baseline
 capture remains available for Codex and Claude Code.
+
+Use `lens list --client antigravity` to find Antigravity CLI conversations.
+Lens reads completed planner steps in the CLI's local transcript. Input
+includes cache reads, and reported output already includes thinking. Calls
+without native result IDs retain an unobserved result. Antigravity uses the
+journal reader and has no Lens launch recorder.
 
 See the [Stage 3 decision](business/stage-3.md) for the decision on a
 continuous request proxy.
@@ -241,8 +247,10 @@ The reported span is first to last recorded activity, including idle time
 between events.
 
 Lens refreshes its SQLite index on demand. It reads Codex session journals and
-archives, Claude Code project journals, Qwen project chats and Kimi main-agent
-journals. Set `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `QWEN_HOME`,
+archives, Claude Code project journals, Qwen project chats, Kimi main-agent
+journals and Antigravity CLI's
+`~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl`.
+Set `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `QWEN_HOME`,
 `QWEN_RUNTIME_DIR` or `KIMI_CODE_HOME` when the respective client uses a
 custom location. The default index is `~/.toolbelt/lens/index.sqlite3`.
 On first use Lens upgrades older indexes and retains saved baselines and

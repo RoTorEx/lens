@@ -155,7 +155,10 @@ pub fn ordered(
     // before that request's usage, so they reach the request after it.
     let next = |offset: i64| requests.partition_point(|request| request.offset <= offset) + 1;
     let codex = session.client == Client::Codex;
-    let native = matches!(session.client, Client::Qwen | Client::Kimi);
+    let native = matches!(
+        session.client,
+        Client::Qwen | Client::Kimi | Client::Antigravity
+    );
     let mut observed: Vec<(usize, i64, Item)> = Vec::new();
     let mut replacement_offsets = std::collections::HashMap::new();
     let mut seen_codex_items = std::collections::HashSet::new();
@@ -211,7 +214,9 @@ pub fn ordered(
         |offset, line| {
             let n = next(offset);
             if native {
-                let markers: &[&[u8]] = if session.client == Client::Qwen {
+                let markers: &[&[u8]] = if session.client == Client::Antigravity {
+                    journal::antigravity::CONTEXT_RECORDS
+                } else if session.client == Client::Qwen {
                     &[b"\"user\"", b"\"assistant\"", b"\"chat_compression\""]
                 } else {
                     &[
@@ -229,6 +234,20 @@ pub fn ordered(
                 let mut output_at = None;
                 let mut items = Vec::new();
                 match (session.client, record["type"].as_str()) {
+                    (Client::Antigravity, Some("PLANNER_RESPONSE")) => {
+                        if requests
+                            .binary_search_by_key(&offset, |request| request.offset)
+                            .is_ok()
+                        {
+                            output_at = Some(offset);
+                            if let Some(text) = record["content"].as_str() {
+                                items.push(text_item(Kind::Assistant, text));
+                            }
+                        }
+                    }
+                    (Client::Antigravity, _) => {
+                        items.extend(provider_inputs(session.client, &record))
+                    }
                     (Client::Qwen, Some("user")) => {
                         items.extend(provider_inputs(session.client, &record));
                     }
@@ -909,6 +928,23 @@ fn kimi_item(part: &Value, kind: Kind) -> Option<Item> {
 
 pub(crate) fn provider_inputs(client: Client, record: &Value) -> Vec<Item> {
     match (client, record["type"].as_str()) {
+        (Client::Antigravity, Some("USER_INPUT")) => journal::antigravity::user_text(record)
+            .filter(|text| !text.is_empty())
+            .map(|text| text_item(Kind::Prompt, text))
+            .into_iter()
+            .chain(
+                record["media"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|_| attachment_item()),
+            )
+            .collect(),
+        (Client::Antigravity, Some("SYSTEM_MESSAGE")) => record["content"]
+            .as_str()
+            .map(|text| text_item(Kind::System, text))
+            .into_iter()
+            .collect(),
         (Client::Qwen, Some("user")) => {
             if providers::qwen_notifications(record).is_some() {
                 // The attribution collector supplies these as background results.

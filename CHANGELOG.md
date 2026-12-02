@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Index native Antigravity CLI conversations, per-step input, cache reads and
+  output in the session list, context timeline and dated review.
 - Show Claude's individual message inputs when its usage counter sums multiple
   model iterations. Exclude these pairs from comparable context-growth examples.
 - Preserve Git-derived Harness labels in timing recordings and expose whether

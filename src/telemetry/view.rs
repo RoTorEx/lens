@@ -934,8 +934,13 @@ fn journal_events(
         session.offset,
         |offset, line| {
             let provider;
-            let (at, marks) = if matches!(session.client, Client::Qwen | Client::Kimi) {
-                let markers: &[&[u8]] = if session.client == Client::Qwen {
+            let (at, marks) = if matches!(
+                session.client,
+                Client::Qwen | Client::Kimi | Client::Antigravity
+            ) {
+                let markers: &[&[u8]] = if session.client == Client::Antigravity {
+                    &[b"\"USER_INPUT\""]
+                } else if session.client == Client::Qwen {
                     &[
                         b"\"functionCall\"",
                         b"\"tool_result\"",

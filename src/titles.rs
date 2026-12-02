@@ -28,7 +28,7 @@ pub fn read(codex_home: &Path, sessions: &[Session]) -> HashMap<String, String> 
                 Client::Codex => codex
                     .remove(session.native_id())
                     .or_else(|| codex_first_message(session)),
-                Client::Qwen | Client::Kimi => native_title(session),
+                Client::Qwen | Client::Kimi | Client::Antigravity => native_title(session),
             };
             name.map(|name| (session.key.clone(), name))
         })
@@ -44,7 +44,9 @@ fn native_title(session: &Session) -> Option<String> {
     {
         return Some(title);
     }
-    let markers: &[&[u8]] = if session.client == Client::Qwen {
+    let markers: &[&[u8]] = if session.client == Client::Antigravity {
+        &[b"\"USER_INPUT\""]
+    } else if session.client == Client::Qwen {
         &[b"\"user\""]
     } else {
         &[b"\"turn.prompt\""]

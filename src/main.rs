@@ -228,6 +228,7 @@ fn run(cli: Cli) -> Result<u8> {
             .file_name()
             .and_then(OsStr::to_str)
             .and_then(Client::parse_id)
+            .filter(|client| client.recordable())
         else {
             let _ = writeln!(io::stderr().lock(), "Lens: native launch without recording");
             let error = std::process::Command::new(program).args(native).exec();
@@ -266,10 +267,15 @@ fn run(cli: Cli) -> Result<u8> {
         .db
         .unwrap_or_else(|| home.join(".toolbelt/lens/index.sqlite3"));
     if let Some(Command::Record { client, args }) = command {
+        ensure!(
+            client.recordable(),
+            "{} supports journal indexing only",
+            client.name()
+        );
         let config_dir = match client {
             Client::Claude => claude,
             Client::Codex => codex,
-            Client::Qwen | Client::Kimi => client.config_dir(&home),
+            Client::Qwen | Client::Kimi | Client::Antigravity => client.config_dir(&home),
         };
         let program = program
             .as_deref()

@@ -12,7 +12,7 @@ use crate::startup::{Baseline, Snapshot};
 
 const SESSION_FIELDS: &str = "
     key TEXT PRIMARY KEY,
-    client TEXT NOT NULL CHECK (client IN ('codex', 'claude', 'qwen', 'kimi')),
+    client TEXT NOT NULL CHECK (client IN ('codex', 'claude', 'qwen', 'kimi', 'antigravity')),
     path TEXT NOT NULL,
     dev INTEGER NOT NULL,
     ino INTEGER NOT NULL,
@@ -213,7 +213,7 @@ impl Index {
                 tx.execute_batch(&format!("CREATE TABLE sessions ({SESSION_FIELDS});"))?;
                 tx.execute_batch(SCHEMA)?;
             }
-            1 => {
+            1 | 2 => {
                 // Early v1 databases did not have a revision stamp.
                 let has_change_time: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'changed_at_ns')",
@@ -238,11 +238,11 @@ impl Index {
                 )?;
                 check_foreign_keys(&tx)?;
             }
-            2 => {}
+            3 => {}
             version => bail!("unsupported Lens index version {version}"),
         }
         tx.execute_batch(STARTUP_SCHEMA)?;
-        tx.pragma_update(None, "user_version", 2)?;
+        tx.pragma_update(None, "user_version", 3)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
         Ok(Self { db })
@@ -700,10 +700,11 @@ fn import(db: &Connection, journal: &Journal) -> Result<()> {
         "INSERT INTO requests (session, sample, offset, at, model, input, cached, output)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(session, sample) DO UPDATE SET input = excluded.input,
-             cached = excluded.cached, output = excluded.output
-         WHERE excluded.input + excluded.output >= requests.input + requests.output
+             cached = excluded.cached, output = excluded.output,
+             model = CASE WHEN ?9 THEN excluded.model ELSE requests.model END
+         WHERE ?9 OR (excluded.input + excluded.output >= requests.input + requests.output
            AND (excluded.input <> requests.input OR excluded.output <> requests.output
-                OR excluded.cached IS NOT requests.cached)",
+                OR excluded.cached IS NOT requests.cached))",
     )?;
     let mut put_compaction = db.prepare_cached(
         "INSERT INTO compactions (session, offset, kind, at)
@@ -740,15 +741,24 @@ fn import(db: &Connection, journal: &Journal) -> Result<()> {
             model = Some(observed.to_owned());
         }
         if let Some((key, usage)) = event.request {
+            // A repeated completed planner step revises its counters in place,
+            // including downward corrections. Retain the first position in the timeline.
+            let revised_step = journal.client == Client::Antigravity;
+            let request_model = if revised_step {
+                event.model
+            } else {
+                model.as_deref()
+            };
             put_request.execute(params![
                 journal.key,
                 key,
                 offset,
                 at,
-                model,
+                request_model,
                 usage.input,
                 usage.cached,
                 usage.output,
+                revised_step,
             ])?;
         }
         if let Some(kind) = event.compaction {

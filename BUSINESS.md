@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Lens helps the operator of Codex, Claude Code, Qwen Code and Kimi Code see which sessions put the most
+Lens helps the operator of Codex, Claude Code, Qwen Code, Kimi Code and Antigravity CLI see which sessions put the most
 pressure on the context window and identify concrete sources of large tool output.
 Its first milestone implements [VPM-52](https://linear.app/posaas-labs/issue/VPM-52/stage-0-list-sessions-and-per-request-token-growth-from-claude-code).
 
@@ -34,6 +34,12 @@ from the size of incoming tool results.
   uses the recorded total input and cache-read subset.
 - An incomplete last record is eligible when a later refresh sees its newline.
   A replaced, rewritten or truncated journal is reindexed transactionally.
+- Antigravity reads only the full transcript under
+  `~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/`.
+  One completed planner step with complete counters yields one request.
+  Gross input adds uncached input and cache reads. Output includes thinking.
+  Repeated observations of one step revise its counters at its first position.
+  Generic activity and checkpoint records do not supply planner usage.
 - Local tool text estimates and provider-reported input change are separate
   measurements. The journal can expose only part of a tool result.
 - Unattributed growth is the signed difference between a reported input rise
