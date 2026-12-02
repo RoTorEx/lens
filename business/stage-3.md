@@ -36,6 +36,11 @@ usage samples remain the basis of the timeline. The typed journal entries
 identify sources within the interval. Their membership in the provider input
 remains unavailable. Either client can omit material from its capture.
 
+Claude can sum the input of several message iterations in one response.
+When their individual counters reconcile exactly with the reported total,
+the request evidence shows each input and preserves the provider total.
+Such pairs are excluded from comparable growth examples.
+
 ## Native Codex subscription check
 
 Two short runs of a synthetic file read used the same installed Codex 0.172.0

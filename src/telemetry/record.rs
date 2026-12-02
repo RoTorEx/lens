@@ -687,7 +687,10 @@ fn harness_version(path: &Path) -> Option<String> {
             break;
         }
         if let Some(value) = line.strip_prefix("version:") {
-            return identifier(value.trim().trim_matches(['"', '\'']), 48).map(str::to_owned);
+            let value = value.trim().trim_matches(['"', '\'']);
+            return (value.len() <= 48
+                && value.split('+').all(|part| identifier(part, 48).is_some()))
+            .then(|| value.to_owned());
         }
     }
     None

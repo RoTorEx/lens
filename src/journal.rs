@@ -539,6 +539,29 @@ impl Usage {
     }
 }
 
+pub(crate) fn claude_message_iteration_inputs(message: &RawValue) -> Option<Vec<i64>> {
+    #[derive(Deserialize)]
+    struct Metering {
+        usage: Value,
+    }
+
+    let usage = serde_json::from_str::<Metering>(message.get()).ok()?.usage;
+    let iterations = usage["iterations"].as_array()?;
+    if iterations.len() < 2 {
+        return None;
+    }
+    let input = |value: &Value| {
+        Usage::claude(serde_json::from_value(value.clone()).ok()?).map(|usage| usage.input)
+    };
+    let inputs: Vec<_> = iterations
+        .iter()
+        .filter(|item| item["type"] == "message")
+        .map(input)
+        .collect::<Option<_>>()?;
+    let sum = inputs.iter().copied().try_fold(0i64, i64::checked_add)?;
+    (inputs.len() > 1 && sum == input(&usage)?).then_some(inputs)
+}
+
 fn nonnegative(value: Option<i64>) -> Option<i64> {
     value.filter(|value| *value >= 0)
 }

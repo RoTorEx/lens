@@ -173,6 +173,7 @@ struct Packet {
     clients: BTreeMap<&'static str, ClientFacts>,
     growth_examples: Vec<Growth>,
     growth_examples_skipped_source_boundary: usize,
+    growth_examples_skipped_aggregate: usize,
     startup_baselines: Vec<Startup>,
     unreadable_startup_baselines_in_index: usize,
     timing_status: &'static str,
@@ -251,6 +252,7 @@ fn packet(
     let mut sampled_journals = HashSet::new();
     let mut growth_examples = Vec::new();
     let mut growth_examples_skipped_source_boundary = 0;
+    let mut growth_examples_skipped_aggregate = 0;
     for (delta, position, index) in candidates {
         let (session, requests, compactions) = &input.timelines[position];
         let samples = samples_by_client.entry(session.client.id()).or_insert(0);
@@ -258,10 +260,13 @@ fn packet(
             continue;
         }
         if session.client == Client::Claude
-            && evidence::Query::new(session, requests, compactions, index)
-                .is_some_and(|query| query.crosses_boundary())
+            && let Some(boundary) = evidence::Query::new(session, requests, compactions, index)
+                .and_then(|query| query.comparison_boundary())
         {
-            growth_examples_skipped_source_boundary += 1;
+            match boundary {
+                evidence::Boundary::Source => growth_examples_skipped_source_boundary += 1,
+                evidence::Boundary::AggregatedUsage => growth_examples_skipped_aggregate += 1,
+            }
             continue;
         }
         *samples += 1;
@@ -321,6 +326,7 @@ fn packet(
         clients,
         growth_examples,
         growth_examples_skipped_source_boundary,
+        growth_examples_skipped_aggregate,
         startup_baselines: input
             .baselines
             .into_iter()
