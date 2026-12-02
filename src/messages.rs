@@ -148,6 +148,16 @@ pub fn ordered(
     compactions: &[i64],
     attribution: Option<&Attribution>,
 ) -> Result<Ordered> {
+    if session.client == Client::Gemini {
+        // Only native request counters are available for this provider.
+        return Ok(Ordered {
+            items: Vec::new(),
+            sums: vec![Sums::default(); requests.len()],
+            ranges: vec![(0, 0); requests.len()],
+            windows: vec![None; requests.len()],
+            followups: Vec::new(),
+        });
+    }
     let bpe = o200k_base_singleton();
     let estimate = |text: &str| estimate_text(text, bpe);
     // A message recorded at offset `o` first reaches the next request whose

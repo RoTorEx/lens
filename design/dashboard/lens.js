@@ -14,6 +14,7 @@
     qwen: { label: 'Qwen Code', fill: 'var(--colors-series3)' },
     kimi: { label: 'Kimi Code', fill: 'var(--colors-series7)' },
     antigravity: { label: 'Antigravity CLI', fill: 'var(--colors-series4)' },
+    gemini: { label: 'Gemini CLI', fill: 'var(--colors-series5)' },
   };
   const RECORDING = { recorded: 'Recorded', 'journal-only': 'Journal only', unavailable: 'Recording unavailable' };
   const BOUNDARY = {
@@ -440,7 +441,7 @@
       : `<span class="lx-swatch" style="background:${CTX[cat].fill}" aria-hidden="true"></span>`);
 
   function hydrateV2(d) {
-    const turnPrompt = (t) => (t > 0 && d.turns[t - 1] ? d.turns[t - 1].prompt : 'Before the first recorded prompt');
+    const turnPrompt = (t) => (t > 0 && d.turns[t - 1] ? d.turns[t - 1].prompt : (d.membership === 'unavailable' ? 'Prompt unavailable' : 'Before the first recorded prompt'));
     let seg = 1;
     const reqs = d.requests.map((q) => {
       if (q.segmentStart) seg = q.n;
@@ -998,7 +999,7 @@
       const notes = [];
       notes.push(q.exact
         ? (q.missing ? 'Rebuilt from the journal’s request snapshot; some bodies are missing.' : 'Exact request contents from the journal’s request snapshot.')
-        : 'Contents are estimated from journal order.');
+        : s.membership === 'unavailable' ? 'Message composition is unavailable for this journal.' : 'Contents are estimated from journal order.');
       if (s.calibration && Math.abs(s.calibration - 1) > 0.05) notes.push(`Text estimates are scaled ×${s.calibration.toFixed(2)} to match this session’s provider output counts.`);
       if (s.client === 'claude' && q.exact && q.comp.attachment) notes.push('The image estimate uses one token per 28×28 px patch with a maximum long edge of 2576 px.');
       if (q.missing) notes.push(`${q.missing} message ${q.missing === 1 ? 'body is' : 'bodies are'} referenced but not stored in the journal.`);

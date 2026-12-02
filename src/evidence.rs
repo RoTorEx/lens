@@ -105,6 +105,9 @@ impl Query {
             Client::Claude => claude(self, true),
             Client::Codex => codex(self),
             Client::Qwen | Client::Kimi | Client::Antigravity => provider_inputs(self),
+            Client::Gemini => Ok(Report::unavailable(
+                "Gemini CLI input attribution is unavailable.",
+            )),
         }
         .unwrap_or_else(|_| Report::unavailable("The selected journal range could not be read."))
     }

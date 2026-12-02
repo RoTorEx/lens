@@ -29,6 +29,7 @@ pub fn read(codex_home: &Path, sessions: &[Session]) -> HashMap<String, String> 
                     .remove(session.native_id())
                     .or_else(|| codex_first_message(session)),
                 Client::Qwen | Client::Kimi | Client::Antigravity => native_title(session),
+                Client::Gemini => None,
             };
             name.map(|name| (session.key.clone(), name))
         })

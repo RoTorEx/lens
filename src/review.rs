@@ -166,6 +166,7 @@ struct Packet {
     schema_version: u8,
     period: Period,
     journal_roots_seen: usize,
+    journal_files_seen_by_client: BTreeMap<&'static str, usize>,
     unreadable_during_refresh: usize,
     bad_records_in_active_journals: i64,
     undated_requests_in_index: i64,
@@ -204,6 +205,12 @@ fn packet(
     path: &Path,
     period: Period,
 ) -> Packet {
+    let mut journal_files_seen_by_client = BTreeMap::new();
+    for journal in &discovery.journals {
+        *journal_files_seen_by_client
+            .entry(journal.client.id())
+            .or_default() += 1;
+    }
     let mut clients = BTreeMap::<_, ClientFacts>::new();
     let mut candidates = Vec::new();
     let mut bad_records = 0;
@@ -319,6 +326,7 @@ fn packet(
         schema_version: 1,
         period,
         journal_roots_seen: discovery.roots_found,
+        journal_files_seen_by_client,
         unreadable_during_refresh: refresh.unreadable,
         bad_records_in_active_journals: bad_records,
         undated_requests_in_index: input.undated_requests,

@@ -604,7 +604,7 @@ fn issuer(
     let after = requests.partition_point(|request| request.offset <= called_at);
     let index = match client {
         Client::Codex => after,
-        Client::Claude | Client::Qwen | Client::Kimi | Client::Antigravity => {
+        Client::Claude | Client::Qwen | Client::Kimi | Client::Antigravity | Client::Gemini => {
             after.checked_sub(1)?
         }
     };
@@ -643,6 +643,9 @@ pub fn collect(
     requests: &[Request],
     compactions: &[i64],
 ) -> Result<Attribution> {
+    if session.client == Client::Gemini {
+        anyhow::bail!("Gemini CLI tool attribution is unavailable");
+    }
     let mut collector = Collector {
         session,
         requests,
@@ -670,7 +673,7 @@ pub fn collect(
             memmem::Finder::new(b"\"tool_"),
             memmem::Finder::new(b"\"user\""),
         )),
-        Client::Qwen | Client::Kimi | Client::Antigravity => None,
+        Client::Qwen | Client::Kimi | Client::Antigravity | Client::Gemini => None,
     };
     let mut transcript_prompts = Vec::new();
     let codex_user = memmem::Finder::new(b"\"user\"");
@@ -707,7 +710,7 @@ pub fn collect(
                     match session.client {
                         Client::Codex => collector.codex(frame, offset),
                         Client::Claude => collector.claude(frame, offset),
-                        Client::Qwen | Client::Kimi | Client::Antigravity => {
+                        Client::Qwen | Client::Kimi | Client::Antigravity | Client::Gemini => {
                             unreachable!("handled before legacy filtering")
                         }
                     }
@@ -1201,10 +1204,14 @@ pub fn show(
     let (data, readable) = match collect(session, requests, compactions) {
         Ok(data) => (data, true),
         Err(_) => {
-            writeln!(
-                out,
-                "Tool output is unavailable because the indexed journal could not be read."
-            )?;
+            if session.client == Client::Gemini {
+                writeln!(out, "Gemini CLI tool attribution is unavailable.")?;
+            } else {
+                writeln!(
+                    out,
+                    "Tool output is unavailable because the indexed journal could not be read."
+                )?;
+            }
             (Attribution::with_requests(requests.len()), false)
         }
     };

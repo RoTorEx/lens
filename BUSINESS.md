@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Lens helps the operator of Codex, Claude Code, Qwen Code, Kimi Code and Antigravity CLI see which sessions put the most
+Lens helps the operator of Codex, Claude Code, Qwen Code, Kimi Code, Antigravity CLI and Gemini CLI see which sessions put the most
 pressure on the context window and identify concrete sources of large tool output.
 Its first milestone implements [VPM-52](https://linear.app/posaas-labs/issue/VPM-52/stage-0-list-sessions-and-per-request-token-growth-from-claude-code).
 
@@ -40,6 +40,15 @@ from the size of incoming tool results.
   Gross input adds uncached input and cache reads. Output includes thinking.
   Repeated observations of one step revise its counters at its first position.
   Generic activity and checkpoint records do not supply planner usage.
+- Gemini CLI main chats use the full session ID from their header. A JSONL
+  continuation supersedes the older JSON copy. Replacements, removals and
+  rewinds govern which assistant messages survive. Each surviving message
+  with native input and output counters contributes once. Input already
+  contains cache reads. Output sums candidates and thoughts. The reported
+  total may also include tool-use prompt tokens and is never added again.
+- The JSON review's per-client file inventory counts distinct recognized
+  sessions at refresh time, including chat commands with no metered reply.
+  Dated usage counts only the requests in the selected period.
 - Local tool text estimates and provider-reported input change are separate
   measurements. The journal can expose only part of a tool result.
 - Unattributed growth is the signed difference between a reported input rise

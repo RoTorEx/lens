@@ -46,7 +46,8 @@ impl Fixture {
             .env_remove("CODEX_HOME")
             .env_remove("QWEN_HOME")
             .env_remove("QWEN_RUNTIME_DIR")
-            .env_remove("KIMI_CODE_HOME");
+            .env_remove("KIMI_CODE_HOME")
+            .env_remove("GEMINI_CLI_HOME");
         command
     }
 
@@ -2211,6 +2212,183 @@ fn antigravity_journals_index_steps_revisions_and_complete_lines() {
 }
 
 #[test]
+fn gemini_formats_share_full_ids_and_report_only_native_usage() {
+    let fixture = Fixture::new();
+    let chats = ".gemini/tmp/project/chats";
+    let header = |id: &str| {
+        json!({"sessionId":id,"projectHash":"example","kind":"main",
+        "startTime":"2026-07-20T11:58:00Z"})
+    };
+    let turn = |id: &str, input, cache, output, thoughts| {
+        json!({"id":id,"type":"gemini",
+        "model":"gemini-fixture","timestamp":"2026-07-20T12:00:00Z",
+        "tokens":{"input":input,"cached":cache,"output":output,"thoughts":thoughts,"tool":4,"total":input+output+thoughts+4}})
+    };
+    // When Gemini resumes a legacy document, both .json and its new .jsonl can remain.
+    let shared = "12345678-9012-3456-7890-123456789012";
+    let mut old = header(shared);
+    old["messages"] = json!([turn("old", 1500, 10, 8, 3)]);
+    fixture.journal(&format!("{chats}/session-migrated.json"), &[old]);
+    let path = fixture.journal(
+        &format!("{chats}/session-migrated.jsonl"),
+        &[
+            header(shared),
+            turn("a", 39, 3, 5, 2),
+            turn("a", 23, 9, 5, 2),
+            json!({"id":"b","type":"gemini","toolCalls":[{"id":"call","name":"read"}]}),
+        ],
+    );
+    let mut legacy = header("12345678-different-id");
+    legacy["messages"] = json!([turn("legacy", 14, 2, 4, 1)]);
+    let legacy_file = fixture.journal(&format!("{chats}/session-legacy.json"), &[]);
+    fs::write(&legacy_file, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+    let command = json!({"id":"command","type":"user",
+        "timestamp":"2026-05-01T00:00:00Z","content":"synthetic-command"});
+    fixture.journal(
+        &format!("{chats}/session-command.jsonl"),
+        &[header("command-only"), command],
+    );
+    let mut child = header("subagent");
+    child["kind"] = json!("subagent");
+    fixture.journal(
+        &format!("{chats}/session-child.jsonl"),
+        &[child, turn("child", 100, 8, 1, 0)],
+    );
+    fixture.journal(
+        &format!("{chats}/nested/session-ignored.jsonl"),
+        &[header("nested")],
+    );
+    let ag = format!(
+        ".gemini/antigravity-cli/brain/{shared}/.system_generated/logs/transcript_full.jsonl"
+    );
+    fixture.journal(&ag, &[json!({"type":"PLANNER_RESPONSE","status":"DONE","step_index":1,
+        "created_at":"2026-07-20T12:00:00Z","input_tokens":14,"cache_read_tokens":9,"output_tokens":7})]);
+    fs::write(
+        fixture.0.join(".gemini/tmp/project/.project_root"),
+        "/fixtures/gemini\n",
+    )
+    .unwrap();
+    let partial = turn("c", 53, 5, 11, 0);
+    append(&path, &partial.to_string());
+    let review = || -> Value {
+        serde_json::from_str(&fixture.output(&[
+            "review",
+            "--since",
+            "1d",
+            "--until",
+            "2026-07-20T13:00:00Z",
+            "--json",
+        ]))
+        .unwrap()
+    };
+    let initial = review();
+    assert_eq!(initial["unreadable_during_refresh"], 0);
+    assert_eq!(initial["journal_roots_seen"], 2);
+    assert_eq!(
+        initial["journal_files_seen_by_client"],
+        json!({"antigravity":1,"gemini":3})
+    );
+    let facts = &initial["clients"]["gemini"];
+    assert_eq!(facts["journals"], 2);
+    assert_eq!(facts["usage"]["requests"], 2);
+    assert_eq!(facts["usage"]["input_tokens"], 37);
+    assert_eq!(facts["usage"]["cache_read_tokens"], 11);
+    assert_eq!(facts["usage"]["output_tokens"], 12);
+    assert_eq!(
+        initial["clients"]["antigravity"]["usage"]["input_tokens"],
+        23
+    );
+    let list = fixture.output(&["list", "--all", "--client", "gemini"]);
+    assert!(list.contains("Gemini CLI"));
+    assert!(
+        fixture
+            .output(&["show", &format!("gemini:{shared}"), "--request", "1"])
+            .contains("Reported input  23")
+    );
+    assert!(
+        fixture
+            .output(&["show", "gemini:command-only"])
+            .contains("no usable model usage counters")
+    );
+    let db = fixture.index();
+    let cwd: String = db
+        .query_row(
+            "SELECT cwd FROM sessions WHERE key=?1",
+            [format!("gemini:{shared}")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(cwd, "/fixtures/gemini");
+    append(&path, "\n");
+    append(
+        &path,
+        &format!(
+            "{}\n",
+            json!({"id":"a","type":"gemini","model":"gemini-fixture"})
+        ),
+    );
+    let amended = review();
+    assert_eq!(amended["clients"]["gemini"]["usage"]["requests"], 2);
+    assert_eq!(amended["clients"]["gemini"]["usage"]["input_tokens"], 67);
+    fs::write(&legacy_file, "{").unwrap();
+    let partial_legacy = review();
+    assert_eq!(partial_legacy["unreadable_during_refresh"], 1);
+    assert_eq!(
+        partial_legacy["clients"]["gemini"]["usage"]["input_tokens"],
+        67
+    );
+    append(&path, &format!("{}\n", turn("d", 66, 4, 3, 0)));
+    {
+        let (_server, port, address) = watch(&fixture);
+        let id = format!("gemini%3A{shared}");
+        let session = dashboard_json(port, &address, &format!("/api/session?id={id}"));
+        assert_eq!(session["membership"], "unavailable");
+        assert_eq!(session["gaps"]["unavailable"], true);
+        let context = dashboard_json(port, &address, &format!("/api/context?id={id}&n=2"));
+        assert_eq!(context["membership"], "unavailable");
+        assert_eq!(context["change"]["reportedDelta"], 13);
+        assert!(context["change"].get("categoryDeltas").is_none());
+    }
+    let rejected = fixture.run(&["record", "gemini"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("journal indexing only"));
+}
+
+#[test]
+fn gemini_home_override_includes_the_native_macos_sandbox_cache() {
+    let fixture = Fixture::new();
+    for (directory, id) in [
+        (".gemini", "default-home"),
+        ("custom/.gemini", "regular"),
+        ("custom/.cache/.gemini", "sandboxed"),
+    ] {
+        fixture.journal(
+            &format!("{directory}/tmp/project/chats/session-fixture.jsonl"),
+            &[json!({"sessionId":id,"projectHash":"example"})],
+        );
+    }
+    let output = fixture
+        .command()
+        .env("GEMINI_CLI_HOME", fixture.0.join("custom"))
+        .args(["review", "--since", "7d", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let review: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(review["journal_roots_seen"], 2);
+    assert_eq!(review["journal_files_seen_by_client"]["gemini"], 2);
+    assert!(review["clients"].get("gemini").is_none());
+    let db = fixture.index();
+    let mut keys = db.prepare("SELECT key FROM sessions ORDER BY key").unwrap();
+    let ids = keys
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(ids, ["gemini:regular", "gemini:sandboxed"]);
+}
+
+#[test]
 fn an_existing_index_gains_revision_stamps_and_keeps_saved_controls() {
     let fixture = Fixture::new();
     fixture.journal(
@@ -2246,7 +2424,7 @@ fn an_existing_index_gains_revision_stamps_and_keeps_saved_controls() {
     let input: i64 = db
         .query_row("SELECT input FROM requests", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     assert!(stamp > 0);
     assert_eq!(input, 25);
     assert_eq!(baseline, "{\"old_schema\":true}");

@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Index Gemini CLI chat journals and report discovered journal counts by client,
+  including sessions with no model usage.
+
 - Index native Antigravity CLI conversations, per-step input, cache reads and
   output in the session list, context timeline and dated review.
 - Show Claude's individual message inputs when its usage counter sums multiple
