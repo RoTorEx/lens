@@ -362,8 +362,9 @@ analysis. Run `lens help COMMAND` for their options.
 
 ## Development
 
-Run `make local` from the checkout to install a development build in
-`~/.toolbelt/lens/bin/lens`. Run `make check` before committing changes.
+Run `make local` from the checkout to replace the existing Toolbelt binary
+or install a fresh build under `~/.lens/bin`. Pass `INSTALL_DIR` to choose
+a different bin directory. Run `make check` before committing changes.
 
 Product scope and accounting rules are in [BUSINESS.md](BUSINESS.md). Run
 make vibe-pull to refresh the local Vibecoding Kernel files when needed.
@@ -384,16 +385,20 @@ the plan and open decisions.
 ## Install and update
 
 On Apple Silicon macOS, run `make install` from the checkout to install the
-latest GitHub release into `~/.toolbelt/lens/bin/lens`. GitHub CLI (`gh`)
-must be signed into an account with access to the Lens repository. The personal
-Zsh configuration discovers Toolbelt bin directories at startup.
+latest stable GitHub release into `~/.lens/bin/lens`. GitHub CLI (`gh`)
+needs access to the Lens repository. Use `sh scripts/install-release.sh --dir PATH`
+for a custom root, or `--toolbelt` for `~/.toolbelt/lens`. The existing
+`LENS_INSTALL_DIR` setting selects the bin directory directly.
 
     lens version
-    lens --version
+    lens -V
     lens --help
     lens update
 
-The updater checks the archive's SHA-256 and the binary version before
+An update follows the running executable in a marked install or the existing
+Toolbelt home. `lens update --dir PATH` takes precedence. `LENS_HOME` selects
+a runtime install root when no explicit destination is set. The updater
+checks the archive's SHA-256 and the binary version before
 replacing the installed binary. Use `lens update --force` to reinstall a
 release with the same version. To install a specific release from the checkout,
 run `make install-release LENS_RELEASE_TAG=v0.1.0` with the desired tag.

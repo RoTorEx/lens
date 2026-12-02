@@ -130,8 +130,14 @@ enum Command {
     Review(review::Args),
     /// Print the installed Lens version.
     Version,
-    /// Install the latest GitHub release into Toolbelt.
+    /// Install the latest stable GitHub release in the active Lens home.
     Update {
+        /// Install in this root (the executable goes in bin/).
+        #[arg(long, value_name = "PATH", conflicts_with = "toolbelt")]
+        dir: Option<PathBuf>,
+        /// Select the personal Toolbelt home.
+        #[arg(long)]
+        toolbelt: bool,
         /// Reinstall the release even when its version matches.
         #[arg(long)]
         force: bool,
@@ -256,7 +262,13 @@ fn run(cli: Cli) -> Result<u8> {
             writeln!(io::stdout().lock(), "lens {}", env!("CARGO_PKG_VERSION"))?;
             return Ok(0);
         }
-        Some(Command::Update { force }) => return update::run(force).map(|()| 0),
+        Some(Command::Update {
+            force,
+            dir,
+            toolbelt,
+        }) => {
+            return update::run(force, dir.as_deref(), toolbelt).map(|()| 0);
+        }
         _ => {}
     }
     let home = env_path("HOME").context("HOME is required to locate the journal directories")?;

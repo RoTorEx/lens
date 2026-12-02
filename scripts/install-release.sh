@@ -7,11 +7,16 @@ fail() {
 }
 
 force=0
-if [ "${1:-}" = "--force" ]; then
-    force=1
+root=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --force) force=1 ;;
+        --dir) [ -z "$root" ] && [ -n "${2:-}" ] || fail "use one install root"; root=$2; shift ;;
+        --toolbelt) [ -z "$root" ] || fail "use one install root"; root="$HOME/.toolbelt/lens" ;;
+        *) fail "use lens update [--dir PATH | --toolbelt] [--force]" ;;
+    esac
     shift
-fi
-[ "$#" -eq 0 ] || fail "use lens update [--force]"
+done
 
 case "$(uname -s):$(uname -m)" in
     Darwin:arm64) archive=lens-macos-aarch64.tar.gz ;;
@@ -29,12 +34,26 @@ fi
 printf '%s\n' "$tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' \
     || fail "release must have a vMAJOR.MINOR.PATCH tag"
 
-bin_dir="${LENS_INSTALL_DIR:-${HOME:?HOME is required}/.toolbelt/lens/bin}"
+if [ -n "$root" ]; then
+    bin_dir="$root/bin"
+elif [ -n "${LENS_INSTALL_DIR:-}" ]; then
+    bin_dir=$LENS_INSTALL_DIR
+else
+    root=${LENS_HOME:-${LENS_ACTIVE_HOME:-${HOME:?HOME is required}/.lens}}
+    bin_dir="$root/bin"
+fi
 destination="$bin_dir/lens"
+mark_home() {
+    if [ "$(basename "$bin_dir")" = bin ]; then
+        marker="$(dirname "$bin_dir")/.lens-install"
+        [ -e "$marker" ] || [ -L "$marker" ] || touch "$marker"
+    fi
+}
 [ ! -d "$destination" ] || fail "install path is a directory: $destination"
 expected_version="lens ${tag#v}"
 if [ "$force" -eq 0 ] && [ -x "$destination" ] \
     && [ "$("$destination" --version 2>/dev/null || true)" = "$expected_version" ]; then
+    mark_home
     printf 'Already up to date (%s)\n' "$expected_version"
     exit 0
 fi
@@ -59,4 +78,5 @@ chmod 755 "$temp_dir/lens"
     || fail "downloaded binary version does not match the release"
 
 mv -f "$temp_dir/lens" "$destination"
+mark_home
 printf 'Installed %s at %s\n' "$expected_version" "$destination"

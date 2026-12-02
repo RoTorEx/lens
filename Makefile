@@ -1,7 +1,7 @@
 .DEFAULT_GOAL := check
 
 CARGO_TARGET_DIR ?= $(HOME)/construction_side/lens/target
-INSTALL_DIR ?= $(HOME)/.toolbelt/lens/bin
+LOCAL_BIN_DIR = $(if $(INSTALL_DIR),$(INSTALL_DIR),$(if $(wildcard $(HOME)/.toolbelt/lens/bin/lens),$(HOME)/.toolbelt/lens/bin,$(HOME)/.lens/bin))
 RELEASE_DIR ?= $(CARGO_TARGET_DIR)/release-assets
 RELEASE_TARGET := aarch64-apple-darwin
 RELEASE_ARCHIVE := lens-macos-aarch64.tar.gz
@@ -32,14 +32,15 @@ build:
 local: install-local
 
 install-local: build
-	mkdir -p "$(INSTALL_DIR)"
-	install -m 755 "$(CARGO_TARGET_DIR)/release/lens" "$(INSTALL_DIR)/lens"
-	"$(INSTALL_DIR)/lens" --version
+	mkdir -p "$(LOCAL_BIN_DIR)"
+	install -m 755 "$(CARGO_TARGET_DIR)/release/lens" "$(LOCAL_BIN_DIR)/lens"
+	@if [ "$$(basename "$(LOCAL_BIN_DIR)")" = bin ]; then marker="$$(dirname "$(LOCAL_BIN_DIR)")/.lens-install"; test -e "$$marker" || test -L "$$marker" || touch "$$marker"; fi
+	"$(LOCAL_BIN_DIR)/lens" --version
 
 install: install-release
 
 install-release:
-	LENS_INSTALL_DIR="$(INSTALL_DIR)" sh scripts/install-release.sh --force
+	$(if $(INSTALL_DIR),LENS_INSTALL_DIR="$(INSTALL_DIR)") sh scripts/install-release.sh --force
 
 version:
 	cargo run --locked -- --version
