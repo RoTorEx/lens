@@ -753,8 +753,12 @@ fn version_and_update_help_work_without_opening_the_index() {
     let fixture = Fixture::new();
     let version = format!("lens {}\n", env!("CARGO_PKG_VERSION"));
     assert_eq!(fixture.output(&["--version"]), version);
+    assert_eq!(fixture.output(&["-V"]), version);
     assert_eq!(fixture.output(&["version"]), version);
-    assert!(fixture.output(&["update", "--help"]).contains("--force"));
+    let help = fixture.output(&["update", "--help"]);
+    for flag in ["--force", "--dir", "--toolbelt"] {
+        assert!(help.contains(flag));
+    }
     assert!(!fixture.0.join(".toolbelt").exists());
 }
 
