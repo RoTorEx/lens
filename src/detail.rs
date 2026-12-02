@@ -509,6 +509,7 @@ impl Collector<'_> {
     fn provider(&mut self, offset: i64, line: &[u8]) {
         let client = self.session.client;
         let markers: &[&[u8]] = match client {
+            Client::Antigravity => &[b"\"USER_INPUT\"", b"\"PLANNER_RESPONSE\""],
             Client::Qwen => &[b"\"assistant\"", b"\"user\"", b"\"tool_result\""],
             Client::Kimi => &[
                 b"\"turn.prompt\"",
@@ -530,6 +531,22 @@ impl Collector<'_> {
         }
         if let Some(preview) = providers::prompt(client, &record) {
             self.data.prompts.push(Prompt { offset, preview });
+        }
+        if client == Client::Antigravity {
+            // These calls have a position but no native result IDs.
+            if let Some(calls) = record["tool_calls"].as_array()
+                && let Ok(issuer) = self
+                    .requests
+                    .binary_search_by_key(&offset, |request| request.offset)
+            {
+                for (ordinal, call) in calls.iter().enumerate() {
+                    if let Some(name) = call["name"].as_str() {
+                        let slot = format!("{}:call:{ordinal}", self.requests[issuer].sample);
+                        self.add_call(offset, &slot, name, None, call.get("args"), Some(issuer));
+                    }
+                }
+            }
+            return;
         }
         if client == Client::Kimi && record["event"]["type"] == "step.begin" {
             self.step_started = Some(offset);
@@ -587,7 +604,9 @@ fn issuer(
     let after = requests.partition_point(|request| request.offset <= called_at);
     let index = match client {
         Client::Codex => after,
-        Client::Claude | Client::Qwen | Client::Kimi => after.checked_sub(1)?,
+        Client::Claude | Client::Qwen | Client::Kimi | Client::Antigravity => {
+            after.checked_sub(1)?
+        }
     };
     let request = requests.get(index)?;
     (epoch(compactions, request.offset) == epoch(compactions, called_at)).then_some(index)
@@ -651,7 +670,7 @@ pub fn collect(
             memmem::Finder::new(b"\"tool_"),
             memmem::Finder::new(b"\"user\""),
         )),
-        Client::Qwen | Client::Kimi => None,
+        Client::Qwen | Client::Kimi | Client::Antigravity => None,
     };
     let mut transcript_prompts = Vec::new();
     let codex_user = memmem::Finder::new(b"\"user\"");
@@ -688,7 +707,7 @@ pub fn collect(
                     match session.client {
                         Client::Codex => collector.codex(frame, offset),
                         Client::Claude => collector.claude(frame, offset),
-                        Client::Qwen | Client::Kimi => {
+                        Client::Qwen | Client::Kimi | Client::Antigravity => {
                             unreachable!("handled before legacy filtering")
                         }
                     }

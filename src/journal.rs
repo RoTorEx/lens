@@ -1,3 +1,4 @@
+pub(crate) mod antigravity;
 pub(crate) mod providers;
 
 use std::borrow::Cow;
@@ -21,6 +22,7 @@ pub enum Client {
     Codex,
     Qwen,
     Kimi,
+    Antigravity,
 }
 
 impl Client {
@@ -30,6 +32,7 @@ impl Client {
             Self::Codex => "codex",
             Self::Qwen => "qwen",
             Self::Kimi => "kimi",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -39,6 +42,7 @@ impl Client {
             Self::Codex => "Codex",
             Self::Qwen => "Qwen Code",
             Self::Kimi => "Kimi Code",
+            Self::Antigravity => "Antigravity CLI",
         }
     }
 
@@ -52,6 +56,7 @@ impl Client {
             "codex" => Some(Self::Codex),
             "qwen" => Some(Self::Qwen),
             "kimi" => Some(Self::Kimi),
+            "antigravity" => Some(Self::Antigravity),
             _ => None,
         }
     }
@@ -62,8 +67,13 @@ impl Client {
             Self::Codex => ("CODEX_HOME", ".codex"),
             Self::Qwen => ("QWEN_HOME", ".qwen"),
             Self::Kimi => ("KIMI_CODE_HOME", ".kimi-code"),
+            Self::Antigravity => return home.join(".gemini/antigravity-cli"),
         };
         configured_path(variable, home).unwrap_or_else(|| home.join(default))
+    }
+
+    pub fn recordable(self) -> bool {
+        matches!(self, Self::Claude | Self::Codex | Self::Qwen | Self::Kimi)
     }
 }
 
@@ -132,6 +142,10 @@ impl Discovery {
             (Client::Codex, codex.join("archived_sessions")),
             (Client::Qwen, qwen.join("projects")),
             (Client::Kimi, Client::Kimi.config_dir(home).join("sessions")),
+            (
+                Client::Antigravity,
+                Client::Antigravity.config_dir(home).join("brain"),
+            ),
         ];
         let mut discovery = Self {
             journals: Vec::new(),
@@ -191,6 +205,12 @@ impl Discovery {
                     Client::Kimi => {
                         depth < 2 || depth == 2 && name == "agents" || depth == 3 && name == "main"
                     }
+                    Client::Antigravity => match depth {
+                        0 => name.to_str().is_some_and(is_uuid),
+                        1 => name == ".system_generated",
+                        2 => name == "logs",
+                        _ => false,
+                    },
                 };
                 if descend {
                     self.walk(client, &path, depth + 1, journals);
@@ -214,6 +234,20 @@ impl Discovery {
                 continue;
             }
             let native_id = match client {
+                Client::Antigravity => {
+                    if depth != 3 || name != "transcript_full" {
+                        continue;
+                    }
+                    let Some(id) = path
+                        .ancestors()
+                        .nth(3)
+                        .and_then(Path::file_name)
+                        .and_then(|v| v.to_str())
+                    else {
+                        continue;
+                    };
+                    id
+                }
                 Client::Qwen if depth != 2 => continue,
                 Client::Kimi => {
                     if depth != 4 || name != "wire" {
@@ -265,6 +299,9 @@ pub fn indexing(
     line: &[u8],
     offset: i64,
 ) -> serde_json::Result<Option<(Option<i64>, IndexEvent<'_>)>> {
+    if client == Client::Antigravity {
+        return antigravity::indexing(line).map(Some);
+    }
     if matches!(client, Client::Qwen | Client::Kimi) {
         return providers::indexing(client, line, offset).map(Some);
     }

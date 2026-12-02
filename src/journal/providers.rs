@@ -172,6 +172,9 @@ pub(crate) fn record_time(client: Client, value: &Value) -> Option<i64> {
         Client::Qwen => DateTime::parse_from_rfc3339(value["timestamp"].as_str()?)
             .ok()
             .map(|time| time.timestamp_millis()),
+        Client::Antigravity => DateTime::parse_from_rfc3339(value["created_at"].as_str()?)
+            .ok()
+            .map(|time| time.timestamp_millis()),
         _ => None,
     }
 }
@@ -235,6 +238,12 @@ pub(crate) fn qwen_notifications(record: &Value) -> Option<Vec<QwenNotification<
 
 pub(crate) fn prompt(client: Client, record: &Value) -> Option<String> {
     let (text, attachment) = match client {
+        Client::Antigravity => (
+            crate::titles::user_preview(super::antigravity::user_text(record)?),
+            record["media"]
+                .as_array()
+                .is_some_and(|media| !media.is_empty()),
+        ),
         Client::Qwen if qwen_user(record) => (
             qwen_parts(&record["message"]).find_map(|part| {
                 (part["thought"] != true)

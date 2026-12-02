@@ -13,6 +13,7 @@
     codex: { label: 'Codex', fill: 'var(--colors-series1)' },
     qwen: { label: 'Qwen Code', fill: 'var(--colors-series3)' },
     kimi: { label: 'Kimi Code', fill: 'var(--colors-series7)' },
+    antigravity: { label: 'Antigravity CLI', fill: 'var(--colors-series4)' },
   };
   const RECORDING = { recorded: 'Recorded', 'journal-only': 'Journal only', unavailable: 'Recording unavailable' };
   const BOUNDARY = {
