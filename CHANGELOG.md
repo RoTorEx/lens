@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-03
+
 - Add an Overview page to `lens watch`: session state, requests, median and
   mean input and output per session, cold start, active time and
   compactions, with activity by day and client, distributions of length,
