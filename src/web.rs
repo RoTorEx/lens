@@ -178,11 +178,17 @@ impl App {
                 "text/html; charset=utf-8",
                 page("Sessions", "sessions"),
             ),
+            "/overview.html" => reply(
+                200,
+                "text/html; charset=utf-8",
+                page("Overview", "overview"),
+            ),
             "/session.html" => reply(200, "text/html; charset=utf-8", page("Session", "session")),
             "/assets/tokens.css" => reply(200, "text/css; charset=utf-8", TOKENS_CSS),
             "/assets/components.css" => reply(200, "text/css; charset=utf-8", COMPONENTS_CSS),
             "/assets/lens.js" => reply(200, "text/javascript; charset=utf-8", LENS_JS),
             "/api/sessions" => self.api(|app| app.sessions(&query)),
+            "/api/overview" => self.api(|app| app.overview(&query)),
             "/api/context" => self.api(|app| {
                 let id = query.get("id").map(String::as_str).unwrap_or_default();
                 app.context(id, &query)
@@ -244,17 +250,7 @@ impl App {
         );
         let refresh = self.index.refresh(&discovery)?;
         let now = Utc::now().timestamp_millis();
-        let days = match query.get("period").map(String::as_str) {
-            Some("24h") => Some(1),
-            Some("30d") => Some(30),
-            Some("all") => None,
-            _ => Some(7),
-        };
-        let cutoff = days.map(|days| now - days * DAY_MS);
-        let client = match query.get("client").map(String::as_str) {
-            Some(client) => Client::parse_id(client),
-            _ => None,
-        };
+        let (cutoff, client) = period_filter(query, now);
         let (overview, series) = self.index.dashboard_input(cutoff, now, client)?;
         let titles = crate::titles::read(&self.sources.codex, &overview.sessions);
         let recorded = crate::telemetry::recorded_session_keys(&self.db);
@@ -310,6 +306,75 @@ impl App {
             "unreadable": refresh.unreadable,
             "roots": discovery.roots_found,
             "periodStart": cutoff,
+        }))
+    }
+
+    /// The period overview: lifetime figures of the sessions active in the
+    /// period, their hourly activity, the typical input by request number
+    /// and Harness labels from recorded launches. Index data only.
+    fn overview(&mut self, query: &HashMap<String, String>) -> Result<Value> {
+        let discovery = Discovery::read(
+            &self.sources.home,
+            &self.sources.claude,
+            &self.sources.codex,
+        );
+        let refresh = self.index.refresh(&discovery)?;
+        let now = Utc::now().timestamp_millis();
+        let (cutoff, client) = period_filter(query, now);
+        let include_automated = query.get("automated").is_some_and(|value| value == "all");
+        let timelines = self.index.period_timelines(cutoff, client)?;
+        let listed: Vec<Session> = timelines.iter().map(|(s, _, _)| s.clone()).collect();
+        let titles = crate::titles::read(&self.sources.codex, &listed);
+        let recorded = crate::telemetry::recorded_session_keys(&self.db);
+        let (harness, launches) = crate::telemetry::harness_labels(&self.db).unwrap_or_default();
+        let mut activity = crate::overview::Activity::default();
+        let mut series = Vec::new();
+        let mut sessions = Vec::new();
+        let mut hidden = 0;
+        for (session, requests, compactions) in &timelines {
+            let automation = (session.client == Client::Codex
+                && session.model.as_deref() == Some("codex-auto-review"))
+            .then_some("approval-review");
+            if automation.is_some() && !include_automated {
+                hidden += 1;
+                continue;
+            }
+            activity.add(session.client.id(), requests, cutoff, now);
+            series.push(requests.iter().map(|r| r.usage.input).collect::<Vec<_>>());
+            let recording_key = crate::telemetry::session_key_for_recording(session);
+            let mut row =
+                crate::overview::session_figures(session, requests, compactions, cutoff, Some(now));
+            row["id"] = json!(session.key);
+            row["short"] = json!(session.short_id());
+            row["name"] = json!(
+                titles
+                    .get(&session.key)
+                    .cloned()
+                    .unwrap_or_else(|| session.project().to_owned())
+            );
+            row["project"] = json!(self.project(session.cwd.as_deref()));
+            row["client"] = json!(session.client.id());
+            row["model"] = json!(session.model);
+            row["created"] = json!(session.started);
+            row["last"] = json!(session.last_request.or(session.ended));
+            row["automation"] = json!(automation);
+            row["recordingStatus"] = json!(recording_status(&recorded, &recording_key));
+            row["harness"] = json!(harness.get(&recording_key));
+            sessions.push(row);
+        }
+        Ok(json!({
+            "now": now,
+            "periodStart": cutoff,
+            "sessions": sessions,
+            "hiddenAutomated": hidden,
+            "activity": activity.json(),
+            "curve": crate::overview::input_curve(&series),
+            "harness": launches.iter().map(|(label, first, count)| json!({
+                "label": label, "firstLaunch": first, "launches": count,
+            })).collect::<Vec<_>>(),
+            "idleGapMs": crate::overview::IDLE_GAP_MS,
+            "unreadable": refresh.unreadable,
+            "roots": discovery.roots_found,
         }))
     }
 
@@ -942,6 +1007,21 @@ fn revision(session: &Session) -> String {
         "{}:{:?}:{}",
         session.key, session.stamp, session.offset
     ))
+}
+
+/// The period start and client chosen by `period` and `client` query values.
+/// Unknown values fall back to seven days and every client.
+fn period_filter(query: &HashMap<String, String>, now: i64) -> (Option<i64>, Option<Client>) {
+    let days = match query.get("period").map(String::as_str) {
+        Some("24h") => Some(1),
+        Some("30d") => Some(30),
+        Some("all") => None,
+        _ => Some(7),
+    };
+    let client = query
+        .get("client")
+        .and_then(|client| Client::parse_id(client));
+    (days.map(|days| now - days * DAY_MS), client)
 }
 
 fn recording_status(

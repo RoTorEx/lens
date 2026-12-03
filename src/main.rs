@@ -3,6 +3,7 @@ mod evidence;
 mod index;
 mod journal;
 mod messages;
+mod overview;
 mod review;
 mod snapshot;
 mod startup;

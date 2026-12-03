@@ -2,7 +2,7 @@
 
 Lens helps the operator explain context growth and timing in local subscription sessions.
 
-**Updated** 29 November 2026
+**Updated** 3 December 2026
 
 **Next** Publish the verified 0.4.0 candidate after operator approval and check the update from the published archive.
 
@@ -18,6 +18,7 @@ Lens helps the operator explain context growth and timing in local subscription 
 | Implemented | Session timeline | Inspect model requests, retained harness events and observed check outcomes in Time. [VPM-51](https://linear.app/posaas-labs/issue/VPM-51) |
 | Verified | First beta backend | Native launch continues when local recording cannot start. Checks cover request provenance, scoped counts, stable links, exact timing joins, and legacy databases. |
 | Verified | First beta dashboard | The packaged artifact opens the real Claude and Codex evidence and Timing workflows. Synthetic histories exercise delayed evidence, boundaries and refresh recovery. [Dashboard task](tasks/20261129T110416.819Z--lens-beta-dashboard.md) |
+| Verified | Overview and session Summary | One page shows sessions, compactions, token use per session, length and duration distributions, a recommended session length and cold start by Harness version. Each session adds iterations, tools, skills and rule reads. Checked on real Claude and Codex journals in both themes. |
 | In review | 0.4.0 beta acceptance | The local Apple Silicon archive passed the checksum and installer checks. Both native clients pass their version flags through Lens. Publish after operator approval, then verify the update from GitHub. |
 | Proposed | Harness A/B profiles | Test a per-launch profile switch and compare two configurations on each machine. [P-017](https://github.com/RoTorEx/config/blob/1338b95/dotfiles/agents/shared/PROPOSALS.md#L33) |
 

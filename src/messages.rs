@@ -245,10 +245,11 @@ pub fn ordered(
                 let mut items = Vec::new();
                 match (session.client, record["type"].as_str()) {
                     (Client::Antigravity, Some("PLANNER_RESPONSE")) => {
-                        if requests
+                        // Only a planner step with a recorded request yields output.
+                        let sampled = requests
                             .binary_search_by_key(&offset, |request| request.offset)
-                            .is_ok()
-                        {
+                            .is_ok();
+                        if sampled {
                             output_at = Some(offset);
                             if let Some(text) = record["content"].as_str() {
                                 items.push(text_item(Kind::Assistant, text));

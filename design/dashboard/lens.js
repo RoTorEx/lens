@@ -49,12 +49,14 @@
   const source = fixture
     ? {
       sessions: async (q) => fixture.sessions(q),
+      overview: async (q) => fixture.overview(q),
       session: async (id) => fixture.session(id),
       context: async (id, request, revision) => fixture.context(id, null, revision, request),
       timing: async (id) => fixture.timing(id),
     }
     : {
       sessions: (q) => fetchJson(`/api/sessions?${new URLSearchParams({ period: q.period, client: q.client })}`),
+      overview: (q) => fetchJson(`/api/overview?${new URLSearchParams({ period: q.period, client: q.client, automated: q.automated ? 'all' : 'hidden' })}`),
       session: (id) => fetchJson(`/api/session?${new URLSearchParams({ id })}`),
       context: (id, request, revision) => fetchJson(`/api/context?${new URLSearchParams({ id, request, revision })}`),
       timing: (id) => fetchJson(`/api/timing?${new URLSearchParams({ id })}`),
@@ -67,7 +69,7 @@
   const tok = (v) => {
     if (v == null) return '—';
     const a = Math.abs(v);
-    const s = a >= 1e9 ? `${(a / 1e9).toFixed(a >= 1e10 ? 0 : 1)}B` : a >= 1e6 ? `${(a / 1e6).toFixed(a >= 1e7 ? 0 : 1)}M` : a >= 1e3 ? `${(a / 1e3).toFixed(a >= 1e5 ? 0 : 1)}k` : `${a}`;
+    const s = a >= 1e9 ? `${(a / 1e9).toFixed(a >= 1e10 ? 0 : 1)}B` : a >= 1e6 ? `${(a / 1e6).toFixed(a >= 1e7 ? 0 : 1)}M` : a >= 1e3 ? `${(a / 1e3).toFixed(a >= 1e5 ? 0 : 1)}k` : `${Math.round(a)}`;
     return v < 0 ? `−${s}` : s;
   };
   const signed = (v) => (v == null ? '—' : v > 0 ? `+${tok(v)}` : tok(v));
@@ -108,6 +110,41 @@
     const step = 10 ** Math.floor(Math.log10(Math.max(1, v)));
     return [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].map((m) => m * step).find((x) => x >= v) || v;
   };
+
+  // ---------------------------------------------------------------- statistics
+  // Quantiles interpolate linearly between ranks, as in the overview API.
+  const finite = (list) => list.filter((v) => v != null && Number.isFinite(v));
+  const quantile = (list, q) => {
+    const v = finite(list).sort((a, b) => a - b);
+    if (!v.length) return null;
+    const at = q * (v.length - 1);
+    const lo = Math.floor(at);
+    const hi = Math.ceil(at);
+    return v[lo] + (v[hi] - v[lo]) * (at - lo);
+  };
+  const median = (list) => quantile(list, 0.5);
+  const mean = (list) => { const v = finite(list); return v.length ? sum(v, (x) => x) / v.length : null; };
+  const rounded = (v) => (v == null ? null : Math.round(v));
+  // Counts values into buckets with ascending inclusive upper bounds; the
+  // last bucket (max: null) is open.
+  const histogram = (values, buckets) => buckets.map((b, i) => {
+    const lo = i ? buckets[i - 1].max : -Infinity;
+    return { ...b, value: finite(values).filter((v) => v > lo && (b.max == null || v <= b.max)).length };
+  });
+  // A pause between requests longer than this is idle time (overview API:
+  // IDLE_GAP_MS); active time sums only the shorter pauses.
+  const IDLE_GAP = 15 * MIN;
+  const activeTime = (requests) => {
+    let total = null;
+    let previous = null;
+    for (const q of requests) {
+      if (q.at == null) continue;
+      if (previous != null && q.at >= previous) total = (total || 0) + (q.at - previous <= IDLE_GAP ? q.at - previous : 0);
+      previous = q.at;
+    }
+    return total;
+  };
+  const plural = (n, word, many = `${word}s`) => `${count(n)} ${n === 1 ? word : many}`;
 
   // ---------------------------------------------------------------- shared UI
   const ICON = {
@@ -158,9 +195,25 @@
     return link('sessions.html', Object.fromEntries(q));
   };
 
-  function topbar(crumbs) {
+  // Overview shares the list's period, client and automation choice.
+  const overviewHref = () => {
+    let saved = '';
+    try { saved = sessionStorage.getItem(LIST_KEY) || ''; } catch { /* storage unavailable */ }
+    const q = new URLSearchParams(saved);
+    return link('overview.html', { period: q.get('period'), client: q.get('client'), automated: q.get('automated') });
+  };
+  function refreshNav(root) {
+    root.querySelector('[data-role="nav-overview"]')?.setAttribute('href', overviewHref());
+    root.querySelector('[data-role="back"]')?.setAttribute('href', listHref());
+  }
+
+  function topbar(crumbs, current) {
     return `<header class="lx-topbar">
       <a class="lx-brand" href="${esc(listHref())}" data-role="home">${ICON.lens}lens</a>
+      <nav class="lx-topnav" aria-label="Lens">
+        <a href="${esc(overviewHref())}" data-role="nav-overview"${current === 'overview' ? ' aria-current="page"' : ''}>Overview</a>
+        <a href="${esc(listHref())}" data-role="back"${current === 'sessions' ? ' aria-current="page"' : ''}>Sessions</a>
+      </nav>
       <nav class="lx-crumbs" aria-label="Breadcrumb">${crumbs}</nav>
       <div class="lx-topbar-end">
         <span data-role="status" role="status" aria-live="polite"></span>
@@ -230,8 +283,6 @@
   // tab's session storage for the breadcrumb.
   function sessionsPage(root) {
     applyTheme();
-    const PERIODS = { '24h': '24h', '7d': '7d', '30d': '30d', all: 'All' };
-    const CLIENT_KEYS = ['all', ...Object.keys(CLIENTS)];
     const SORTS = ['name', 'last', 'peak', 'requests', 'compactions'];
     const pick = (value, allowed, fallback) => (allowed.includes(value) ? value : fallback);
     const state = {
@@ -244,7 +295,7 @@
       shown: PAGE, data: null,
     };
     let scrollY = Number(params.get('y')) || 0;
-    root.innerHTML = `${topbar('<span class="lx-current">Sessions</span>')}
+    root.innerHTML = `${topbar('', 'sessions')}
       <main class="lx-page lx-list-page">
         <div class="lx-list-head"><h1>Sessions</h1><p class="lx-summary" data-role="summary" aria-live="polite"></p></div>
         <div class="lx-filters" role="search">
@@ -273,6 +324,7 @@
       const q = new URLSearchParams();
       for (const [k, v] of Object.entries(values)) if (v != null) q.set(k, v);
       try { sessionStorage.setItem(LIST_KEY, `${q}`); } catch { /* storage unavailable */ }
+      refreshNav(root);
     };
     // Remember the opened row and scroll position for the return trip.
     const remember = (id) => {
@@ -419,6 +471,435 @@
     load();
   }
 
+  // ---------------------------------------------------------------- overview page
+  // The period at a glance: how many sessions, in which state, what they
+  // consumed, how long they lasted, when they compacted, how the cold start
+  // moved across Harness versions, and a session length to aim for. Built
+  // from /api/overview (index counters only).
+  const PERIODS = { '24h': '24h', '7d': '7d', '30d': '30d', all: 'All' };
+  const CLIENT_KEYS = ['all', ...Object.keys(CLIENTS)];
+  const pickValue = (value, allowed, fallback) => (allowed.includes(value) ? value : fallback);
+  // A recommendation needs this many sessions with a first compaction; it
+  // uses their lower quartile so three in four compacted later.
+  const RECOMMEND_MIN = 5;
+  const RECOMMEND_Q = 0.25;
+  const DAY = 864e5;
+
+  const LENGTH_BUCKETS = [
+    { label: '1', max: 1 }, { label: '2–5', max: 5 }, { label: '6–10', max: 10 }, { label: '11–25', max: 25 },
+    { label: '26–50', max: 50 }, { label: '51–100', max: 100 }, { label: '101–200', max: 200 },
+    { label: '201–500', max: 500 }, { label: '500+', max: null },
+  ];
+  const TIME_BUCKETS = [
+    { label: '<1m', max: MIN }, { label: '1–5m', max: 5 * MIN }, { label: '5–15m', max: 15 * MIN },
+    { label: '15–30m', max: 30 * MIN }, { label: '30m–1h', max: 60 * MIN }, { label: '1–2h', max: 120 * MIN },
+    { label: '2–4h', max: 240 * MIN }, { label: '4–8h', max: 480 * MIN }, { label: '8h+', max: null },
+  ];
+  const PEAK_BUCKETS = [
+    { label: '<25k', max: 25e3 }, { label: '25–50k', max: 50e3 }, { label: '50–100k', max: 100e3 },
+    { label: '100–150k', max: 150e3 }, { label: '150–200k', max: 200e3 }, { label: '200–300k', max: 300e3 },
+    { label: '300–500k', max: 500e3 }, { label: '500k–1M', max: 1e6 }, { label: '1M+', max: null },
+  ];
+  const COMPACTION_BUCKETS = [
+    { label: '0', max: 0 }, { label: '1', max: 1 }, { label: '2', max: 2 }, { label: '3', max: 3 },
+    { label: '4', max: 4 }, { label: '5–9', max: 9 }, { label: '10+', max: null },
+  ];
+  const harnessShort = (label) => (label.length > 18 ? `${label.slice(0, 17)}…` : label);
+  const dayLabel = (t) => { const d = new Date(t); return `${MONTHS[d.getMonth()]} ${d.getDate()}`; };
+  const startOfDay = (t) => { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); };
+  const startOfWeek = (t) => { const d = new Date(startOfDay(t)); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return d.getTime(); };
+  const nextDay = (t) => { const d = new Date(t); d.setDate(d.getDate() + 1); return d.getTime(); };
+  const nextWeek = (t) => { const d = new Date(t); d.setDate(d.getDate() + 7); return d.getTime(); };
+  const perRequest = (r) => (r.requests ? r.sumInput / r.requests : null);
+
+  // The recommended length: the lower quartile of requests and active time
+  // before the first compaction, with the evidence behind it.
+  function recommendation(rows, curve) {
+    const compacted = rows.filter((r) => r.firstCompaction);
+    const out = { compacted: compacted.length, sessions: rows.length };
+    if (compacted.length >= RECOMMEND_MIN) {
+      out.requests = Math.max(1, Math.round(quantile(compacted.map((r) => r.firstCompaction.n), RECOMMEND_Q)));
+      out.medianRequests = rounded(median(compacted.map((r) => r.firstCompaction.n)));
+      out.active = quantile(compacted.map((r) => r.firstCompaction.activeMs), RECOMMEND_Q);
+      out.medianActive = median(compacted.map((r) => r.firstCompaction.activeMs));
+      out.shorter = rows.filter((r) => r.requests < out.requests).length / Math.max(1, rows.length);
+    }
+    if (curve.length) {
+      const cold = curve[0].median;
+      out.cold = cold;
+      out.doubles = curve.find((p) => p.median >= cold * 2)?.n ?? null;
+      if (out.requests) out.atRecommended = curve.reduce((a, b) => (Math.abs(b.n - out.requests) < Math.abs(a.n - out.requests) ? b : a));
+    }
+    return out;
+  }
+
+  function overviewPage(root) {
+    applyTheme();
+    const state = {
+      period: pickValue(params.get('period'), Object.keys(PERIODS), '7d'),
+      client: pickValue(params.get('client'), CLIENT_KEYS, 'all'),
+      automated: params.get('automated') === 'all',
+      activity: 'requests', duration: 'active', data: null,
+    };
+    root.innerHTML = `${topbar('', 'overview')}
+      <main class="lx-page lx-list-page lx-overview">
+        <div class="lx-list-head"><h1>Overview</h1><p class="lx-summary" data-role="summary" aria-live="polite"></p></div>
+        <div class="lx-filters">
+          <span class="lx-filter-label" id="period-label">Period</span>
+          <div class="lx-seg" data-role="period" role="group" aria-labelledby="period-label">${Object.entries(PERIODS).map(([p, l]) => `<button type="button" data-value="${p}">${l}</button>`).join('')}</div>
+          <span class="lx-filter-label" id="client-label">Client</span>
+          <div class="lx-seg" data-role="client" role="group" aria-labelledby="client-label">${CLIENT_KEYS.map((c) => `<button type="button" data-value="${c}">${CLIENTS[c]?.label || 'All'}</button>`).join('')}</div>
+          <span class="lx-spacer"></span>
+          <span class="lx-automation" data-role="automation"></span>
+        </div>
+        <div data-role="body" class="lx-view">${loading('the overview')}</div>
+      </main>`;
+    const body = root.querySelector('[data-role="body"]');
+    let loadId = 0;
+
+    // The list and the overview share period, client and automation.
+    const persist = () => {
+      const values = {
+        period: state.period === '7d' ? null : state.period,
+        client: state.client === 'all' ? null : state.client,
+        automated: state.automated ? 'all' : null,
+      };
+      saveParams(values);
+      try {
+        const q = new URLSearchParams(sessionStorage.getItem(LIST_KEY) || '');
+        for (const [k, v] of Object.entries(values)) if (v == null) q.delete(k); else q.set(k, v);
+        q.delete('focus'); q.delete('y');
+        sessionStorage.setItem(LIST_KEY, `${q}`);
+      } catch { /* storage unavailable */ }
+      refreshNav(root);
+    };
+
+    async function load() {
+      const id = ++loadId;
+      root.querySelectorAll('[data-role="period"] button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.value === state.period));
+      root.querySelectorAll('[data-role="client"] button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.value === state.client));
+      status(root, 'Reading the index…');
+      if (!state.data) body.innerHTML = loading('the overview');
+      try {
+        const data = await source.overview({ period: state.period, client: state.client, automated: state.automated, state: params.get('state') });
+        if (id !== loadId) return;
+        state.data = data;
+        NOW = data.now || Date.now();
+        status(root, data.unreadable ? `Partial index · ${clock(NOW)}` : `Index current · ${clock(NOW)}`, !data.unreadable);
+        render();
+      } catch (error) {
+        if (id !== loadId) return;
+        status(root, state.data ? 'Refresh failed · showing earlier results' : 'Load failed', false);
+        if (!state.data) body.innerHTML = failure(error, false);
+      }
+    }
+    bindTopbar(root, load, () => { if (state.data) render(); });
+
+    const sessionHref = (r) => link('session.html', { id: r.id });
+
+    function render() {
+      const d = state.data;
+      const rows = d.sessions;
+      const auto = root.querySelector('[data-role="automation"]');
+      auto.innerHTML = d.hiddenAutomated || state.automated
+        ? `<span class="lx-secondary">${state.automated ? 'Automated reviews included' : `${plural(d.hiddenAutomated, 'automated review')} hidden`}</span>
+          <button class="lx-btn" type="button" aria-pressed="${state.automated}" data-action="automation">${state.automated ? 'Hide automated' : 'Show all'}</button>` : '';
+      auto.querySelector('button')?.addEventListener('click', () => {
+        state.automated = !state.automated; persist(); load();
+        root.querySelector('[data-action="automation"]')?.focus();
+      });
+      const periodRequests = sum(rows, (r) => r.periodUsage.requests);
+      const eligible = sum(rows, (r) => r.periodUsage.cacheEligibleInput);
+      const cache = eligible ? sum(rows, (r) => r.periodUsage.cached) / eligible : null;
+      root.querySelector('[data-role="summary"]').innerHTML = rows.length
+        ? `<b>${count(rows.length)}</b> session${rows.length === 1 ? '' : 's'} active · <b>${count(periodRequests)}</b> requests · <b>${tok(sum(rows, (r) => r.periodUsage.input))}</b> input processed${cache == null ? '' : ` · <b>${pct(cache)}</b> from cache`}`
+        : '';
+      if (!rows.length) {
+        body.innerHTML = `<div class="lx-card"><div class="lx-empty"><strong>No sessions in this period</strong>${d.roots === 0 ? 'Lens found no supported agent journal directories.' : 'Widen the period or choose another client.'}</div></div>`;
+        return;
+      }
+
+      // ---- figures
+      const idle = d.idleGapMs || IDLE_GAP;
+      const age = (r) => (r.last == null ? Infinity : NOW - r.last);
+      const active = rows.filter((r) => age(r) <= idle).length;
+      const today = rows.filter((r) => age(r) > idle && age(r) <= DAY).length;
+      const earlier = rows.length - active - today;
+      const started = rows.filter((r) => r.created != null && (d.periodStart == null || r.created >= d.periodStart)).length;
+      const compactions = sum(rows, (r) => r.compactions);
+      const compacted = rows.filter((r) => r.compactions > 0).length;
+      const inputs = rows.map((r) => r.sumInput);
+      const outputs = rows.map((r) => r.sumOutput);
+      const colds = rows.map((r) => r.first);
+      const actives = rows.map((r) => r.activeMs);
+      const rec = recommendation(rows, d.curve || []);
+      const kpi = (label, value, note, extra = '', title = '') => `<div class="lx-kpi"${title ? ` title="${esc(title)}"` : ''}><div class="lx-kpi-label">${label}</div><div class="lx-kpi-value">${value}</div><div class="lx-kpi-note">${note}</div>${extra}</div>`;
+      const stateBar = `<div class="lx-meter" role="img" aria-label="${active} active, ${today} today, ${earlier} earlier">
+          <i style="flex:${active};background:var(--colors-series3)"></i><i style="flex:${today};background:var(--colors-series1)"></i><i style="flex:${earlier};background:var(--colors-structure2)"></i></div>`;
+
+      body.innerHTML = `
+        <section class="lx-kpis lx-kpis-fluid" aria-label="Period figures">
+          ${kpi('Sessions', count(rows.length), `${count(active)} active now · ${count(started)} started`, stateBar, `Active: a request within the last ${duration(idle)}. Today: within 24 hours. The rest are idle.`)}
+          ${kpi('Requests', count(periodRequests), `median ${count(rounded(median(rows.map((r) => r.requests))))} per session`)}
+          ${kpi('Input / session', tok(median(inputs)), `mean ${tok(mean(inputs))} · p75 ${tok(quantile(inputs, 0.75))}`, '', 'Provider-reported input summed over each session’s requests, including cache reads')}
+          ${kpi('Output / session', tok(median(outputs)), `mean ${tok(mean(outputs))}`)}
+          ${kpi('Input / request', tok(median(rows.map(perRequest))), `mean ${tok(mean(rows.map(perRequest)))}`, '', 'Each session’s mean input per request; the median across sessions')}
+          ${kpi('Compactions', count(compactions), `${count(compacted)} sessions · ${pct(compacted / rows.length)}`)}
+          ${kpi('Cold start', tok(median(colds)), `p25 ${tok(quantile(colds, 0.25))} · p75 ${tok(quantile(colds, 0.75))}`, '', 'First recorded input of each session')}
+          ${kpi('Active time', duration(median(actives)), `median per session · mean ${duration(mean(actives))}`, '', `Time between requests, excluding pauses over ${duration(idle)}`)}
+        </section>
+
+        <div class="lx-grid">
+          <section class="lx-card lx-span-8" aria-labelledby="activity-title">
+            <div class="lx-card-head"><h2 id="activity-title">Activity</h2><span class="lx-sub" data-role="activity-sub"></span>
+              <div class="lx-card-head-end"><div class="lx-seg" data-role="activity" role="group" aria-label="Activity measure">
+                <button type="button" data-value="requests">Requests</button><button type="button" data-value="sessions">Sessions started</button><button type="button" data-value="input">Input</button></div></div></div>
+            <div class="lx-chart-host" data-role="activity-chart"></div>
+            <div class="lx-chart-foot"><div class="lx-legend" data-role="activity-legend"></div></div>
+          </section>
+          <section class="lx-card lx-span-4 lx-recommend" aria-labelledby="rec-title">${recommendCard(rec)}</section>
+        </div>
+
+        <div class="lx-grid">
+          <section class="lx-card lx-span-8" aria-labelledby="curve-title">
+            <div class="lx-card-head"><h2 id="curve-title">Context by request number</h2><span class="lx-sub">Reported input at each request · median with p25–p75 · log scale</span></div>
+            <div class="lx-chart-host" data-role="curve-chart"></div>
+            <div class="lx-chart-foot"><div class="lx-legend"><span><span class="lx-swatch-line lx-swatch-median" aria-hidden="true"></span>Median</span><span><span class="lx-swatch" style="background:var(--colors-chart-area)" aria-hidden="true"></span>Middle half of sessions</span>${rec.requests ? '<span><span class="lx-swatch-line lx-swatch-marker" aria-hidden="true"></span>Recommended length</span>' : ''}</div>
+              <div class="lx-secondary">${rec.doubles ? `The median session doubles its cold start by request #${rec.doubles}.` : ''}</div></div>
+          </section>
+          <section class="lx-card lx-span-4" aria-labelledby="cmp-title">
+            <div class="lx-card-head"><h2 id="cmp-title">Compactions per session</h2></div>
+            <div data-role="compaction-chart"></div>
+            <p class="lx-footnote">${count(compacted)} of ${plural(rows.length, 'session')} compacted at least once; ${count(compactions)} compaction${compactions === 1 ? '' : 's'} in total.</p>
+          </section>
+        </div>
+
+        <div class="lx-grid">
+          <section class="lx-card lx-span-4" aria-labelledby="len-title">
+            <div class="lx-card-head"><h2 id="len-title">Session length</h2><span class="lx-sub">Requests per session</span></div>
+            <div data-role="length-chart"></div>
+            <p class="lx-footnote">Median ${count(rounded(median(rows.map((r) => r.requests))))} · mean ${count(rounded(mean(rows.map((r) => r.requests))))} · p90 ${count(rounded(quantile(rows.map((r) => r.requests), 0.9)))} requests</p>
+          </section>
+          <section class="lx-card lx-span-4" aria-labelledby="dur-title">
+            <div class="lx-card-head"><h2 id="dur-title">Session duration</h2>
+              <div class="lx-card-head-end"><div class="lx-seg" data-role="duration" role="group" aria-label="Duration measure"><button type="button" data-value="active">Active</button><button type="button" data-value="wall">Wall clock</button></div></div></div>
+            <div data-role="duration-chart"></div>
+            <p class="lx-footnote" data-role="duration-note"></p>
+          </section>
+          <section class="lx-card lx-span-4" aria-labelledby="peak-title">
+            <div class="lx-card-head"><h2 id="peak-title">Peak input</h2><span class="lx-sub">Largest request per session</span></div>
+            <div data-role="peak-chart"></div>
+            <p class="lx-footnote">Median ${tok(median(rows.map((r) => r.peak)))} · mean ${tok(mean(rows.map((r) => r.peak)))} · p90 ${tok(quantile(rows.map((r) => r.peak), 0.9))}</p>
+          </section>
+        </div>
+
+        <div class="lx-grid">
+          <section class="lx-card lx-span-7" aria-labelledby="cold-title">
+            <div class="lx-card-head"><h2 id="cold-title">Cold start over time</h2><span class="lx-sub">First recorded input of sessions started in the period · log scale</span></div>
+            <div class="lx-chart-host" data-role="cold-chart"></div>
+            <div class="lx-chart-foot"><div class="lx-legend" data-role="cold-legend"></div></div>
+            <p class="lx-footnote" data-role="cold-note">A resumed, forked or compacted journal can start with earlier context, so its first input is not a clean startup. Compare like with like in the table.</p>
+          </section>
+          <section class="lx-card lx-span-5" aria-labelledby="harness-title">
+            <div class="lx-card-head"><h2 id="harness-title">By Harness version</h2><span class="lx-sub">Recorded sessions only</span></div>
+            <div data-role="harness"></div>
+          </section>
+        </div>
+
+        <div class="lx-grid">
+          <section class="lx-card lx-span-7 lx-table-card" aria-labelledby="heavy-title">
+            <div class="lx-card-head lx-card-head-pad"><h2 id="heavy-title">Heaviest sessions</h2><span class="lx-sub">By input processed in the period</span></div>
+            <div data-role="heavy"></div>
+          </section>
+          <section class="lx-card lx-span-5 lx-table-card" aria-labelledby="clients-title">
+            <div class="lx-card-head lx-card-head-pad"><h2 id="clients-title">By client</h2><span class="lx-sub">Medians per session</span></div>
+            <div data-role="clients"></div>
+          </section>
+        </div>
+        <p class="lx-footnote">Lifetime figures (input, output, length, peak, compactions, cold start) describe each whole session active in the period; requests and input processed count only requests timestamped inside it. Counts come from provider usage samples in the index. The recommendation is a guide drawn from your own compactions, not a provider limit.</p>`;
+
+      body.querySelectorAll('[data-role="activity"] button').forEach((b) => b.addEventListener('click', () => { state.activity = b.dataset.value; drawActivity(); }));
+      body.querySelectorAll('[data-role="duration"] button').forEach((b) => b.addEventListener('click', () => { state.duration = b.dataset.value; drawDuration(); }));
+      renderTables(rows, d);
+      drawCharts();
+    }
+
+    function recommendCard(rec) {
+      if (!rec.requests) {
+        return `<div class="lx-card-head"><h2 id="rec-title">Recommended session length</h2></div>
+          <div class="lx-rec-figure lx-muted">Not enough compactions</div>
+          <p class="lx-secondary">A recommendation needs at least ${RECOMMEND_MIN} sessions that compacted in this period; ${plural(rec.compacted, 'session')} did. Widen the period.</p>
+          ${rec.doubles ? `<dl class="lx-rec-facts"><div><dt>Median cold start</dt><dd class="lx-num">${tok(rec.cold)}</dd></div><div><dt>Context doubles by</dt><dd class="lx-num">request #${rec.doubles}</dd></div></dl>` : ''}`;
+      }
+      return `<div class="lx-card-head"><h2 id="rec-title">Recommended session length</h2><span class="lx-sub">From your compactions</span></div>
+        <div class="lx-rec-figure"><span class="lx-num">≈ ${count(rec.requests)}</span> requests${rec.active != null ? `<span class="lx-rec-or">or</span><span class="lx-num">${duration(rec.active)}</span> active` : ''}</div>
+        <p class="lx-secondary">Start a fresh session around this point. Three in four of the ${count(rec.compacted)} sessions with a compaction between two requests compacted later; ${pct(rec.shorter)} of all sessions end before it.</p>
+        <dl class="lx-rec-facts">
+          <div><dt>Requests to first compaction</dt><dd class="lx-num">p25 ${count(rec.requests)} · median ${count(rec.medianRequests)}</dd></div>
+          <div><dt>Active time to first compaction</dt><dd class="lx-num">p25 ${duration(rec.active)} · median ${duration(rec.medianActive)}</dd></div>
+          ${rec.atRecommended ? `<div><dt>Typical input at #${rec.atRecommended.n}</dt><dd class="lx-num">${tok(rec.atRecommended.median)} · ${(rec.atRecommended.median / rec.cold).toFixed(1)}× cold start</dd></div>` : ''}
+          ${rec.doubles ? `<div><dt>Context doubles by</dt><dd class="lx-num">request #${rec.doubles}</dd></div>` : ''}
+        </dl>`;
+    }
+
+    function activityBuckets() {
+      const d = state.data;
+      const hourly = state.period === '24h';
+      const earliest = Math.min(...d.activity.map((a) => a[0]), ...d.sessions.map((r) => r.created ?? Infinity), NOW);
+      const from = d.periodStart ?? earliest;
+      const weekly = !hourly && (NOW - from) / DAY > 120;
+      const start = hourly ? Math.floor(from / 3600e3) * 3600e3 : weekly ? startOfWeek(from) : startOfDay(from);
+      const step = hourly ? (t) => t + 3600e3 : weekly ? nextWeek : nextDay;
+      const buckets = [];
+      for (let t = start; t <= NOW; t = step(t)) buckets.push({ t, end: step(t), clients: {} });
+      const at = (t) => {
+        let lo = 0; let hi = buckets.length - 1;
+        if (!buckets.length || t < buckets[0].t) return null;
+        while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (buckets[mid].t <= t) lo = mid; else hi = mid - 1; }
+        return buckets[lo];
+      };
+      for (const [hour, client, requests, input] of d.activity) {
+        const b = at(hour);
+        if (!b) continue;
+        const c = (b.clients[client] ||= { requests: 0, input: 0, sessions: 0 });
+        c.requests += requests; c.input += input;
+      }
+      for (const r of d.sessions) {
+        if (r.created == null || (d.periodStart != null && r.created < d.periodStart)) continue;
+        const b = at(r.created);
+        if (!b) continue;
+        (b.clients[r.client] ||= { requests: 0, input: 0, sessions: 0 }).sessions += 1;
+      }
+      return { buckets, hourly, weekly };
+    }
+
+    function drawActivity() {
+      const host = body.querySelector('[data-role="activity-chart"]');
+      if (!host) return;
+      body.querySelectorAll('[data-role="activity"] button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.value === state.activity));
+      const { buckets, hourly, weekly } = activityBuckets();
+      const key = state.activity;
+      const fmt = key === 'input' ? tok : count;
+      const clients = Object.keys(CLIENTS).filter((c) => buckets.some((b) => b.clients[c]?.[key]));
+      const name = (b) => (hourly ? `${clock(b.t)}` : weekly ? `Week of ${dayLabel(b.t)}` : dayLabel(b.t));
+      const measure = { requests: 'Requests', sessions: 'Sessions started', input: 'Input' }[key];
+      const bars = buckets.map((b) => {
+        const total = sum(clients, (c) => b.clients[c]?.[key] || 0);
+        return {
+          label: hourly ? clock(b.t) : dayLabel(b.t),
+          segs: clients.map((c) => ({ value: b.clients[c]?.[key] || 0, fill: CLIENTS[c].fill })),
+          tip: `<b>${esc(name(b))}</b>${state.data.periodStart != null && b.t < state.data.periodStart ? `<div class="lx-tt-muted">Partial: the period starts at ${esc(stamp(state.data.periodStart))}</div>` : ''}${ttRow(measure.toLowerCase(), fmt(total))}${clients.filter((c) => b.clients[c]?.[key]).map((c) => ttRow(CLIENTS[c].label, fmt(b.clients[c][key]))).join('')}`,
+        };
+      });
+      barChart(host, bars, { height: 220, integer: key !== 'input', format: fmt, label: `${measure} per ${hourly ? 'hour' : weekly ? 'week' : 'day'}`, labelWidth: hourly ? 44 : 52 });
+      body.querySelector('[data-role="activity-sub"]').textContent = `${measure} per ${hourly ? 'hour' : weekly ? 'week' : 'day'}${key === 'input' ? ' · provider-reported, including cache' : ''}`;
+      const totals = Object.fromEntries(clients.map((c) => [c, sum(buckets, (b) => b.clients[c]?.[key] || 0)]));
+      body.querySelector('[data-role="activity-legend"]').innerHTML = clients.map((c) => `<span><span class="lx-swatch" style="background:${CLIENTS[c].fill}" aria-hidden="true"></span>${CLIENTS[c].label} <span class="lx-num lx-muted">${fmt(totals[c])}</span></span>`).join('');
+    }
+
+    function drawDuration() {
+      const host = body.querySelector('[data-role="duration-chart"]');
+      if (!host) return;
+      body.querySelectorAll('[data-role="duration"] button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.value === state.duration));
+      const rows = state.data.sessions;
+      const pick = state.duration === 'active' ? (r) => r.activeMs : (r) => r.span;
+      const values = rows.map(pick);
+      distribution(host, values, TIME_BUCKETS, state.duration === 'active' ? 'Active time' : 'Wall clock');
+      const measured = finite(values).length;
+      body.querySelector('[data-role="duration-note"]').textContent = `Median ${duration(median(values))} · mean ${duration(mean(values))} · p90 ${duration(quantile(values, 0.9))}${measured < rows.length ? ` · ${count(rows.length - measured)} without a measurement` : ''}`;
+    }
+
+    function drawCharts() {
+      const d = state.data;
+      const rows = d.sessions;
+      drawActivity();
+      drawDuration();
+      distribution(body.querySelector('[data-role="length-chart"]'), rows.map((r) => r.requests), LENGTH_BUCKETS, 'Requests');
+      distribution(body.querySelector('[data-role="peak-chart"]'), rows.map((r) => r.peak), PEAK_BUCKETS, 'Peak');
+      distribution(body.querySelector('[data-role="compaction-chart"]'), rows.map((r) => r.compactions), COMPACTION_BUCKETS, 'Compactions');
+      const rec = recommendation(rows, d.curve || []);
+      const curveHost = body.querySelector('[data-role="curve-chart"]');
+      if ((d.curve || []).length > 1) {
+        curveChart(curveHost, d.curve, {
+          label: 'Reported input by request number',
+          marker: rec.requests ? { n: rec.requests, label: `recommended ≈ #${rec.requests}` } : null,
+          tip: (p) => `<b>Request #${p.n}</b>${ttRow('median', tok(p.median))}${ttRow('p25–p75', `${tok(p.p25)}–${tok(p.p75)}`)}${ttRow('sessions reaching it', count(p.sessions))}`,
+        });
+      } else curveHost.innerHTML = '<div class="lx-empty">Fewer than three sessions have two requests.</div>';
+      const fresh = rows.filter((r) => r.first > 0 && r.created != null && (d.periodStart == null || r.created >= d.periodStart));
+      const days = new Map();
+      for (const r of fresh) { const day = startOfDay(r.created); days.set(day, (days.get(day) || []).concat(r.first)); }
+      const trend = [...days.entries()].sort((a, b) => a[0] - b[0]).map(([day, list]) => ({ t: Math.max(d.periodStart ?? day, Math.min(NOW, day + DAY / 2)), v: median(list) }));
+      const points = fresh.map((r) => ({
+        t: r.created, v: r.first, fill: CLIENTS[r.client]?.fill || 'var(--colors-ink-muted)', href: sessionHref(r),
+        tip: `<b>${esc(clip(r.name, 48))}</b><div class="lx-tt-muted">${esc(CLIENTS[r.client]?.label || r.client)} · ${esc(stamp(r.created))}</div>${ttRow('first input', count(r.first))}${r.harness ? ttRow('harness', esc(r.harness)) : ''}${ttRow('requests', count(r.requests))}`,
+      }));
+      const coldHost = body.querySelector('[data-role="cold-chart"]');
+      if (points.length) {
+        const from = d.periodStart ?? Math.min(...points.map((p) => p.t));
+        timeScatter(coldHost, points, {
+          from, to: NOW, trend, label: 'First recorded input per session over time',
+          markers: (d.harness || []).map((h) => ({ t: h.firstLaunch, label: harnessShort(h.label), title: `Harness ${h.label} · first recorded launch ${stamp(h.firstLaunch)} · ${plural(h.launches, 'launch', 'launches')}` })),
+        });
+        const shown = [...new Set(rows.map((r) => r.client))].filter((c) => CLIENTS[c]);
+        body.querySelector('[data-role="cold-legend"]').innerHTML = shown.map((c) => `<span><span class="lx-swatch" style="background:${CLIENTS[c].fill};border-radius:50%" aria-hidden="true"></span>${CLIENTS[c].label}</span>`).join('')
+          + (trend.length > 1 ? '<span><span class="lx-swatch-line lx-swatch-trend" aria-hidden="true"></span>Daily median</span>' : '')
+          + ((d.harness || []).length ? '<span><span class="lx-swatch-line lx-swatch-marker" aria-hidden="true"></span>First recorded launch of a Harness version</span>' : '');
+      } else coldHost.innerHTML = '<div class="lx-empty">No session with a dated first request started in this period.</div>';
+    }
+
+    function renderTables(rows, d) {
+      // By Harness version: recorded sessions grouped by their launch label.
+      const order = new Map((d.harness || []).map((h, i) => [h.label, i]));
+      const groups = new Map();
+      for (const r of rows) if (r.harness) (groups.get(r.harness) || groups.set(r.harness, []).get(r.harness)).push(r);
+      const labels = [...groups.keys()].sort((a, b) => (order.get(a) ?? 1e9) - (order.get(b) ?? 1e9) || a.localeCompare(b));
+      let previous = null;
+      const harnessRows = labels.map((label) => {
+        const list = groups.get(label);
+        const cold = median(list.map((r) => r.first));
+        const change = previous && cold != null ? (cold - previous) / previous : null;
+        previous = cold ?? previous;
+        const small = list.length < 3;
+        return `<tr${small ? ' class="lx-row-quiet"' : ''}><td class="lx-mono" title="${esc(label)}">${esc(harnessShort(label))}</td>
+          <td class="lx-num lx-right">${count(list.length)}</td>
+          <td class="lx-num lx-right">${tok(cold)}${change == null ? '' : ` <span class="lx-delta-chip">${change > 0 ? '+' : change < 0 ? '−' : '±'}${Math.abs(Math.round(change * 100))}%</span>`}</td>
+          <td class="lx-num lx-right">${tok(median(list.map(perRequest)))}</td>
+          <td class="lx-num lx-right">${count(rounded(median(list.map((r) => r.requests))))}</td>
+          <td class="lx-num lx-right">${pct(list.filter((r) => r.compactions).length / list.length)}</td></tr>`;
+      }).join('');
+      const unlabelled = rows.filter((r) => !r.harness).length;
+      body.querySelector('[data-role="harness"]').innerHTML = labels.length
+        ? `<div class="lx-table-scroll"><table class="lx-table lx-static lx-compact"><thead><tr><th scope="col">Harness</th><th scope="col" class="lx-right">Sessions</th><th scope="col" class="lx-right" title="Median first recorded input; change against the previous version">Cold start</th><th scope="col" class="lx-right" title="Median of each session's mean input per request">Input / req</th><th scope="col" class="lx-right">Requests</th><th scope="col" class="lx-right">Compacted</th></tr></thead><tbody>${harnessRows}</tbody></table></div>
+          <p class="lx-footnote">Medians per session. ${count(unlabelled)} session${unlabelled === 1 ? '' : 's'} without a recorded Harness label are not grouped. Versions with fewer than three sessions are muted.</p>`
+        : `<div class="lx-empty"><strong>No recorded Harness labels</strong>Sessions started with <span class="lx-mono">lens -- claude</span> or <span class="lx-mono">lens -- codex</span> carry the Harness version of their launch.</div>`;
+
+      const heavy = [...rows].sort((a, b) => b.periodUsage.input - a.periodUsage.input).slice(0, 8);
+      body.querySelector('[data-role="heavy"]').innerHTML = `<div class="lx-table-scroll"><table class="lx-table lx-compact" aria-label="Heaviest sessions"><thead><tr><th scope="col">Session</th><th scope="col">Client</th><th scope="col" class="lx-right">Requests</th><th scope="col" class="lx-right">Input in period</th><th scope="col" class="lx-right">Input / req</th><th scope="col" class="lx-right">Peak</th><th scope="col" class="lx-right">Compactions</th></tr></thead>
+        <tbody>${heavy.map((r) => `<tr data-href="${esc(sessionHref(r))}"><td class="lx-queue-name"><a href="${esc(sessionHref(r))}">${esc(clip(r.name, 60))}</a><span class="lx-row-meta">${esc(shortPath(r.project))} · <span class="lx-mono">${esc(r.short)}</span></span></td>
+          <td>${clientBadge(r.client)}</td><td class="lx-num lx-right">${count(r.periodUsage.requests)}</td><td class="lx-num lx-right">${tok(r.periodUsage.input)}</td>
+          <td class="lx-num lx-right">${tok(perRequest(r))}</td><td class="lx-num lx-right">${tok(r.peak)}</td><td class="lx-num lx-right">${r.compactions ? count(r.compactions) : '<span class="lx-muted">0</span>'}</td></tr>`).join('')}</tbody></table></div>`;
+
+      const clients = Object.keys(CLIENTS).filter((c) => rows.some((r) => r.client === c));
+      body.querySelector('[data-role="clients"]').innerHTML = `<div class="lx-table-scroll"><table class="lx-table lx-static lx-compact"><thead><tr><th scope="col">Client</th><th scope="col" class="lx-right">Sessions</th><th scope="col" class="lx-right">Input</th><th scope="col" class="lx-right">Cold start</th><th scope="col" class="lx-right">Requests</th><th scope="col" class="lx-right">Compacted</th></tr></thead>
+        <tbody>${clients.map((c) => { const list = rows.filter((r) => r.client === c); return `<tr><td>${clientBadge(c)}</td><td class="lx-num lx-right">${count(list.length)}</td><td class="lx-num lx-right">${tok(median(list.map((r) => r.sumInput)))}</td><td class="lx-num lx-right">${tok(median(list.map((r) => r.first)))}</td><td class="lx-num lx-right">${count(rounded(median(list.map((r) => r.requests))))}</td><td class="lx-num lx-right">${pct(list.filter((r) => r.compactions).length / list.length)}</td></tr>`; }).join('')}</tbody></table></div>`;
+      body.querySelectorAll('tr[data-href]').forEach((tr) => tr.addEventListener('click', (e) => {
+        if (e.target.closest('a') || getSelection()?.toString()) return;
+        location.href = tr.dataset.href;
+      }));
+    }
+
+    root.querySelectorAll('[data-role="period"] button').forEach((b) => b.addEventListener('click', () => { state.period = b.dataset.value; persist(); load(); }));
+    root.querySelectorAll('[data-role="client"] button').forEach((b) => b.addEventListener('click', () => { state.client = b.dataset.value; persist(); load(); }));
+    let resizeFrame = 0;
+    window.addEventListener('resize', () => {
+      cancelAnimationFrame(resizeFrame);
+      resizeFrame = requestAnimationFrame(() => { if (state.data?.sessions.length) drawCharts(); });
+    });
+    persist();
+    load();
+  }
+
   // ---------------------------------------------------------------- session page
   // Iterations, a stepped input chart, a /context-style panel and the
   // iteration tree.
@@ -489,19 +970,21 @@
     const id = params.get('id') || (fixture && root.dataset.boardSession) || '';
     const view = params.get('view') || (fixture && root.dataset.boardView);
     const state = {
-      s: null, key: null, view: view === 'timing' ? 'timing' : 'context',
+      s: null, key: null, view: ['timing', 'summary'].includes(view) ? view : 'context',
+      itMetric: 'input', itAll: false, summary: null,
       mode: 'input', open: new Set(), openReq: new Set(), expanded: new Set(['result']),
       ctx: new Map(), timing: null, timingFilter: 'all', notice: null, staleRetry: false,
     };
-    root.innerHTML = `${topbar(`<a href="${esc(listHref(id))}" data-role="back">Sessions</a><span aria-hidden="true">/</span><span class="lx-current" data-role="crumb">${esc(id || 'Session')}</span>`)}
+    root.innerHTML = `${topbar(`<span aria-hidden="true">/</span><span class="lx-current" data-role="crumb">${esc(id || 'Session')}</span>`, 'session')}
       <main class="lx-page lx-session-page" data-role="body">${loading('the session')}</main>`;
+    root.querySelector('[data-role="back"]').setAttribute('href', listHref(id));
     const body = root.querySelector('[data-role="body"]');
     let loadId = 0;
     let timingId = 0;
 
     const current = () => state.s?.byKey.get(state.key) || null;
     const requestHref = (key) => link('session.html', { id: state.s.id, request: key });
-    const viewHref = (view) => link('session.html', { id: state.s?.id || id, request: state.key, view: view === 'timing' ? 'timing' : null });
+    const viewHref = (view) => link('session.html', { id: state.s?.id || id, request: state.key, view: view === 'context' ? null : view });
     const reqLink = (key, n) => `<a href="${esc(requestHref(key))}" data-key="${esc(key)}">#${n}</a>`;
     const defaultKey = (s) => (s.largestRise && s.byKey.has(s.largestRise.key) ? s.largestRise.key : s.peak.key);
 
@@ -591,6 +1074,7 @@
           </div></div></div>
         <nav class="lx-tabs" aria-label="Session views">
           <a href="${esc(viewHref('context'))}" data-view="context"${state.view === 'context' ? ' aria-current="page"' : ''}>Context</a>
+          <a href="${esc(viewHref('summary'))}" data-view="summary"${state.view === 'summary' ? ' aria-current="page"' : ''}>Summary</a>
           <a href="${esc(viewHref('timing'))}" data-view="timing"${state.view === 'timing' ? ' aria-current="page"' : ''}>Timing</a>
           <span class="lx-tabs-end">${count(s.requests.length)} requests · ${count(s.iterations.length)} iterations · ${s.observedCompactions ? `${count(s.observedCompactions)} compaction${s.observedCompactions === 1 ? '' : 's'} observed` : 'no compaction observed'}</span>
         </nav>
@@ -602,6 +1086,7 @@
 
     function renderView() {
       if (state.view === 'timing') { renderTiming(); return; }
+      if (state.view === 'summary') { renderSummary(); return; }
       if (!state.s.requests.length) {
         body.querySelector('[data-role="view"]').innerHTML = '<div class="lx-card"><div class="lx-empty"><strong>No recorded model requests yet</strong>The journal has no usage sample. Use Refresh after the client sends a request.</div></div>';
         return;
@@ -612,10 +1097,276 @@
     function switchView(view, focusTab = true) {
       if (view === state.view) return;
       state.view = view;
-      saveParams({ view: view === 'timing' ? 'timing' : null });
+      saveParams({ view: view === 'context' ? null : view });
       renderShell();
       if (view === 'timing') loadTiming();
       if (focusTab) body.querySelector(`.lx-tabs [data-view="${view}"]`)?.focus();
+    }
+
+    // ------------------------------------------------------------ summary
+    // The whole session on one page: lifetime figures, the context curve with
+    // its compactions, what each iteration cost and did, tool use, repeated
+    // calls, skills and instruction reads, and the pacing of requests.
+    // Shell calls are labelled by program only (`Bash · git`, Codex
+    // `exec ↳ sed`), so two calls with one label can run different commands:
+    // they are not repeats.
+    const SHELL = /^(Bash|Shell|shell|shell_command|exec|exec_command|run_shell_command|run_terminal_command|Terminal)$/;
+    const subjectOf = (c) => c.description.replace(/^[^·↳]*[·↳]\s*/, '');
+    const targeted = (c) => c.description && c.description !== c.tool && !SHELL.test(c.tool);
+    const INSTRUCTION = /(^|[\/\s·])(AGENTS|CLAUDE|SKILL|BUSINESS|DESIGN|GEMINI|QWEN)\.md\b|\/guides\/|\/skills\/|\.vibe\/kernel\/|ROUTING\.md/i;
+    const PACING_BUCKETS = [
+      { label: '≤5s', max: 5e3 }, { label: '5–15s', max: 15e3 }, { label: '15–30s', max: 30e3 }, { label: '30s–1m', max: 60e3 },
+      { label: '1–2m', max: 120e3 }, { label: '2–5m', max: 300e3 }, { label: '5–15m', max: 900e3 }, { label: 'idle', max: null },
+    ];
+    const ITERATION_METRICS = {
+      input: { label: 'Input processed', value: (it) => it.inputSum, format: tok, integer: false },
+      requests: { label: 'Requests', value: (it) => it.requests.length, format: count, integer: true },
+      calls: { label: 'Tool calls', value: (it) => it.calls, format: count, integer: true },
+      growth: { label: 'Context growth', value: (it) => Math.max(0, it.growthEnd), format: tok, integer: false },
+      active: { label: 'Active time', value: (it) => it.active || 0, format: duration, integer: false },
+    };
+
+    function sessionSummary(s) {
+      const reqs = s.requests;
+      const calls = reqs.flatMap((q) => q.issued.map((c) => ({ ...c, n: q.n, key: q.key })));
+      const gaps = [];
+      for (let i = 1; i < reqs.length; i++) if (reqs[i].at != null && reqs[i - 1].at != null && reqs[i].at >= reqs[i - 1].at) gaps.push(reqs[i].at - reqs[i - 1].at);
+      const compactions = reqs.filter((q) => q.n > 1 && q.segmentStart).map((q) => {
+        const before = reqs[q.n - 2];
+        return { n: q.n, key: q.key, beforeN: before.n, beforeKey: before.key, before: before.input, after: q.input, at: q.at, window: before.window };
+      });
+      const iterations = s.iterations.map((it) => {
+        const tools = new Map();
+        for (const q of it.requests) for (const c of q.issued) tools.set(c.tool, (tools.get(c.tool) || 0) + 1);
+        const previous = reqs[it.first.n - 2];
+        return {
+          ...it,
+          inputSum: sum(it.requests, (q) => q.input),
+          outputSum: sum(it.requests, (q) => q.output || 0),
+          calls: sum(it.requests, (q) => q.issued.length),
+          tools: [...tools.entries()].sort((a, b) => b[1] - a[1]),
+          active: activeTime(it.requests),
+          wall: it.last.at != null && it.first.at != null ? it.last.at - it.first.at : null,
+          startInput: previous ? previous.input : null,
+          growthEnd: previous ? it.last.input - previous.input : it.last.input,
+          compacted: it.requests.some((q) => q.n > 1 && q.segmentStart),
+        };
+      });
+      return { reqs, calls, gaps, compactions, iterations, active: activeTime(reqs) };
+    }
+
+    function renderSummary() {
+      const { s } = state;
+      const host = body.querySelector('[data-role="view"]');
+      if (!s.requests.length) {
+        host.innerHTML = '<div class="lx-card"><div class="lx-empty"><strong>No recorded model requests yet</strong>The journal has no usage sample. Use Refresh after the client sends a request.</div></div>';
+        return;
+      }
+      const z = sessionSummary(s);
+      state.summary = z;
+      const inputs = z.reqs.map((q) => q.input);
+      const outputs = z.reqs.map((q) => q.output || 0);
+      const cap = s.peak.window;
+      const freed = sum(z.compactions, (c) => Math.max(0, c.before - c.after));
+      const distinct = new Set(z.calls.map((c) => c.tool)).size;
+      const named = z.calls.filter(targeted);
+      const repeatCount = new Map();
+      for (const c of named) repeatCount.set(c.description, (repeatCount.get(c.description) || 0) + 1);
+      const repeated = [...repeatCount.values()].filter((v) => v > 1).reduce((t, v) => t + v - 1, 0);
+      const kpi = (label, value, note, title = '') => `<div class="lx-kpi"${title ? ` title="${esc(title)}"` : ''}><div class="lx-kpi-label">${label}</div><div class="lx-kpi-value">${value}</div><div class="lx-kpi-note">${note}</div></div>`;
+      host.innerHTML = `
+        <section class="lx-kpis lx-kpis-fluid" aria-label="Session figures">
+          ${kpi('Requests', count(z.reqs.length), `${plural(s.iterations.length, 'iteration')} · ${count(rounded(z.reqs.length / Math.max(1, s.iterations.length)))} per iteration`)}
+          ${kpi('Input processed', tok(sum(inputs, (v) => v)), 'provider-reported, including cache', 'The sum of reported input over every request: what the session sent in total')}
+          ${kpi('Input / request', tok(median(inputs)), `mean ${tok(mean(inputs))}`)}
+          ${kpi('Output', tok(sum(outputs, (v) => v)), `median ${tok(median(outputs))} per request`)}
+          ${kpi('Peak', tok(s.peak.input), cap ? `${pct(s.peak.input / cap)} of ${tok(cap)} at #${s.peak.n}` : `at request #${s.peak.n}`)}
+          ${kpi('Compactions', count(s.observedCompactions), z.compactions.length ? `~${tok(freed)} freed in total` : 'none observed')}
+          ${kpi('Active time', duration(z.active), `journal span ${duration(s.span)}`, `Time between requests, excluding pauses over ${duration(IDLE_GAP)}`)}
+          ${kpi('Tool calls', count(z.calls.length), `${plural(distinct, 'tool')} · ${count(repeated)} repeated targets`, 'A repeat is a second call of the same tool on the same file or target; shell calls are excluded because their labels name only the program')}
+        </section>
+
+        <div class="lx-grid">
+          <section class="lx-card lx-span-8" aria-labelledby="sum-chart-title">
+            <div class="lx-card-head"><h2 id="sum-chart-title">Context over the session</h2><span class="lx-sub">Reported input per request · iterations shaded · click a request to inspect it</span></div>
+            <div class="lx-chart-host" data-role="summary-chart"></div>
+          </section>
+          <section class="lx-card lx-span-4" aria-labelledby="sum-cmp-title">
+            <div class="lx-card-head"><h2 id="sum-cmp-title">Compactions</h2><span class="lx-sub">Input before → after</span></div>
+            <div data-role="summary-compactions"></div>
+          </section>
+        </div>
+
+        <section class="lx-card" aria-labelledby="sum-it-title">
+          <div class="lx-card-head"><h2 id="sum-it-title">Iterations</h2><span class="lx-sub">One bar per prompt and the requests it started · click to open its last request</span>
+            <div class="lx-card-head-end"><div class="lx-seg" data-role="it-metric" role="group" aria-label="Iteration measure">${Object.entries(ITERATION_METRICS).map(([k, m]) => `<button type="button" data-value="${k}">${m.label}</button>`).join('')}</div></div></div>
+          <div class="lx-chart-host" data-role="it-chart"></div>
+          <div class="lx-chart-foot"><div class="lx-legend"><span><span class="lx-swatch" style="background:var(--colors-series1)" aria-hidden="true"></span>Iteration</span><span><span class="lx-swatch" style="background:var(--colors-ink-secondary)" aria-hidden="true"></span>Iteration with a compaction</span><span><span class="lx-swatch lx-swatch-sel" aria-hidden="true"></span>Holds the selected request</span></div></div>
+          <div data-role="it-table"></div>
+        </section>
+
+        <div class="lx-grid">
+          <section class="lx-card lx-span-7" aria-labelledby="sum-tools-title">
+            <div class="lx-card-head"><h2 id="sum-tools-title">Tools</h2><span class="lx-sub">Calls issued · ~ estimated visible result text</span></div>
+            <div data-role="summary-tools"></div>
+          </section>
+          <section class="lx-card lx-span-5" aria-labelledby="sum-rep-title">
+            <div class="lx-card-head"><h2 id="sum-rep-title">Repeated calls</h2><span class="lx-sub">The same tool and target more than once</span></div>
+            <div data-role="summary-repeats"></div>
+          </section>
+        </div>
+
+        <div class="lx-grid">
+          <section class="lx-card lx-span-7" aria-labelledby="sum-pace-title">
+            <div class="lx-card-head"><h2 id="sum-pace-title">Request pacing</h2><span class="lx-sub">Time between consecutive requests</span></div>
+            <div data-role="summary-pacing"></div>
+            <p class="lx-footnote" data-role="pacing-note"></p>
+          </section>
+          <section class="lx-card lx-span-5" aria-labelledby="sum-skill-title">
+            <div class="lx-card-head"><h2 id="sum-skill-title">Skills and instructions</h2><span class="lx-sub">Skill calls and reads of rule files</span></div>
+            <div data-role="summary-skills"></div>
+          </section>
+        </div>`;
+      host.querySelectorAll('[data-role="it-metric"] button').forEach((b) => b.addEventListener('click', () => { state.itMetric = b.dataset.value; drawIterations(); }));
+      renderSummaryTables();
+      drawSummaryCharts();
+    }
+
+    function drawSummaryCharts() {
+      const { s } = state;
+      const host = body.querySelector('[data-role="summary-chart"]');
+      if (!host) return;
+      stepChart(host, s, s.peak.n, false, (n) => select(s.requests[n - 1].key, { focus: 'chart' }));
+      drawIterations();
+      const z = state.summary;
+      const pace = body.querySelector('[data-role="summary-pacing"]');
+      if (z.gaps.length) {
+        distribution(pace, z.gaps, PACING_BUCKETS.map((b) => (b.max == null ? { ...b, fill: 'var(--colors-structure2)' } : b)), 'Pause', 'pauses');
+        const idle = z.gaps.filter((g) => g > IDLE_GAP).length;
+        body.querySelector('[data-role="pacing-note"]').textContent = `Median ${elapsed(median(z.gaps))} · p90 ${elapsed(quantile(z.gaps, 0.9))} between requests · ${plural(idle, 'idle pause')} over ${duration(IDLE_GAP)}. A pause includes model time, tool execution and waiting for you.`;
+      } else pace.innerHTML = '<div class="lx-empty">Fewer than two dated requests.</div>';
+    }
+
+    function drawIterations() {
+      const host = body.querySelector('[data-role="it-chart"]');
+      if (!host) return;
+      const metric = ITERATION_METRICS[state.itMetric] ? state.itMetric : 'input';
+      body.querySelectorAll('[data-role="it-metric"] button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.value === metric));
+      const m = ITERATION_METRICS[metric];
+      const its = state.summary.iterations;
+      const q = current();
+      const bars = its.map((it) => ({
+        label: it.turn ? `${it.turn}` : '·',
+        segs: [{ value: m.value(it), fill: it.compacted ? 'var(--colors-ink-secondary)' : 'var(--colors-series1)' }],
+        key: it.last.key,
+        tip: `<b>Iteration ${it.turn || '—'}</b> · #${it.first.n}–#${it.last.n}<div class="lx-tt-muted">${esc(clip(it.prompt, 60))}</div>${ttRow('requests', count(it.requests.length))}${ttRow('input processed', tok(it.inputSum))}${ttRow('context', `${tok(it.startInput ?? it.first.input)} → ${tok(it.last.input)}`)}${ttRow('tool calls', count(it.calls))}${it.tools.length ? ttRow('top tools', esc(it.tools.slice(0, 3).map(([t, n]) => `${t} ×${n}`).join(', '))) : ''}${ttRow('active', duration(it.active))}${it.compacted ? ttRow('compaction', 'inside this iteration') : ''}${it.followups ? ttRow('follow-ups', count(it.followups)) : ''}`,
+      }));
+      barChart(host, bars, {
+        height: 180, integer: m.integer, format: m.format, labelWidth: 28, label: `${m.label} per iteration`,
+        selected: its.findIndex((it) => it.requests.includes(q)),
+        onClick: (bar) => select(bar.key, { focus: 'change' }),
+      });
+    }
+
+    function renderSummaryTables() {
+      const { s } = state;
+      const z = state.summary;
+      const cmp = body.querySelector('[data-role="summary-compactions"]');
+      if (z.compactions.length) {
+        const top = Math.max(...z.compactions.map((c) => c.before));
+        cmp.innerHTML = `<div class="lx-cmp-list">${z.compactions.map((c) => `<div class="lx-cmp-row">
+            <div class="lx-cmp-head">${reqLink(c.beforeKey, c.beforeN)} → ${reqLink(c.key, c.n)} <span class="lx-muted">${clock(c.at)}</span><span class="lx-num lx-right">${c.before ? `−${pct((c.before - c.after) / c.before)}` : ''}</span></div>
+            <div class="lx-cmp-bars" role="img" aria-label="${count(c.before)} before, ${count(c.after)} after"><span class="lx-cmp-before" style="width:${(c.before / top * 100).toFixed(1)}%"></span><span class="lx-cmp-after" style="width:${(c.after / top * 100).toFixed(1)}%"></span></div>
+            <div class="lx-cmp-nums lx-num"><span>${count(c.before)}</span><span class="lx-muted">→</span><span>${count(c.after)}</span>${c.window ? `<span class="lx-muted">${pct(c.before / c.window)} of window before</span>` : ''}</div>
+          </div>`).join('')}</div>
+          ${s.observedCompactions > z.compactions.length ? `<p class="lx-footnote">${plural(s.observedCompactions - z.compactions.length, 'compaction')} without a request on both sides ${s.observedCompactions - z.compactions.length === 1 ? 'is' : 'are'} counted but not drawn.</p>` : ''}`;
+      } else {
+        cmp.innerHTML = `<div class="lx-empty"><strong>No compaction</strong>${s.observedCompactions ? `${plural(s.observedCompactions, 'compaction')} observed without a request on both sides.` : `The context grew to ${tok(s.peak.input)}${s.peak.window ? `, ${pct(s.peak.input / s.peak.window)} of the window` : ''}, without a compaction.`}</div>`;
+      }
+
+      // Iteration table, chronological like the chart.
+      const its = z.iterations;
+      const shown = state.itAll ? its : its.slice(0, 30);
+      body.querySelector('[data-role="it-table"]').innerHTML = `<div class="lx-table-scroll"><table class="lx-table lx-compact lx-it-table" aria-label="Iterations">
+        <thead><tr><th scope="col">#</th><th scope="col">Prompt</th><th scope="col" class="lx-right">Requests</th><th scope="col" class="lx-right">Active</th><th scope="col">Tools</th><th scope="col" class="lx-right">Context</th><th scope="col" class="lx-right">Input processed</th><th scope="col" class="lx-right">Output</th></tr></thead>
+        <tbody>${shown.map((it) => `<tr data-key="${esc(it.last.key)}"><td class="lx-num">${it.turn || '·'}</td>
+          <td class="lx-it-prompt"><a href="${esc(requestHref(it.last.key))}" data-key="${esc(it.last.key)}">${esc(clip(it.prompt, 90))}</a><span class="lx-row-meta lx-mono">#${it.first.n}–#${it.last.n} · ${clock(it.first.at)}${it.followups ? ` · ${plural(it.followups, 'follow-up')}` : ''}${it.compacted ? ' · <span class="lx-tag lx-tag-boundary">compacted</span>' : ''}</span></td>
+          <td class="lx-num lx-right">${count(it.requests.length)}</td><td class="lx-num lx-right">${duration(it.active)}</td>
+          <td class="lx-it-tools">${it.tools.length ? it.tools.slice(0, 4).map(([t, n]) => `<span class="lx-chip">${esc(t)} <b>${n}</b></span>`).join('') + (it.tools.length > 4 ? `<span class="lx-muted">+${it.tools.length - 4}</span>` : '') : '<span class="lx-muted">none</span>'}</td>
+          <td class="lx-num lx-right">${tok(it.startInput ?? it.first.input)} → ${tok(it.last.input)}${it.growth != null ? `<span class="lx-row-meta">${signed(it.growth)}</span>` : ''}</td>
+          <td class="lx-num lx-right">${tok(it.inputSum)}</td><td class="lx-num lx-right">${tok(it.outputSum)}</td></tr>`).join('')}</tbody></table></div>
+        ${its.length > shown.length ? `<div class="lx-more"><button class="lx-btn" type="button" data-action="it-all">Show all ${count(its.length)} iterations</button></div>` : ''}`;
+      body.querySelector('[data-action="it-all"]')?.addEventListener('click', () => { state.itAll = true; renderSummaryTables(); });
+      body.querySelectorAll('.lx-it-table tbody tr[data-key]').forEach((tr) => tr.addEventListener('click', (e) => {
+        if (e.target.closest('a') || getSelection()?.toString()) return;
+        select(tr.dataset.key, { focus: 'change' });
+      }));
+
+      // Tools by calls, with estimated result text.
+      const tools = new Map();
+      for (const c of z.calls) {
+        const t = tools.get(c.tool) || { tool: c.tool, calls: 0, result: 0, args: 0, max: 0, sized: 0 };
+        t.calls += 1;
+        if (c.resultTokens != null) { t.result += c.resultTokens; t.sized += 1; t.max = Math.max(t.max, c.resultTokens); }
+        if (c.argumentTokens != null) t.args += c.argumentTokens;
+        tools.set(c.tool, t);
+      }
+      const toolRows = [...tools.values()].sort((a, b) => b.calls - a.calls || b.result - a.result);
+      body.querySelector('[data-role="summary-tools"]').innerHTML = toolRows.length
+        ? `<div class="lx-table-scroll"><table class="lx-table lx-static lx-compact"><thead><tr><th scope="col">Tool</th><th scope="col">Calls</th><th scope="col" class="lx-right">~Result text</th><th scope="col" class="lx-right">~Largest</th><th scope="col" class="lx-right">~Arguments</th></tr></thead>
+          <tbody>${toolRows.slice(0, 14).map((t) => `<tr><td class="lx-mono lx-ellipsis" title="${esc(t.tool)}">${esc(clip(t.tool, 42))}</td>
+            <td class="lx-bar-cell"><span class="lx-hbar"><i style="width:${(t.calls / toolRows[0].calls * 100).toFixed(1)}%;background:var(--colors-series2)"></i></span><span class="lx-num">${count(t.calls)}</span></td>
+            <td class="lx-num lx-right">${t.sized ? est(t.result) : '—'}</td><td class="lx-num lx-right">${t.sized ? est(t.max) : '—'}</td><td class="lx-num lx-right">${est(t.args)}</td></tr>`).join('')}</tbody></table></div>
+          ${toolRows.length > 14 ? `<p class="lx-footnote">${plural(toolRows.length - 14, 'more tool')} with fewer calls.</p>` : ''}`
+        : `<div class="lx-empty">${s.gaps.unavailable ? 'Tool evidence is unavailable for this journal.' : 'No tool calls recorded.'}</div>`;
+
+      // Repeated calls: the same named target more than once.
+      const repeats = new Map();
+      for (const c of z.calls) {
+        if (!targeted(c)) continue;
+        const r = repeats.get(c.description) || { label: c.description, calls: [], result: 0 };
+        r.calls.push(c);
+        r.result += c.resultTokens || 0;
+        repeats.set(c.description, r);
+      }
+      const repeatRows = [...repeats.values()].filter((r) => r.calls.length > 1).sort((a, b) => b.calls.length - a.calls.length || b.result - a.result);
+      const programs = new Map();
+      for (const c of z.calls) {
+        if (!SHELL.test(c.tool)) continue;
+        const program = c.description && c.description !== c.tool ? subjectOf(c) : 'unrecognised command';
+        const p = programs.get(program) || { label: program, value: 0, result: 0 };
+        p.value += 1;
+        p.result += c.resultTokens || 0;
+        programs.set(program, p);
+      }
+      const programRows = [...programs.values()].sort((a, b) => b.value - a.value).slice(0, 8)
+        .map((p) => ({ ...p, fill: 'var(--colors-series2)', note: est(p.result) }));
+      body.querySelector('[data-role="summary-repeats"]').innerHTML = (repeatRows.length
+        ? `<div class="lx-rep-list">${repeatRows.slice(0, 8).map((r) => `<div class="lx-rep-row"><span class="lx-mono lx-ellipsis" title="${esc(r.label)}">${esc(r.label)}</span><span class="lx-num">×${r.calls.length}</span><span class="lx-num lx-muted">${est(r.result)}</span>
+            <span class="lx-rep-links">${r.calls.slice(0, 6).map((c) => reqLink(c.key, c.n)).join(' ')}${r.calls.length > 6 ? ` <span class="lx-muted">+${r.calls.length - 6}</span>` : ''}</span></div>`).join('')}</div>
+          <p class="lx-footnote">${plural(repeatRows.length, 'file or target')} called more than once. A repeat can be legitimate (an edit after a read) or a sign of lost context.</p>`
+        : '<div class="lx-empty">No file or target was called twice.</div>')
+        + (programRows.length ? `<h3 class="lx-subhead">Shell commands by program</h3>${shareRows(programRows, (v) => `×${count(v)}`)}<p class="lx-footnote">Shell calls are grouped by program; their arguments differ, so they are not counted as repeats.</p>` : '');
+
+      // Skills and instruction files.
+      const skills = new Map();
+      const rules = new Map();
+      for (const c of z.calls) {
+        if (/skill/i.test(c.tool)) {
+          const name = c.description && c.description !== c.tool ? subjectOf(c) : c.tool;
+          skills.set(name, (skills.get(name) || []).concat(c));
+        } else if (c.description && INSTRUCTION.test(c.description)) {
+          const name = subjectOf(c);
+          rules.set(name, (rules.get(name) || []).concat(c));
+        }
+      }
+      const listOf = (map, tag) => [...map.entries()].sort((a, b) => b[1].length - a[1].length).slice(0, 8).map(([name, list]) => ({
+        label: name, value: list.length, tag, fill: tag === 'skill' ? 'var(--colors-series7)' : 'var(--colors-series3)', note: est(sum(list, (c) => c.resultTokens || 0)),
+      }));
+      const skillRows = [...listOf(skills, 'skill'), ...listOf(rules, 'rules')];
+      body.querySelector('[data-role="summary-skills"]').innerHTML = skillRows.length
+        ? `${shareRows(skillRows, (v) => `×${count(v)}`)}<p class="lx-footnote">${plural(sum([...skills.values()], (l) => l.length), 'skill call')} · ${plural(sum([...rules.values()], (l) => l.length), 'rule-file read')}. Rule files: AGENTS, CLAUDE, SKILL and similar Markdown, guides and kernel files named in a call.</p>`
+        : '<div class="lx-empty">No skill call or rule-file read was recorded.</div>';
     }
 
     // ------------------------------------------------------------ context
@@ -1344,7 +2095,11 @@
     let resizeFrame = 0;
     window.addEventListener('resize', () => {
       cancelAnimationFrame(resizeFrame);
-      resizeFrame = requestAnimationFrame(() => { if (state.s?.requests.length && state.view === 'context') renderChart(); });
+      resizeFrame = requestAnimationFrame(() => {
+        if (!state.s?.requests.length) return;
+        if (state.view === 'context') renderChart();
+        if (state.view === 'summary' && state.summary) drawSummaryCharts();
+      });
     });
     load();
   }
@@ -1467,8 +2222,185 @@
     return windowSegments.length > 0;
   }
 
-  window.Lens = { sessions: sessionsPage, session: sessionPage };
+  // ---------------------------------------------------------------- charts
+  // Shared SVG charts for Overview and Summary. One axis each, a hover layer
+  // with a tooltip, and colours only through tokens.
+  const yAxis = (yMax, integer) => {
+    if (integer && yMax <= 4) return Array.from({ length: Math.max(1, yMax) + 1 }, (_, i) => i);
+    return [0, 0.25, 0.5, 0.75, 1].map((f) => f * yMax);
+  };
+  // Four whole, round steps: 0/60/120/180/240 rather than 0/63/126/….
+  const countCeil = (v) => (v <= 4 ? Math.max(1, Math.ceil(v)) : 4 * Math.max(1, Math.ceil(niceCeil(v / 4))));
+
+  // Vertical bars stacked by segment. bar: { label, segs: [{ value, fill }],
+  // tip, key? }. opts: height, integer, format, onClick(bar), selected (index),
+  // label (aria), markers: [{ at (bar index, fractional), label }].
+  function barChart(host, bars, opts = {}) {
+    const W = host.clientWidth || 600;
+    const H = opts.height || 200;
+    const fmt = opts.format || (opts.integer ? count : tok);
+    const m = { l: opts.integer ? 40 : 48, r: 8, t: opts.markers?.length ? 22 : 10, b: 24 };
+    const totals = bars.map((b) => sum(b.segs, (g) => g.value || 0));
+    const top = Math.max(0, ...totals);
+    const yMax = opts.integer ? countCeil(top) : niceCeil(Math.max(1, top) * 1.05);
+    const plotW = W - m.l - m.r;
+    const band = plotW / Math.max(1, bars.length);
+    const barW = Math.max(1, Math.min(band - Math.min(6, band * 0.28), 56));
+    const y = (v) => m.t + (1 - v / yMax) * (H - m.t - m.b);
+    const grid = yAxis(yMax, opts.integer).map((v) => `<line class="lx-grid-line" x1="${m.l}" x2="${W - m.r}" y1="${y(v)}" y2="${y(v)}"/><text x="${m.l - 8}" y="${y(v) + 4}" text-anchor="end">${fmt(v)}</text>`).join('');
+    const widest = Math.max(0, ...bars.map((b) => String(b.label).length)) * 7 + 8;
+    const every = Math.max(1, Math.ceil(Math.max(widest, opts.labelWidth || 0) / band));
+    const marks = bars.map((b, i) => {
+      const x0 = m.l + band * i + (band - barW) / 2;
+      let base = 0;
+      const rects = b.segs.filter((g) => g.value > 0).map((g) => {
+        const r = `<rect x="${x0.toFixed(1)}" y="${y(base + g.value).toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(0.5, y(base) - y(base + g.value)).toFixed(1)}" style="fill:${g.fill}"/>`;
+        base += g.value;
+        return r;
+      }).join('');
+      const label = i % every === 0 ? `<text x="${(m.l + band * (i + 0.5)).toFixed(1)}" y="${H - 6}" text-anchor="middle">${esc(b.label)}</text>` : '';
+      return `<g class="lx-bar${opts.selected === i ? ' lx-bar-sel' : ''}" data-i="${i}">${rects}${label}</g>`;
+    }).join('');
+    const markers = (opts.markers || []).map((k) => {
+      const x = m.l + band * k.at;
+      return `<line class="lx-marker-line" x1="${x}" x2="${x}" y1="${m.t - 4}" y2="${y(0)}"/><text class="lx-marker-label" x="${Math.min(W - m.r, x + 4)}" y="${m.t - 8}" text-anchor="${x > W - 120 ? 'end' : 'start'}">${esc(k.label)}</text>`;
+    }).join('');
+    host.innerHTML = `<svg class="lx-chart${opts.onClick ? ' lx-clickable' : ''}" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(opts.label || '')}">
+      ${grid}${marks}${markers}<line class="lx-axis-line" x1="${m.l}" x2="${W - m.r}" y1="${y(0)}" y2="${y(0)}"/>
+      ${bars.map((_, i) => `<rect class="lx-hit" data-hit="${i}" x="${m.l + band * i}" y="${m.t}" width="${band}" height="${y(0) - m.t}"/>`).join('')}
+    </svg>`;
+    const svg = host.querySelector('svg');
+    svg.querySelectorAll('[data-hit]').forEach((r) => {
+      const i = Number(r.dataset.hit);
+      r.addEventListener('mousemove', (ev) => {
+        svg.querySelectorAll('.lx-bar-hot').forEach((g) => g.classList.remove('lx-bar-hot'));
+        svg.querySelector(`[data-i="${i}"]`)?.classList.add('lx-bar-hot');
+        tooltip(bars[i].tip, ev);
+      });
+      r.addEventListener('mouseleave', () => { svg.querySelector(`[data-i="${i}"]`)?.classList.remove('lx-bar-hot'); tooltip(null); });
+      if (opts.onClick) r.addEventListener('click', () => { tooltip(null); opts.onClick(bars[i], i); });
+    });
+  }
+
+  // Quartile band and median line by request number, on a log x axis so the
+  // first requests stay legible beside long sessions.
+  function curveChart(host, points, opts = {}) {
+    const W = host.clientWidth || 700;
+    const H = opts.height || 230;
+    const m = { l: 48, r: 12, t: 18, b: 24 };
+    const xMax = Math.max(2, points[points.length - 1].n);
+    const lx = (n) => Math.log(n) / Math.log(xMax);
+    const x = (n) => m.l + lx(n) * (W - m.l - m.r);
+    const yMax = niceCeil(Math.max(...points.map((p) => p.p75)) * 1.06);
+    const y = (v) => m.t + (1 - v / yMax) * (H - m.t - m.b);
+    const grid = [0, 0.25, 0.5, 0.75, 1].map((f) => f * yMax).map((v) => `<line class="lx-grid-line" x1="${m.l}" x2="${W - m.r}" y1="${y(v)}" y2="${y(v)}"/><text x="${m.l - 8}" y="${y(v) + 4}" text-anchor="end">${tok(v)}</text>`).join('');
+    const ticks = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000].filter((n) => n <= xMax).map((n) => `<line class="lx-grid-line" x1="${x(n)}" x2="${x(n)}" y1="${m.t}" y2="${y(0)}"/><text x="${x(n)}" y="${H - 6}" text-anchor="middle">#${n}</text>`).join('');
+    const line = (f) => points.map((p, i) => `${i ? 'L' : 'M'}${x(p.n).toFixed(1)} ${y(f(p)).toFixed(1)}`).join(' ');
+    const bandPath = `${line((p) => p.p75)} ${[...points].reverse().map((p) => `L${x(p.n).toFixed(1)} ${y(p.p25).toFixed(1)}`).join(' ')} Z`;
+    const marker = opts.marker && opts.marker.n <= xMax
+      ? `<line class="lx-marker-line" x1="${x(opts.marker.n)}" x2="${x(opts.marker.n)}" y1="${m.t - 6}" y2="${y(0)}"/><text class="lx-marker-label" x="${x(opts.marker.n) + 4}" y="${m.t - 6}" text-anchor="${x(opts.marker.n) > W - 160 ? 'end' : 'start'}">${esc(opts.marker.label)}</text>` : '';
+    host.innerHTML = `<svg class="lx-chart" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(opts.label || '')}">
+      ${grid}${ticks}<path d="${bandPath}" style="fill:var(--colors-chart-area)"/>
+      <path d="${line((p) => p.p75)}" style="fill:none;stroke:var(--colors-series1);stroke-width:1;stroke-opacity:0.45"/>
+      <path d="${line((p) => p.p25)}" style="fill:none;stroke:var(--colors-series1);stroke-width:1;stroke-opacity:0.45"/>
+      <path d="${line((p) => p.median)}" style="fill:none;stroke:var(--colors-series1);stroke-width:2"/>
+      ${marker}<line class="lx-axis-line" x1="${m.l}" x2="${W - m.r}" y1="${y(0)}" y2="${y(0)}"/>
+      <line class="lx-crosshair" data-role="cross" x1="0" x2="0" y1="${m.t}" y2="${y(0)}" style="display:none"/>
+      <circle class="lx-sel-dot" data-role="dot" r="4" cx="0" cy="0" style="display:none"/>
+      <rect class="lx-hit" x="${m.l}" y="${m.t}" width="${W - m.l - m.r}" height="${y(0) - m.t}"/>
+    </svg>`;
+    const svg = host.querySelector('svg');
+    const cross = svg.querySelector('[data-role="cross"]');
+    const dot = svg.querySelector('[data-role="dot"]');
+    const hit = svg.querySelector('.lx-hit');
+    hit.addEventListener('mousemove', (ev) => {
+      const box = svg.getBoundingClientRect();
+      const px = ((ev.clientX - box.left) / box.width) * W;
+      const p = points.reduce((a, b) => (Math.abs(x(b.n) - px) < Math.abs(x(a.n) - px) ? b : a));
+      cross.setAttribute('x1', x(p.n)); cross.setAttribute('x2', x(p.n)); cross.style.display = '';
+      dot.setAttribute('cx', x(p.n)); dot.setAttribute('cy', y(p.median)); dot.style.display = '';
+      tooltip(opts.tip(p), ev);
+    });
+    hit.addEventListener('mouseleave', () => { cross.style.display = 'none'; dot.style.display = 'none'; tooltip(null); });
+  }
+
+  // Points on a time axis with a log token axis, so clean starts and
+  // resumed journals stay legible together. point: { t, v, fill, tip, href }.
+  // opts.trend: [{ t, v }] draws a line (the daily median); markers:
+  // [{ t, label, title }] are labelled dashed lines.
+  function timeScatter(host, points, opts = {}) {
+    const W = host.clientWidth || 700;
+    const H = opts.height || 240;
+    const m = { l: 48, r: 12, t: 30, b: 24 };
+    const t0 = opts.from;
+    const t1 = Math.max(opts.to, t0 + 3600e3);
+    const x = (t) => m.l + ((t - t0) / (t1 - t0)) * (W - m.l - m.r);
+    const LADDER = [1e3, 2e3, 5e3, 1e4, 2e4, 5e4, 1e5, 2e5, 5e5, 1e6, 2e6, 5e6, 1e7];
+    const values = finite(points.map((p) => p.v)).filter((v) => v > 0);
+    const lo = [...LADDER].reverse().find((v) => v <= Math.min(...values)) || LADDER[0];
+    const hi = LADDER.find((v) => v >= Math.max(...values)) || LADDER[LADDER.length - 1];
+    const y = (v) => m.t + (1 - (Math.log(Math.max(v, lo)) - Math.log(lo)) / (Math.log(hi) - Math.log(lo))) * (H - m.t - m.b);
+    const grid = LADDER.filter((v) => v >= lo && v <= hi).map((v) => `<line class="lx-grid-line" x1="${m.l}" x2="${W - m.r}" y1="${y(v)}" y2="${y(v)}"/><text x="${m.l - 8}" y="${y(v) + 4}" text-anchor="end">${tok(v)}</text>`).join('');
+    const span = t1 - t0;
+    const step = [3600e3, 3 * 3600e3, 6 * 3600e3, 12 * 3600e3, 864e5, 2 * 864e5, 7 * 864e5, 14 * 864e5, 30 * 864e5].find((s) => span / s <= Math.max(3, Math.floor((W - m.l) / 90))) || 60 * 864e5;
+    const first = new Date(t0);
+    first.setMinutes(0, 0, 0);
+    if (step >= 864e5) first.setHours(0);
+    const ticks = [];
+    for (let t = first.getTime(); t <= t1; t += step) {
+      if (t < t0) continue;
+      const d = new Date(t);
+      ticks.push(`<text x="${x(t)}" y="${H - 6}" text-anchor="middle">${step >= 864e5 ? `${MONTHS[d.getMonth()]} ${d.getDate()}` : clock(t)}</text>`);
+    }
+    let lastLabel = -Infinity;
+    const markers = (opts.markers || []).filter((k) => k.t >= t0 && k.t <= t1).map((k) => {
+      const mx = x(k.t);
+      const show = mx - lastLabel > 80;
+      if (show) lastLabel = mx;
+      const end = mx > W - m.r - 140;
+      return `<line class="lx-marker-line" x1="${mx}" x2="${mx}" y1="${m.t - 6}" y2="${y(lo)}"><title>${esc(k.title || k.label)}</title></line>${show ? `<text class="lx-marker-label" x="${end ? mx - 3 : mx + 3}" y="${m.t - 10}" text-anchor="${end ? 'end' : 'start'}">${esc(k.label)}</text>` : ''}`;
+    }).join('');
+    const trend = (opts.trend || []).length > 1
+      ? `<path d="${opts.trend.map((p, i) => `${i ? 'L' : 'M'}${x(p.t).toFixed(1)} ${y(p.v).toFixed(1)}`).join(' ')}" class="lx-trend-line"/>${opts.trend.map((p) => `<circle cx="${x(p.t).toFixed(1)}" cy="${y(p.v).toFixed(1)}" r="2.5" class="lx-trend-dot"/>`).join('')}` : '';
+    const dots = points.map((p, i) => `<circle class="lx-dot-mark" data-p="${i}" cx="${x(p.t).toFixed(1)}" cy="${y(p.v).toFixed(1)}" r="4" style="fill:${p.fill}"/>`).join('');
+    host.innerHTML = `<svg class="lx-chart" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(opts.label || '')}">
+      ${grid}${markers}<line class="lx-axis-line" x1="${m.l}" x2="${W - m.r}" y1="${y(lo)}" y2="${y(lo)}"/>${ticks.join('')}${dots}${trend}
+    </svg>`;
+    host.querySelectorAll('[data-p]').forEach((el) => {
+      const p = points[Number(el.dataset.p)];
+      el.addEventListener('mousemove', (ev) => tooltip(p.tip, ev));
+      el.addEventListener('mouseleave', () => tooltip(null));
+      if (p.href) el.addEventListener('click', () => { location.href = p.href; });
+    });
+  }
+
+  // Horizontal distribution rows: bucket, bar, count and share.
+  function distribution(host, values, buckets, what, unit = 'sessions') {
+    const total = finite(values).length;
+    const rows = histogram(values, buckets);
+    const top = Math.max(1, ...rows.map((r) => r.value));
+    host.innerHTML = `<div class="lx-dist" role="table" aria-label="${esc(what)} distribution">${rows.map((r) => `<div class="lx-dist-row" role="row" title="${esc(`${what} ${r.label}: ${count(r.value)} ${unit}`)}">
+        <span class="lx-num lx-dist-label" role="rowheader">${esc(r.label)}</span>
+        <span class="lx-hbar" role="cell"><i style="width:${(r.value / top * 100).toFixed(1)}%;background:${r.fill || 'var(--colors-ink-muted)'}"></i></span>
+        <span class="lx-num lx-right" role="cell">${count(r.value)}</span>
+        <span class="lx-num lx-right lx-muted" role="cell">${pct(total ? r.value / total : null)}</span>
+      </div>`).join('')}</div>`;
+  }
+
+  // A horizontal share bar list. row: { label, value, fill, note, tip, href }.
+  const shareRows = (rows, format = count) => {
+    const top = Math.max(1, ...rows.map((r) => r.value || 0));
+    return `<div class="lx-hbars">${rows.map((r) => `<div class="lx-hbar-row">
+        <span class="lx-ellipsis" title="${esc(r.title || r.label)}">${r.href ? `<a href="${esc(r.href)}">${esc(r.label)}</a>` : esc(r.label)}${r.tag ? ` <span class="lx-tag">${esc(r.tag)}</span>` : ''}</span>
+        <span class="lx-hbar"><i style="width:${((r.value || 0) / top * 100).toFixed(1)}%;background:${r.fill || 'var(--colors-ink-muted)'}"></i></span>
+        <span class="lx-num lx-right">${format(r.value)}</span>
+        <span class="lx-num lx-right lx-muted">${r.note ?? ''}</span>
+      </div>`).join('')}</div>`;
+  };
+
+  window.Lens = { sessions: sessionsPage, session: sessionPage, overview: overviewPage };
   const app = document.querySelector('[data-lens-page]');
+  if (app?.dataset.lensPage === 'overview') overviewPage(app);
   if (app?.dataset.lensPage === 'sessions') sessionsPage(app);
   if (app?.dataset.lensPage === 'session') sessionPage(app);
 })();

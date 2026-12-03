@@ -31,6 +31,26 @@
       "file": "session-timing-dark.html"
     },
     {
+      "id": "overview",
+      "name": "Overview \u00b7 light",
+      "file": "overview.html"
+    },
+    {
+      "id": "overview-dark",
+      "name": "Overview \u00b7 dark",
+      "file": "overview-dark.html"
+    },
+    {
+      "id": "session-summary",
+      "name": "Session \u00b7 Summary \u00b7 light",
+      "file": "session-summary.html"
+    },
+    {
+      "id": "session-summary-dark",
+      "name": "Session \u00b7 Summary \u00b7 dark",
+      "file": "session-summary-dark.html"
+    },
+    {
       "id": "beta-sessions",
       "name": "Beta proposal \u00b7 Sessions \u00b7 light",
       "file": "beta-sessions.html"

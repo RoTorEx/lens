@@ -102,6 +102,37 @@ from the size of incoming tool results.
   separate counts of additions, removals, and missing bodies. Journal-order
   comparisons use estimated category changes. Model, compaction and known
   request-source changes end the comparison.
+- Overview reads the index only, like the list, for the sessions active in
+  the period, with automated reviews hidden unless included. Lifetime
+  figures describe each whole session: requests, first recorded input (the
+  cold start), peak, summed input and output, observed compactions, and
+  the first compaction that has requests on both sides. Period totals count
+  requests timestamped inside the period. Activity is bucketed by hour on
+  the server and by local day or week in the browser. Medians and means
+  are taken across sessions.
+- Active time sums the pauses between consecutive dated requests and
+  leaves out any pause longer than the idle gap. A session is active now
+  when its last request is within the idle gap. Active time covers model,
+  tool and operator time together.
+- The typical-input curve gives the quartiles of reported input at sampled
+  request numbers across sessions that reached them, and stops where too
+  few sessions remain. A compaction lowers later inputs, so the curve
+  describes recorded input, not context without compaction.
+- The recommended session length is the lower quartile of the requests,
+  and separately of the active time, before the first compaction, across
+  sessions with such a compaction. Three in four of them compacted later.
+  Below the minimum number of sessions, no recommendation is shown. It
+  is a guide from the operator's history, not a provider limit.
+- A Harness label belongs to a session only through a recorded launch
+  linked to its exact native ID. Overview marks the first recorded launch
+  of each label and compares recorded sessions by label. Other sessions
+  stay ungrouped rather than being dated into a version.
+- The session Summary uses the session API only. Iterations, compactions
+  (input of the last request before and the first after), tool calls,
+  repeated targets and request pauses are derived in the browser. A
+  repeat is a second call of one tool on the same named file or target.
+  Shell calls are labelled by program only and are grouped by program
+  instead. A skill call shows the skill name and never its arguments.
 - A request key is scoped to its session and stable when new samples append.
   The journal revision identifies the selected data. Request lookups with
   a revision can return a retained matching view or an explicit stale
@@ -161,6 +192,9 @@ from the size of incoming tool results.
 | Six characters | Typical short session ID length in the TUI, extended when needed for unambiguous lookup | Keep more room for the session name |
 | Two weeks | Check whether the reports have caused a concrete workflow change before investing further | VPM-52 |
 | One `hi` | Minimal first-request probe for a control baseline | VPM-53 |
+| Fifteen minutes | Idle gap: a longer pause between requests is excluded from active time, and a session is active now within it (`IDLE_GAP_MS`, `IDLE_GAP`) | Typical pause before stepping away; protected by `active_time_skips_idle_pauses_and_undated_requests` |
+| Ten sessions | Minimum sessions at a request number for the typical-input curve (`CURVE_MIN_SESSIONS`); fewer make quartiles noise | Real 7-day curve was erratic beyond request 150 with three; `curve_stops_below_the_minimum_session_count` |
+| Five sessions, lower quartile | Minimum sessions with a first compaction and the quantile used for the recommended length (`RECOMMEND_MIN`, `RECOMMEND_Q`) | Three in four compactions happen later; fewer sessions give no recommendation |
 
 ## Stage boundary
 
@@ -318,6 +352,7 @@ where the provider reports those separately.
 - src/main.rs owns the terminal entry point and session list.
 - src/titles.rs reads client titles and derives display previews in memory.
 - src/messages.rs estimates per-message context for the dashboard in memory.
+- src/overview.rs derives the period overview figures from the index.
 - src/web.rs serves the loopback dashboard and its JSON API; its pages and
   components come from design/dashboard.
 - src/tui.rs handles navigation and the layout. Modules under src/tui own the

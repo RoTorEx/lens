@@ -135,6 +135,11 @@ system theme and offers a light/dark toggle.
 - Status colours are reserved for warnings and failures (a failed check, a
   denied approval, a failed refresh). They always appear with an icon or
   glyph and a label. The global 150k inspection threshold is retired.
+- Overview and Summary: activity bars stack by client colour; single-series
+  distributions use neutral `inkMuted` rows, never a client colour. The
+  typical-input curve and per-iteration input use `series1` like reported
+  input. The cold-start daily median is an `ink` line; Harness launches and
+  the recommended length are labelled dashed `inkSecondary` markers.
 - Timing marks: points `inkSecondary`, intervals `series1`, waits and host
   responses `series4`, failures `statusCritical`; every lane is labelled
   with its source and coverage, and the event list repeats each mark as text.
@@ -177,12 +182,15 @@ zoom over `motion.base` is an open decision. No other motion.
 
 ## Components
 
-Top bar, page header, filter bar (search, segmented controls, select),
+Top bar with Overview and Sessions navigation, page header, filter bar (search, segmented controls, select),
 session queue, card, data table with sortable header buttons, client and
 recording badges, tag, notice, tabs, request stepper, growth chart with
 labelled boundaries, signed delta bars with a hatched residual row, next
 evidence block, evidence tables, iteration tree, composition panel, timing
-facts, source lanes, event list, tooltip. KPI tiles, the scatter, the
-sparkline and the peak bar remain in `components.css` for reuse but are no
-longer on the default pages. Styles live in `components.css` under the `lx-`
+facts, source lanes, event list, tooltip. Overview and Summary add fluid
+KPI tiles with a state meter, stacked bar charts, a quartile curve on a log
+axis, a log-scale time scatter with labelled markers, distribution rows, a
+recommendation card, compaction before and after bars, tool chips and share
+rows. The sparkline and the peak bar remain in `components.css` for reuse.
+Styles live in `components.css` under the `lx-`
 prefix; hover, focus, selected and disabled states stay with the component.

@@ -1,11 +1,17 @@
 # Lens dashboard
 
-The local web dashboard served by `lens watch` (loopback only). Two linked
+The local web dashboard served by `lens watch` (loopback only). Three linked
 pages in one browser tab replace reading context growth in the terminal:
 
+0. **Overview** — the period at a glance: session state, requests, median
+   and mean input and output per session, cold start, active time and
+   compactions; activity per day by client; a recommended session length;
+   the typical input by request number; distributions of length, duration,
+   peak and compactions; the cold start over time with Harness launch
+   markers; by-version and by-client tables and the heaviest sessions.
 1. **Sessions** — a searchable session queue directly under the filters
    and a one-line period summary. A row opens the session.
-2. **Session** — one journal with two views:
+2. **Session** — one journal with three views:
    - **Context**: a stepped input chart with iteration bands and labelled
      boundaries beside the **selected change** (signed reported change,
      signed category estimates, a separate signed residual, and the
@@ -13,6 +19,10 @@ pages in one browser tab replace reading context growth in the terminal:
      (calls that reached it and calls it issued, with separate argument and
      result estimates and links to both requests), then the newest-first
      iteration tree beside the request composition panel.
+   - **Summary**: session figures, the input chart with compactions, the
+     before and after input of each compaction, a per-iteration chart with
+     a selectable measure and the iteration table, tools, repeated targets
+     and shell programs, request pacing, skills and rule-file reads.
    - **Timing**: source coverage, journal span, launch wall time,
      permission wait and host response, an observed timeline by source,
      the longest intervals, hooks and checks, and a chronological event list.
@@ -20,7 +30,8 @@ pages in one browser tab replace reading context growth in the terminal:
 The frames load `fixture.js`, a deterministic synthetic payload shaped exactly
 like the API, before `lens.js`. The served pages load `lens.js` only and read
 `/api/sessions`, `/api/session`, `/api/context` and `/api/timing`. No real
-prompts, paths or tool output are stored here. The beta-* frames remain the
+prompts, paths or tool output are stored here. The served pages also read
+`/api/overview`. The beta-* frames remain the
 reviewed proposal; the frames below run the production renderer.
 
 ## Frames
@@ -33,12 +44,18 @@ reviewed proposal; the frames below run the production renderer.
 | session-dark | The same in the dark theme |
 | session-timing | Light theme, recorded session `c41d8e` with partial timing sources |
 | session-timing-dark | The same in the dark theme |
+| overview | Light theme, last 7 days, automated reviews hidden, synthetic Harness launches |
+| overview-dark | The same in the dark theme |
+| session-summary | Light theme, session `a3f9c1` in the Summary view |
+| session-summary-dark | The same in the dark theme |
 
 Query parameters. Sessions: `q`, `period=24h|7d|30d|all`,
 `client=claude|codex|qwen|kimi`, `sort=name|last|peak|requests|compactions`,
 `dir=asc|desc`, `automated=all`, and the return target `focus=<id>` with
 `y=<scroll>`. Session: `id`, `request=<key>` (stable request link), `n`
-(ordinal, current revision only), `view=timing`. Both take `theme`. On the
+(ordinal, current revision only), `view=summary|timing`. Overview takes
+`period`, `client` and `automated=all`, shared with Sessions through the
+tab's session storage. All take `theme`. On the
 board, Sessions takes `state=empty` and Session takes
 `fixture=append|rewrite|fail-once|missing` to exercise Refresh: append a
 request, rewrite every key, fail the first Refresh, or an unknown session.
@@ -57,6 +74,14 @@ request, rewrite every key, fail the first Refresh, or an unknown session.
   tree. The selected key is kept in the URL; Refresh reopens it by key.
 - The tree scrolls inside its card and follows the selection; the
   composition panel stays in view beside it at 1440px.
+- Overview: the top navigation switches between Overview and Sessions and
+  keeps the period, client and automation choice. Activity switches between
+  requests, sessions started and input; duration between active and wall
+  clock time. A cold-start point or a heaviest-session row opens the
+  session. Every chart has a tooltip; distributions are labelled rows.
+- Summary: a request on the chart, an iteration bar or row, a compaction
+  or a repeated-call link opens that request in Context with focus on the
+  change. The iteration measure is kept while the session stays open.
 - Timing: the source filter narrows the event list; clicking a timeline
   mark or a summary row highlights its event. A `Request #n` event opens
   that request in Context when Timing and Session share a revision.
@@ -80,6 +105,11 @@ request, rewrite every key, fail the first Refresh, or an unknown session.
 | Qwen background task notification | Show the estimated output and the originating requests that the journal identifies. Show an unavailable origin if the notification does not identify a call. |
 | Attachment with no size | Show the net count of unsized attachments below the estimated changes, separate from the token balance. |
 | Tool evidence unavailable | Status and evidence card say so; input is unaffected |
+| Overview without sessions | Explicit empty state; widen the period or change the client |
+| Fewer than five first compactions | Recommendation says so with the count; curve facts stay |
+| Fewer than ten sessions at request 2 | Curve card explains the gap |
+| No recorded Harness label | By-version table explains how labels are recorded |
+| Summary without compaction | Compactions card states the peak and window share |
 | Timing source absent | Lane labelled Not recorded, Not received, Not observed or Unreadable; values Unavailable; no inferred coverage |
 | Timing revision differs | Note; request events are not linked |
 
@@ -95,6 +125,12 @@ request, rewrite every key, fail the first Refresh, or an unknown session.
 | Window | Codex `model_context_window` and Qwen `contextWindowSize` per request. For Claude, a matching baseline window can serve as a reference. Kimi leaves capacity unavailable. |
 | Prompts and turns | Recorded prompt previews, held in memory |
 | Active span | First to last journal activity |
+| Active time | Sum of pauses between dated requests up to the 15-minute idle gap |
+| Cold start | First recorded input of a session |
+| Recommended length | Lower quartile of requests and active time before the first compaction, at least five sessions |
+| Typical input curve | Quartiles of reported input at request numbers reached by at least ten sessions |
+| Harness version | Label of a recorded launch linked to the session |
+| Repeated target | Second call of one tool on the same named file or target; shell programs grouped separately |
 
 ## Beta review proposal
 

@@ -1238,6 +1238,45 @@ fn watch_serves_the_dashboard_and_session_data_on_loopback() {
     let claude_only: Value = serde_json::from_str(&claude_only).unwrap();
     assert_eq!(claude_only["sessions"].as_array().unwrap().len(), 1);
 
+    let (status, page) = http_get(port, address, "/overview.html");
+    assert_eq!(status, 200);
+    assert!(page.contains("data-lens-page=\"overview\"") && !page.contains("<script>"));
+    let (status, body) = http_get(port, address, "/api/overview?period=all");
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("fixture-secret"));
+    let overview: Value = serde_json::from_str(&body).unwrap();
+    let rows = overview["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let row = rows.iter().find(|s| s["client"] == "codex").unwrap();
+    assert_eq!(row["id"], codex["id"]);
+    assert_eq!(row["requests"], 4);
+    assert_eq!(row["first"], 20);
+    assert_eq!(row["peak"], 60);
+    assert_eq!(row["peakRequest"], 3);
+    assert_eq!(row["sumInput"], 120);
+    assert_eq!(row["compactions"], 1);
+    assert_eq!(row["firstCompaction"]["n"], 3);
+    assert_eq!(row["harness"], Value::Null);
+    assert_eq!(row["periodUsage"]["requests"], 4);
+    assert_eq!(overview["hiddenAutomated"], 0);
+    assert_eq!(overview["idleGapMs"], 15 * 60_000);
+    // Fewer than ten sessions reach any request number.
+    assert_eq!(overview["curve"], json!([]));
+    let bucketed: i64 = overview["activity"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hour| hour[2].as_i64().unwrap())
+        .sum();
+    let in_period: i64 = rows
+        .iter()
+        .map(|row| row["periodUsage"]["requests"].as_i64().unwrap())
+        .sum();
+    assert_eq!(bucketed, in_period);
+    let (_, claude_overview) = http_get(port, address, "/api/overview?period=all&client=claude");
+    let claude_overview: Value = serde_json::from_str(&claude_overview).unwrap();
+    assert_eq!(claude_overview["sessions"].as_array().unwrap().len(), 1);
+
     let id = codex["id"].as_str().unwrap().replace(':', "%3A");
     let (status, body) = http_get(port, address, &format!("/api/session?id={id}"));
     assert_eq!(status, 200, "{body}");
