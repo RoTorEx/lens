@@ -21,6 +21,15 @@ takes no options: choose the period, client and session in the browser. The
 server answers only requests addressed to that loopback host and sends no
 cross-origin headers.
 
+- **Overview** summarises the sessions active in a period: their state,
+  requests, median and mean input and output per session, cold start,
+  active time and compactions. Charts show activity per day by client,
+  session length, duration and peak distributions, and the typical input
+  at each request number. A recommended session length comes from the
+  requests and active time before your own first compactions. The cold
+  start chart marks the first recorded launch of each Harness version,
+  and a table compares recorded sessions by version. Overview and
+  Sessions share the period, client and automation choice.
 - **Sessions** starts with the searchable, sortable session list. Choose
   a period and client, then open a session by name. Automated reviews are
   hidden by default. Show all includes them. The Sessions breadcrumb
@@ -32,6 +41,13 @@ cross-origin headers.
   estimates and labels attachments and sources. The tree shows the newest
   iterations first, with follow-ups inside their original iteration. Composition
   expands the selected request into startup groups, tools, files and commands.
+- **Summary** shows one session at a glance: requests, iterations, input
+  processed, output, peak, compactions with their before and after inputs,
+  active time and tool calls. A chart per iteration compares input,
+  requests, tool calls, context growth or active time, and the iteration
+  table lists each prompt's requests, tools and context. Tool use, repeated
+  file targets, shell programs, skill calls, rule-file reads and the pauses
+  between requests follow. Any request or iteration opens in Context.
 - **Timing** locates observed events on source lanes. Inspect launch wall
   time, the journal span, measured waits, host replies, long intervals,
   hooks and check outcomes. Click an event to find its entry and its

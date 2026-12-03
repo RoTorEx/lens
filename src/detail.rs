@@ -822,6 +822,14 @@ pub(crate) fn describe_call(tool: &str, arguments: &Value, cwd: Option<&str>) ->
 }
 
 fn subject(tool: &str, value: &Value, cwd: Option<&str>) -> Option<String> {
+    // A skill call names an installed skill; its arguments stay unread.
+    if tool == "Skill" {
+        return value
+            .get("skill")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .map(|name| crate::label(name.trim(), 120));
+    }
     if let Some(file) = value
         .get("file_path")
         .or_else(|| value.get("path"))
@@ -1394,5 +1402,19 @@ mod tests {
         assert_eq!(measure.attachments.summary().as_deref(), Some("1 image"));
         assert!(!measure.complete());
         assert!(!measure.missing_text);
+    }
+
+    #[test]
+    fn skill_calls_are_labelled_with_the_skill_name_only() {
+        let arguments = serde_json::json!({ "skill": "dataviz", "args": "private request text" });
+        assert_eq!(describe_call("Skill", &arguments, None), "Skill · dataviz");
+        assert_eq!(
+            describe_call("Skill", &serde_json::json!({ "skill": " " }), None),
+            "Skill"
+        );
+        assert_eq!(
+            describe_call("Skill", &serde_json::json!({}), None),
+            "Skill"
+        );
     }
 }

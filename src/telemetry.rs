@@ -32,6 +32,24 @@ pub(crate) fn recorded_session_keys(
     )
 }
 
+/// Harness labels known from recorded launches: the latest label per
+/// recorded session key, and every label with its first launch and count.
+/// A missing timing database yields no labels.
+#[allow(clippy::type_complexity)]
+pub(crate) fn harness_labels(
+    path: &Path,
+) -> anyhow::Result<(HashMap<String, String>, Vec<(String, i64, i64)>)> {
+    let Some(store) = store::Store::existing(path)? else {
+        return Ok(Default::default());
+    };
+    let sessions = store
+        .harness_links()?
+        .into_iter()
+        .map(|(key, harness, _)| (key, harness))
+        .collect();
+    Ok((sessions, store.harness_launches()?))
+}
+
 pub(crate) fn session_key_for_recording(session: &Session) -> String {
     let id = session.native_id();
     format!(

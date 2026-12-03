@@ -2,9 +2,20 @@
 
 ## [Unreleased]
 
+- Add an Overview page to `lens watch`: session state, requests, median and
+  mean input and output per session, cold start, active time and
+  compactions, with activity by day and client, distributions of length,
+  duration, peak and compactions, the typical input at each request number
+  and a recommended session length from the operator's own compactions.
+  Mark recorded Harness launches on the cold-start trend and compare
+  recorded sessions by Harness version.
+- Add a Summary view to each session: session figures, compactions with
+  their before and after input, a chart and table per iteration, tool use,
+  repeated targets, shell programs, skill calls, rule-file reads and the
+  pacing of requests. Every entry opens its request in Context.
+- Label Claude skill calls with the skill name.
 - Index Gemini CLI chat journals and report discovered journal counts by client,
   including sessions with no model usage.
-
 - Index native Antigravity CLI conversations, per-step input, cache reads and
   output in the session list, context timeline and dated review.
 - Show Claude's individual message inputs when its usage counter sums multiple

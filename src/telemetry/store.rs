@@ -348,6 +348,34 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Recorded launches that carry a Harness label: each linked session
+    /// key with the label and launch time, ordered by launch.
+    pub(super) fn harness_links(&self) -> Result<Vec<(String, String, i64)>> {
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT r.client, links.session, r.harness, r.started
+               FROM ({SESSION_LINKS}) links JOIN time_runs r ON r.id = links.run
+              WHERE r.harness IS NOT NULL AND r.harness <> ''
+              ORDER BY r.started, r.id"
+        ))?;
+        let rows = stmt.query_map([], |row| {
+            let client = row.get::<_, String>(0)?;
+            let id = row.get::<_, String>(1)?;
+            Ok((format!("{client}:{id}"), row.get(2)?, row.get(3)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Each Harness label with its first recorded launch and launch count.
+    pub(super) fn harness_launches(&self) -> Result<Vec<(String, i64, i64)>> {
+        let mut stmt = self.db.prepare(
+            "SELECT harness, min(started), count(*) FROM time_runs
+              WHERE harness IS NOT NULL AND harness <> ''
+              GROUP BY harness ORDER BY min(started), harness",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(super) fn recorded_session_keys(&self) -> Result<HashSet<String>> {
         let mut stmt = self.db.prepare(&format!(
             "SELECT r.client, links.session FROM ({SESSION_LINKS}) links JOIN time_runs r ON r.id = links.run"

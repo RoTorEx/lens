@@ -145,6 +145,9 @@ pub struct Request {
     pub usage: Usage,
 }
 
+/// A session with its requests and compaction offsets, in journal order.
+pub type Timeline = (Session, Vec<Request>, Vec<i64>);
+
 pub struct ReviewInput {
     pub timelines: Vec<(Session, Vec<Request>, Vec<i64>)>,
     pub compactions: Vec<(String, i64)>,
@@ -416,6 +419,25 @@ impl Index {
         let series = self.input_series(since, until, client)?;
         snapshot.commit()?;
         Ok((overview, series))
+    }
+
+    /// Sessions active since `since` with their full request timelines and
+    /// compaction offsets, read from one index revision.
+    pub fn period_timelines(
+        &self,
+        since: Option<i64>,
+        client: Option<Client>,
+    ) -> Result<Vec<Timeline>> {
+        let snapshot = self.db.unchecked_transaction()?;
+        let overview = self.overview(since, client, true)?;
+        let mut timelines = Vec::with_capacity(overview.sessions.len());
+        for session in overview.sessions {
+            let requests = self.requests(&session)?;
+            let compactions = self.compactions(&session)?;
+            timelines.push((session, requests, compactions));
+        }
+        snapshot.commit()?;
+        Ok(timelines)
     }
 
     /// Whole-session input series and usage inside the selected period.

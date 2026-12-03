@@ -1,5 +1,5 @@
 // Synthetic data for the design board, shaped exactly like the `lens watch`
-// API (/api/sessions and /api/session). Loaded only by board frames; the
+// API (/api/sessions, /api/overview and /api/session). Loaded only by board frames; the
 // served dashboard reads the real API instead.
 (() => {
   'use strict';
@@ -325,7 +325,82 @@
   const current = new Map();
   const find = (id) => DETAILS_V2.find((x) => x.id === id || x.short === id);
 
+  // /api/overview: the same lifetime figures, hourly activity, typical input
+  // curve and Harness launches the API derives from the index.
+  const IDLE_GAP = 15 * MIN;
+  const HARNESS = [
+    { label: '2026-11-14.1', firstLaunch: NOW - 14 * 1440 * MIN, launches: 9 },
+    { label: '2026-11-21.2', firstLaunch: NOW - 7.2 * 1440 * MIN, launches: 14 },
+    { label: '2026-11-26.1', firstLaunch: NOW - 2.4 * 1440 * MIN, launches: 6 },
+  ];
+  const activeMs = (requests) => {
+    let total = null;
+    for (let i = 1; i < requests.length; i++) {
+      const gap = requests[i].at - requests[i - 1].at;
+      if (gap >= 0) total = (total || 0) + (gap <= IDLE_GAP ? gap : 0);
+    }
+    return total;
+  };
+  const quantile = (sorted, q) => {
+    const at = q * (sorted.length - 1);
+    const lo = Math.floor(at);
+    return sorted[lo] + (sorted[Math.ceil(at)] - sorted[lo]) * (at - lo);
+  };
+  const ORDINALS = [...Array.from({ length: 20 }, (_, i) => i + 1), 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200];
+
   window.LensFixture = {
+    overview({ period = '7d', client = 'all', automated = false, state } = {}) {
+      const days = { '24h': 1, '7d': 7, '30d': 30, all: Infinity }[period] ?? 7;
+      const cutoff = Number.isFinite(days) ? NOW - days * 1440 * MIN : null;
+      const listed = state === 'empty' ? [] : DETAILS_V2.filter((d) => (cutoff == null || d.last >= cutoff) && (client === 'all' || d.client === client));
+      const hidden = automated ? 0 : listed.filter((d) => d.model === 'codex-auto-review').length;
+      const shown = automated ? listed : listed.filter((d) => d.model !== 'codex-auto-review');
+      const hours = new Map();
+      const sessions = shown.map((d) => {
+        const inPeriod = d.requests.filter((q) => cutoff == null || q.at >= cutoff);
+        for (const q of inPeriod) {
+          const key = `${Math.floor(q.at / 3600e3) * 3600e3}|${d.client}`;
+          const h = hours.get(key) || [0, 0, 0];
+          h[0] += 1; h[1] += q.input; h[2] += q.output;
+          hours.set(key, h);
+        }
+        const firstPoint = d.compactions.find((n) => n < d.requests.length);
+        const harness = d.recorded ? [...HARNESS].reverse().find((h) => h.firstLaunch <= d.created)?.label ?? null : null;
+        const inputs = d.requests.map((q) => q.input);
+        const peak = Math.max(...inputs);
+        return {
+          id: d.id, short: d.short, name: d.name, project: d.project, client: d.client, model: d.model,
+          created: d.created, last: d.last, automation: d.model === 'codex-auto-review' ? 'approval-review' : null,
+          recordingStatus: d.recordingStatus, harness,
+          requests: d.requests.length, first: inputs[0], peak, peakRequest: inputs.indexOf(peak) + 1,
+          sumInput: d.sumInput, sumOutput: d.requests.reduce((t, q) => t + q.output, 0),
+          compactions: d.observedCompactions,
+          firstCompaction: firstPoint ? {
+            n: firstPoint, elapsedMs: d.requests[firstPoint - 1].at - d.requests[0].at,
+            activeMs: activeMs(d.requests.slice(0, firstPoint)),
+          } : null,
+          span: d.span, requestSpan: d.requests.at(-1).at - d.requests[0].at, activeMs: activeMs(d.requests),
+          periodUsage: {
+            requests: inPeriod.length,
+            input: inPeriod.reduce((t, q) => t + q.input, 0),
+            output: inPeriod.reduce((t, q) => t + q.output, 0),
+            cached: inPeriod.reduce((t, q) => t + (q.cached ?? 0), 0),
+            cacheEligibleInput: inPeriod.reduce((t, q) => t + (q.cached == null ? 0 : q.input), 0),
+          },
+        };
+      });
+      const curve = [];
+      for (const n of ORDINALS) {
+        const values = shown.map((d) => d.requests[n - 1]?.input).filter((v) => v != null).sort((a, b) => a - b);
+        if (values.length < 10) break;
+        curve.push({ n, sessions: values.length, p25: Math.round(quantile(values, 0.25)), median: Math.round(quantile(values, 0.5)), p75: Math.round(quantile(values, 0.75)) });
+      }
+      return {
+        now: NOW, periodStart: cutoff, sessions, hiddenAutomated: hidden,
+        activity: [...hours.entries()].map(([key, [requests, input, output]]) => { const [hour, c] = key.split('|'); return [Number(hour), c, requests, input, output]; }).sort((a, b) => a[0] - b[0]),
+        curve, harness: HARNESS, idleGapMs: IDLE_GAP, unreadable: 0, roots: 2,
+      };
+    },
     sessions({ period = '7d', client = 'all', state } = {}) {
       const days = { '24h': 1, '7d': 7, '30d': 30, all: Infinity }[period] ?? 7;
       const sessions = state === 'empty' ? [] : DETAILS_V2
