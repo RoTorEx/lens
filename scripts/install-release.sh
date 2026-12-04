@@ -13,6 +13,9 @@ while [ "$#" -gt 0 ]; do
         --force) force=1 ;;
         --dir) [ -z "$root" ] && [ -n "${2:-}" ] || fail "use one install root"; root=$2; shift ;;
         --toolbelt) [ -z "$root" ] || fail "use one install root"; root="$HOME/.toolbelt/lens" ;;
+        -h|--help)
+            printf '%s\n' 'Usage: install-release.sh [--dir PATH | --toolbelt] [--force]'
+            exit 0 ;;
         *) fail "use lens update [--dir PATH | --toolbelt] [--force]" ;;
     esac
     shift
@@ -28,32 +31,32 @@ export GH_PROMPT_DISABLED=1
 repo=RoTorEx/lens
 tag="${LENS_RELEASE_TAG:-}"
 if [ -z "$tag" ]; then
-    tag=$(gh release view --repo "$repo" --json tagName --jq .tagName) \
+    tag=$(gh api "repos/$repo/releases/latest" --jq .tag_name) \
         || fail "could not find the latest release in $repo"
 fi
-printf '%s\n' "$tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' \
-    || fail "release must have a vMAJOR.MINOR.PATCH tag"
+printf '%s\n' "$tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$' \
+    || fail "invalid release tag"
 
 if [ -n "$root" ]; then
     bin_dir="$root/bin"
 elif [ -n "${LENS_INSTALL_DIR:-}" ]; then
     bin_dir=$LENS_INSTALL_DIR
 else
-    root=${LENS_HOME:-${LENS_ACTIVE_HOME:-${HOME:?HOME is required}/.lens}}
+    root=${HOME:?HOME is required}/.lens
     bin_dir="$root/bin"
 fi
 destination="$bin_dir/lens"
-mark_home() {
-    if [ "$(basename "$bin_dir")" = bin ]; then
-        marker="$(dirname "$bin_dir")/.lens-install"
-        [ -e "$marker" ] || [ -L "$marker" ] || touch "$marker"
-    fi
-}
+marker=
+if [ "$(basename "$bin_dir")" = bin ]; then
+    marker="$(dirname "$bin_dir")/.lens-install"
+    [ ! -L "$marker" ] && { [ ! -e "$marker" ] || [ -f "$marker" ]; } \
+        || fail "install marker must be a regular file"
+fi
 [ ! -d "$destination" ] || fail "install path is a directory: $destination"
 expected_version="lens ${tag#v}"
 if [ "$force" -eq 0 ] && [ -x "$destination" ] \
     && [ "$("$destination" --version 2>/dev/null || true)" = "$expected_version" ]; then
-    mark_home
+    [ -z "$marker" ] || [ -f "$marker" ] || touch "$marker"
     printf 'Already up to date (%s)\n' "$expected_version"
     exit 0
 fi
@@ -77,6 +80,6 @@ chmod 755 "$temp_dir/lens"
 [ "$("$temp_dir/lens" --version)" = "$expected_version" ] \
     || fail "downloaded binary version does not match the release"
 
+[ -z "$marker" ] || [ -f "$marker" ] || touch "$marker"
 mv -f "$temp_dir/lens" "$destination"
-mark_home
 printf 'Installed %s at %s\n' "$expected_version" "$destination"

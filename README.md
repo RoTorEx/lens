@@ -411,18 +411,21 @@ for a custom root, or `--toolbelt` for `~/.toolbelt/lens`. The existing
     lens --help
     lens update
 
-An update follows the running executable in a marked install or the existing
-Toolbelt home. `lens update --dir PATH` takes precedence. `LENS_HOME` selects
-a runtime install root when no explicit destination is set. The updater
-checks the archive's SHA-256 and the binary version before
-replacing the installed binary. Use `lens update --force` to reinstall a
-release with the same version. To install a specific release from the checkout,
-run `make install-release LENS_RELEASE_TAG=v0.1.0` with the desired tag.
+An update uses `--dir PATH` or `--toolbelt` when supplied, then `LENS_HOME`,
+then the running executable's marked or Toolbelt root, then `~/.lens`.
+`LENS_INSTALL_DIR` belongs to the standalone installer. The updater checks
+the release archive's SHA-256 and the binary version before replacement.
+Use `lens update --force` to reinstall the same version. To select a specific
+stable or prerelease tag, run `make install-release LENS_RELEASE_TAG=v0.1.0`
+with that tag.
 
 ## Release
 
-On clean `main`, run `make release` and enter the version at the prompt.
-Once the annotated tag and release commit are ready, run `make release-push`.
+On clean, synchronized `main`, run `make release` and enter the version at
+the prompt. The command also accepts `VERSION` for unattended preparation.
+Supported versions are `X.Y.Z`, `X.Y.Z-alpha.N`, `X.Y.Z-beta.N` and
+`X.Y.Z-rc.N`. Review the release commit and annotated tag before running
+`make release-push`.
 The Release workflow checks and packages the Apple Silicon binary. The
 publisher verifies the archive and checksum on all runs and attaches both to
 the GitHub release on a version tag. Verify that the tagged workflow succeeds
