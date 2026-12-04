@@ -11,8 +11,8 @@ read_version() {
 }
 
 validate_version() {
-    printf '%s\n' "$1" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' \
-        || fail "version must be MAJOR.MINOR.PATCH"
+    printf '%s\n' "$1" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$' \
+        || fail "expected X.Y.Z or X.Y.Z-alpha.N, -beta.N, or -rc.N"
 }
 
 require_main() {
@@ -21,91 +21,105 @@ require_main() {
 }
 
 update_metadata() {
-    release_date=$(date +%Y-%m-%d)
-    temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/lens-release.XXXXXXXX")
-    trap 'rm -rf "$temp_dir"' EXIT
-    trap 'exit 1' HUP INT TERM
+    python3 - "$current" "$target" <<'PY'
+from datetime import datetime
+from pathlib import Path
+import re
+import sys
+from zoneinfo import ZoneInfo
 
-    awk -v current="$current" -v target="$target" '
-        $0 == "version = \"" current "\"" && !updated {
-            print "version = \"" target "\""
-            updated = 1
-            next
-        }
-        { print }
-        END { if (!updated) exit 1 }
-    ' Cargo.toml > "$temp_dir/Cargo.toml" || fail "could not update Cargo.toml"
+current, target = sys.argv[1:]
+number = r"0|[1-9][0-9]*"
+semver = re.compile(rf"({number})\.({number})\.({number})(?:-(alpha|beta|rc)\.({number}))?")
 
-    awk -v target="$target" '
-        $0 == "name = \"lens\"" { lens = 1 }
-        lens && /^version = / && !updated {
-            print "version = \"" target "\""
-            updated = 1
-            next
-        }
-        { print }
-        END { if (!updated) exit 1 }
-    ' Cargo.lock > "$temp_dir/Cargo.lock" || fail "could not update Cargo.lock"
+def order(version):
+    major, minor, patch, channel, sequence = semver.fullmatch(version).groups()
+    return int(major), int(minor), int(patch), {"alpha": 0, "beta": 1, "rc": 2, None: 3}[channel], int(sequence or 0)
 
-    awk -v target="$target" -v release_date="$release_date" '
-        $0 == "## [Unreleased]" && !updated {
-            print
-            print ""
-            print "## [" target "] - " release_date
-            updated = 1
-            next
-        }
-        { print }
-        END { if (!updated) exit 1 }
-    ' CHANGELOG.md > "$temp_dir/CHANGELOG.md" || fail "missing ## [Unreleased] in CHANGELOG.md"
+if order(target) <= order(current):
+    raise SystemExit(f"Release version must be greater than {current}")
 
-    cp "$temp_dir/Cargo.toml" Cargo.toml
-    cp "$temp_dir/Cargo.lock" Cargo.lock
-    cp "$temp_dir/CHANGELOG.md" CHANGELOG.md
+manifest, lockfile, changelog = map(Path, ("Cargo.toml", "Cargo.lock", "CHANGELOG.md"))
+old_version = re.escape(current)
+
+def replace_version(path, pattern):
+    text, count = re.subn(pattern, rf'\g<1>version = "{target}"', path.read_text(), flags=re.MULTILINE)
+    if count != 1:
+        raise SystemExit(f"Expected one matching package version in {path}")
+    return text
+
+notes = changelog.read_text()
+headings = list(re.finditer(r"^## .+$", notes, re.MULTILINE))
+marker = "## [Unreleased]"
+if not headings or headings[0][0] != marker or sum(h[0] == marker for h in headings) != 1:
+    raise SystemExit("The first release section must be a single Unreleased section")
+if any(h[0].startswith(f"## [{target}]") for h in headings[1:]):
+    raise SystemExit(f"CHANGELOG.md already has {target}")
+start = headings[0].end()
+end = headings[1].start() if len(headings) > 1 else len(notes)
+pending = re.sub(r"<!--.*?-->", "", notes[start:end], flags=re.DOTALL)
+if not any(line and not line.startswith("#") and not re.match(r"\[[^]]+\]:", line)
+           for raw in pending.splitlines() if (line := raw.strip())):
+    raise SystemExit("Unreleased needs at least one actual change")
+
+date = datetime.now(ZoneInfo("Europe/Warsaw")).date().isoformat()
+notes = f"{notes[:start]}\n\n## [{target}] - {date}{notes[start:]}"
+comparison = re.compile(r"(?m)^\[Unreleased\]: (.+/compare/)(v[^ \n]+)\.\.\.HEAD$")
+notes = comparison.sub(
+    lambda m: f"[Unreleased]: {m[1]}v{target}...HEAD\n[{target}]: {m[1]}{m[2]}...v{target}",
+    notes,
+)
+files = {
+    manifest: replace_version(manifest, rf'^(\[package\]\n(?:(?!\[).*\n)*?)version = "{old_version}"$'),
+    lockfile: replace_version(lockfile, rf'^(\[\[package\]\]\nname = "lens"\n)version = "{old_version}"$'),
+    changelog: notes,
+}
+for path, text in files.items():
+    path.write_text(text)
+PY
 }
 
 prepare() {
-    git fetch origin --tags
-    if git show-ref --verify --quiet refs/remotes/origin/main; then
-        git merge-base --is-ancestor origin/main HEAD \
-            || fail "main must include origin/main"
-    fi
+    head=$(git rev-parse HEAD)
+    git fetch origin main
+    [ "$head" = "$(git rev-parse FETCH_HEAD)" ] || fail "synchronize main with origin/main first"
 
     current=$(read_version)
     validate_version "$current"
-    printf 'Current version: %s\n' "$current"
-    printf 'Release version (MAJOR.MINOR.PATCH): '
-    read -r target || fail "release version is required"
+    target=${VERSION:-}
+    if [ -z "$target" ]; then
+        printf 'Current version: %s\n' "$current"
+        printf 'Release version (X.Y.Z, optionally -alpha.N, -beta.N or -rc.N): '
+        read -r target || fail "set VERSION for an unattended release"
+    fi
     validate_version "$target"
-    awk -v current="$current" -v target="$target" 'BEGIN {
-        split(current, c, "."); split(target, t, ".");
-        for (i = 1; i <= 3; i++) {
-            if (t[i] + 0 > c[i] + 0) exit 0;
-            if (t[i] + 0 < c[i] + 0) exit 1;
-        }
-    }' || fail "version must be at least $current"
     tag="v$target"
     ! git show-ref --verify --quiet "refs/tags/$tag" || fail "$tag already exists"
-    ! grep -Fq "## [$target] - " CHANGELOG.md || fail "$target is already in CHANGELOG.md"
+    if git ls-remote --exit-code --refs --tags origin "refs/tags/$tag" >/dev/null; then
+        fail "$tag already exists on origin"
+    else
+        [ "$?" -eq 2 ] || fail "cannot establish that $tag is absent on origin"
+    fi
 
-    make check
     update_metadata
     make check
-    git add Cargo.toml Cargo.lock CHANGELOG.md
-    git commit -m "build: release $tag"
+    [ "$head" = "$(git rev-parse HEAD)" ] && [ -z "$(git diff --cached --name-only)" ] \
+        || fail "HEAD or the index changed during verification"
+    git add -- Cargo.toml Cargo.lock CHANGELOG.md
+    git diff --cached --check
+    git commit -m "build: release $tag" -- Cargo.toml Cargo.lock CHANGELOG.md
     git tag -a "$tag" -m "Release $target"
-    printf 'Prepared %s. Publish with make release-push.\n' "$tag"
+    printf 'Prepared %s. Publish with make release-push after review.\n' "$tag"
 }
 
 push() {
     version=$(read_version)
     validate_version "$version"
-    tag="v$version"
-    [ "$(git cat-file -t "refs/tags/$tag" 2>/dev/null)" = tag ] \
-        || fail "missing annotated tag $tag"
-    [ "$(git rev-parse "refs/tags/$tag^{commit}")" = "$(git rev-parse HEAD)" ] \
+    tag="refs/tags/v$version"
+    [ "$(git cat-file -t "$tag" 2>/dev/null)" = tag ] || fail "missing annotated tag $tag"
+    [ "$(git rev-parse "$tag^{commit}")" = "$(git rev-parse HEAD)" ] \
         || fail "$tag must point to the current release commit"
-    git push --atomic --set-upstream origin main "refs/tags/$tag"
+    git push --atomic --no-follow-tags origin refs/heads/main:refs/heads/main "$tag:$tag"
 }
 
 require_main

@@ -30,7 +30,9 @@ jobs:
         run: make package RELEASE_DIR=dist
       - name: Verify the tagged version
         if: github.ref_type == 'tag'
-        run: test "$(target/aarch64-apple-darwin/release/lens --version)" = "lens ${GITHUB_REF_NAME#v}"
+        run: |
+          printf '%s\n' "$GITHUB_REF_NAME" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$'
+          test "$(target/aarch64-apple-darwin/release/lens --version)" = "lens ${GITHUB_REF_NAME#v}"
       - uses: actions/upload-artifact@v6
         with:
           name: lens-macos-aarch64
@@ -58,6 +60,35 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+        shell: bash
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --latest \
-            dist/lens-macos-aarch64.tar.gz dist/lens-macos-aarch64.tar.gz.sha256
+          latest_tag() {
+            local result
+            if result=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name 2>&1); then
+              printf '%s\n' "$result"
+            elif [[ "$result" != *"HTTP 404"* ]]; then
+              printf '%s\n' "$result" >&2
+              return 1
+            fi
+          }
+          expected_latest=$(latest_tag)
+          prerelease=false
+          flags=(--latest)
+          case "$GITHUB_REF_NAME" in
+            *-alpha.*|*-beta.*|*-rc.*)
+              prerelease=true
+              flags=(--prerelease --latest=false)
+              ;;
+            *) expected_latest=$GITHUB_REF_NAME ;;
+          esac
+          archive=lens-macos-aarch64.tar.gz
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "${flags[@]}" \
+            "dist/$archive" "dist/$archive.sha256"
+          test "$(gh release view "$GITHUB_REF_NAME" --json isPrerelease --jq .isPrerelease)" = "$prerelease"
+          diff -u <(printf '%s\n' "$archive" "$archive.sha256") \
+            <(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' | sort)
+          downloaded=$(mktemp -d)
+          trap 'rm -rf "$downloaded"' EXIT
+          gh release download "$GITHUB_REF_NAME" --dir "$downloaded"
+          (cd "$downloaded" && shasum -a 256 -c "$archive.sha256")
+          test "$(latest_tag)" = "$expected_latest"

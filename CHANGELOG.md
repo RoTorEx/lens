@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep release installer settings from redirecting an update away from the active Lens home.
+- Publish exactly the reviewed release refs and keep prereleases off the stable channel.
+
 ## [0.4.2] - 2026-12-03
 
 - Add an Overview page to `lens watch`: session state, requests, median and
