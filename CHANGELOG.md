@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-05
+
 - Use -V for version, -v for diagnostics on stderr, and --help for help.
 
 ### Fixed
