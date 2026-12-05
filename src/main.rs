@@ -69,7 +69,14 @@ Text command examples
     override_usage = "lens [OPTIONS] [COMMAND]\n       lens [--db <PATH>] -- <PROGRAM> [ARG]...",
     after_help = WORKFLOW_HELP
 )]
+#[command(
+    disable_help_flag = true,
+    arg(clap::Arg::new("help").long("help").global(true).action(clap::ArgAction::Help).help("Print help"))
+)]
 struct Cli {
+    /// Show diagnostic context on stderr.
+    #[arg(short = 'v', long, global = true)]
+    verbose: bool,
     /// Override the local SQLite index location.
     #[arg(long, global = true, value_name = "PATH")]
     db: Option<PathBuf>,
@@ -268,7 +275,7 @@ fn run(cli: Cli) -> Result<u8> {
             dir,
             toolbelt,
         }) => {
-            return update::run(force, dir.as_deref(), toolbelt).map(|()| 0);
+            return update::run(force, dir.as_deref(), toolbelt, cli.verbose).map(|()| 0);
         }
         _ => {}
     }
@@ -279,6 +286,9 @@ fn run(cli: Cli) -> Result<u8> {
     let db = cli
         .db
         .unwrap_or_else(|| home.join(".toolbelt/lens/index.sqlite3"));
+    if cli.verbose {
+        eprintln!("Lens index: {}", db.display());
+    }
     if let Some(Command::Record { client, args }) = command {
         ensure!(
             client.recordable(),

@@ -6,12 +6,15 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
-pub fn run(force: bool, dir: Option<&Path>, toolbelt: bool) -> Result<()> {
+pub fn run(force: bool, dir: Option<&Path>, toolbelt: bool, verbose: bool) -> Result<()> {
     let root = match dir {
         Some(path) => path.to_path_buf(),
         None if toolbelt => user_home()?.join(".toolbelt/lens"),
         None => active_home()?,
     };
+    if verbose {
+        eprintln!("Lens installation: {}", root.display());
+    }
     let mut installer = Command::new("sh");
     installer
         .args(["-c", include_str!("../scripts/install-release.sh"), "lens"])
