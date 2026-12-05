@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Use -V for version, -v for diagnostics on stderr, and --help for help.
+
 ### Fixed
 
 - Keep release installer settings from redirecting an update away from the active Lens home.
