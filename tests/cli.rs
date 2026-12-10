@@ -763,6 +763,74 @@ fn version_and_update_help_work_without_opening_the_index() {
 }
 
 #[test]
+fn mcp_serves_json_rpc_lines_on_stdio_and_exits_on_eof() {
+    use std::process::Stdio;
+
+    let fixture = Fixture::new();
+    let native_id = "12345678-9012-3456-7890-1234567890aa";
+    fixture.journal(
+        &format!(".codex/sessions/2026/07/20/rollout-demo-{native_id}.jsonl"),
+        &[
+            codex("turn_context", json!({"model":"codex-fixture"})),
+            codex_usage(100, 100),
+            codex_usage(220, 120),
+        ],
+    );
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"0.1"}}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lens_list_sessions","arguments":{"period":"all","limit":3}}}),
+    ]
+    .iter()
+    .map(|line| format!("{line}\n"))
+    .collect::<String>();
+    let mut child = fixture
+        .command()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3, "{stdout}");
+    for (line, id) in lines.iter().zip([1, 2, 3]) {
+        assert_eq!(line["jsonrpc"], "2.0");
+        assert_eq!(line["id"], id);
+        assert!(line.get("error").is_none(), "{line}");
+    }
+    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "lens");
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 6);
+    let result = &lines[2]["result"];
+    assert_eq!(result["isError"], false);
+    let list: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(list["shown"], 1);
+    assert!(
+        list["sessions"][0]["id"]
+            .as_str()
+            .unwrap()
+            .ends_with(native_id)
+    );
+}
+
+#[test]
 fn reports_provider_counts_and_links_outputs_to_later_requests() {
     let fixture = Fixture::new();
     fixture.journal(

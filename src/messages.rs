@@ -5,7 +5,8 @@
 //! reaches the next request whose usage is recorded after it, and a request's
 //! context is every message since its compaction segment began. Text is
 //! tokenized in memory with o200k and dropped; only labels, sizes and request
-//! numbers leave these modules.
+//! numbers leave these modules, plus a bounded assistant-reply preview that
+//! only `lens mcp` message search reads.
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -56,6 +57,9 @@ pub struct Item {
     pub tokens: Option<i64>,
     /// Internal tool correlation ID, never exposed as message content.
     pub call_id: Option<String>,
+    /// A bounded, whitespace-collapsed preview of assistant text, kept for
+    /// `lens mcp` message search. Never part of the dashboard JSON.
+    pub preview: Option<String>,
 }
 
 impl Item {
@@ -133,6 +137,9 @@ pub struct Ordered {
     pub windows: Vec<Option<i64>>,
     /// Messages the user sent while the agent was working, by journal offset.
     pub followups: Vec<(i64, String)>,
+    /// Prompts and replies recorded after the last request, which no
+    /// recorded request has carried yet. Only message search reads them.
+    pub trailing: Vec<Item>,
 }
 
 impl Ordered {
@@ -156,6 +163,7 @@ pub fn ordered(
             ranges: vec![(0, 0); requests.len()],
             windows: vec![None; requests.len()],
             followups: Vec::new(),
+            trailing: Vec::new(),
         });
     }
     let bpe = o200k_base_singleton();
@@ -189,31 +197,22 @@ pub fn ordered(
     // after the agent started working in it is a follow-up, not a new turn.
     let (mut turn_active, mut turn_worked) = (false, false);
     let mut last_prompt = -1i64;
+    let mut trailing = Vec::new();
     let epoch = |offset: i64| compactions.partition_point(|marker| *marker <= offset);
-    let mut push = |request: usize,
-                    offset: i64,
-                    kind: Kind,
-                    tool: Option<String>,
-                    label: String,
-                    tokens: Option<i64>,
-                    envelope: bool| {
+    let mut push = |request: usize, offset: i64, item: Item, envelope: bool| {
         // The first request is the startup context plus the first prompt.
         // Codex's startup estimate covers its user-role envelope; model output
         // that a forked thread replays still counts.
         let first_ok = !envelope
-            && (codex || native || matches!(kind, Kind::Prompt | Kind::System | Kind::Summary));
+            && (codex
+                || native
+                || matches!(item.kind, Kind::Prompt | Kind::System | Kind::Summary));
         if (request > 1 || (request == 1 && first_ok)) && request <= requests.len() {
-            observed.push((
-                request,
-                offset,
-                Item {
-                    kind,
-                    tool,
-                    label,
-                    tokens,
-                    call_id: None,
-                },
-            ));
+            observed.push((request, offset, item));
+        } else if request == requests.len() + 1
+            && matches!(item.kind, Kind::Prompt | Kind::Assistant)
+        {
+            trailing.push(item);
         }
     };
     journal::scan(
@@ -356,15 +355,7 @@ pub fn ordered(
                         .is_some_and(|request| epoch(request.offset) == epoch(sample))
                 }) {
                     for item in items {
-                        push(
-                            target,
-                            offset,
-                            item.kind,
-                            item.tool,
-                            item.label,
-                            item.tokens,
-                            false,
-                        );
+                        push(target, offset, item, false);
                     }
                 }
                 return Ok(());
@@ -383,23 +374,13 @@ pub fn ordered(
             // unless a compaction removed it first. Output recorded before the
             // first request is sorted after the scan: replayed history or the
             // first request's own reply.
-            let mut model =
-                |kind: Kind, tool: Option<String>, label: String, tokens: Option<i64>| {
-                    if n == 1 {
-                        early.push((
-                            offset,
-                            Item {
-                                kind,
-                                tool,
-                                label,
-                                tokens,
-                                call_id: None,
-                            },
-                        ));
-                    } else if !crosses {
-                        push(n + 1, offset, kind, tool, label, tokens, false);
-                    }
-                };
+            let mut model = |item: Item| {
+                if n == 1 {
+                    early.push((offset, item));
+                } else if !crosses {
+                    push(n + 1, offset, item, false);
+                }
+            };
             match (session.client, frame.kind) {
                 (Client::Claude, "user") => {
                     let Ok(value) = serde_json::from_slice::<Value>(line) else {
@@ -414,24 +395,23 @@ pub fn ordered(
                         push(
                             n,
                             offset,
-                            Kind::Summary,
-                            None,
-                            "Compaction summary".into(),
-                            tokens,
+                            message_item(Kind::Summary, None, "Compaction summary".into(), tokens),
                             false,
                         );
                     } else if let Some(preview) =
                         titles::recorded_prompt(session.client, &frame, line)
                     {
-                        push(n, offset, Kind::Prompt, None, preview, tokens, false);
+                        push(
+                            n,
+                            offset,
+                            message_item(Kind::Prompt, None, preview, tokens),
+                            false,
+                        );
                     } else {
                         push(
                             n,
                             offset,
-                            Kind::System,
-                            None,
-                            "System or hook text".into(),
-                            tokens,
+                            message_item(Kind::System, None, "System or hook text".into(), tokens),
                             false,
                         );
                     }
@@ -447,15 +427,7 @@ pub fn ordered(
                         match block["type"].as_str() {
                             Some("text") => {
                                 let text = block["text"].as_str().unwrap_or_default();
-                                push(
-                                    n,
-                                    offset,
-                                    Kind::Assistant,
-                                    None,
-                                    "Assistant text".into(),
-                                    Some(estimate(text)),
-                                    false,
-                                );
+                                push(n, offset, assistant_item(text, Some(estimate(text))), false);
                             }
                             Some("thinking" | "redacted_thinking") => {
                                 let text = block["thinking"].as_str().unwrap_or_default();
@@ -463,10 +435,7 @@ pub fn ordered(
                                 push(
                                     n,
                                     offset,
-                                    Kind::Thinking,
-                                    None,
-                                    "Thinking".into(),
-                                    tokens,
+                                    message_item(Kind::Thinking, None, "Thinking".into(), tokens),
                                     false,
                                 );
                             }
@@ -480,10 +449,12 @@ pub fn ordered(
                                 push(
                                     n,
                                     offset,
-                                    Kind::Call,
-                                    Some(name),
-                                    label,
-                                    Some(estimate(&block["input"].to_string())),
+                                    message_item(
+                                        Kind::Call,
+                                        Some(name),
+                                        label,
+                                        Some(estimate(&block["input"].to_string())),
+                                    ),
                                     false,
                                 );
                             }
@@ -513,7 +484,7 @@ pub fn ordered(
                             match value["role"].as_str() {
                                 Some("assistant") => {
                                     turn_worked = true;
-                                    model(Kind::Assistant, None, "Assistant text".into(), tokens)
+                                    model(assistant_item(&text, tokens))
                                 }
                                 Some("user") => match titles::codex_transcript_prompt(&frame) {
                                     Some(label) if turn_active && turn_worked => {
@@ -528,10 +499,12 @@ pub fn ordered(
                                         push(
                                             n,
                                             offset,
-                                            Kind::Prompt,
-                                            None,
-                                            format!("Follow-up · {label}"),
-                                            tokens,
+                                            message_item(
+                                                Kind::Prompt,
+                                                None,
+                                                format!("Follow-up · {label}"),
+                                                tokens,
+                                            ),
                                             false,
                                         )
                                     }
@@ -540,32 +513,44 @@ pub fn ordered(
                                             last_prompt = offset;
                                         }
                                         // The opening prompt is part of Codex's startup estimate.
-                                        push(n, offset, Kind::Prompt, None, label, tokens, n == 1)
+                                        push(
+                                            n,
+                                            offset,
+                                            message_item(Kind::Prompt, None, label, tokens),
+                                            n == 1,
+                                        )
                                     }
                                     None => push(
                                         n,
                                         offset,
-                                        Kind::System,
-                                        None,
-                                        "User-role context".into(),
-                                        tokens,
+                                        message_item(
+                                            Kind::System,
+                                            None,
+                                            "User-role context".into(),
+                                            tokens,
+                                        ),
                                         true,
                                     ),
                                 },
                                 _ => push(
                                     n,
                                     offset,
-                                    Kind::System,
-                                    None,
-                                    "Developer or system text".into(),
-                                    tokens,
+                                    message_item(
+                                        Kind::System,
+                                        None,
+                                        "Developer or system text".into(),
+                                        tokens,
+                                    ),
                                     true,
                                 ),
                             }
                         }
-                        Some("reasoning") => {
-                            model(Kind::Thinking, None, format!("reasoning:{n}"), None)
-                        }
+                        Some("reasoning") => model(message_item(
+                            Kind::Thinking,
+                            None,
+                            format!("reasoning:{n}"),
+                            None,
+                        )),
                         Some("function_call" | "custom_tool_call") => {
                             turn_worked = true;
                             let name = value["name"].as_str().unwrap_or("tool").to_owned();
@@ -573,7 +558,12 @@ pub fn ordered(
                                 .as_str()
                                 .or(value["input"].as_str())
                                 .unwrap_or_default();
-                            model(Kind::Call, Some(name.clone()), name, Some(estimate(input)));
+                            model(message_item(
+                                Kind::Call,
+                                Some(name.clone()),
+                                name,
+                                Some(estimate(input)),
+                            ));
                         }
                         _ => {}
                     }
@@ -606,10 +596,12 @@ pub fn ordered(
                                     push(
                                         n,
                                         offset,
-                                        Kind::Prompt,
-                                        None,
-                                        "Kept after compaction".into(),
-                                        Some(estimate(&text)),
+                                        message_item(
+                                            Kind::Prompt,
+                                            None,
+                                            "Kept after compaction".into(),
+                                            Some(estimate(&text)),
+                                        ),
                                         false,
                                     );
                                 }
@@ -619,10 +611,12 @@ pub fn ordered(
                                 push(
                                     n,
                                     offset,
-                                    Kind::Summary,
-                                    None,
-                                    "Compaction summary".into(),
-                                    Some(estimate(&text)),
+                                    message_item(
+                                        Kind::Summary,
+                                        None,
+                                        "Compaction summary".into(),
+                                        Some(estimate(&text)),
+                                    ),
                                     false,
                                 );
                             }
@@ -630,10 +624,12 @@ pub fn ordered(
                                 push(
                                     n,
                                     offset,
-                                    Kind::Summary,
-                                    None,
-                                    "Compaction summary (encrypted)".into(),
-                                    None,
+                                    message_item(
+                                        Kind::Summary,
+                                        None,
+                                        "Compaction summary (encrypted)".into(),
+                                        None,
+                                    ),
                                     false,
                                 );
                             }
@@ -661,10 +657,12 @@ pub fn ordered(
                         push(
                             n,
                             offset,
-                            Kind::Prompt,
-                            None,
-                            format!("Follow-up · {label}"),
-                            Some(estimate(text)),
+                            message_item(
+                                Kind::Prompt,
+                                None,
+                                format!("Follow-up · {label}"),
+                                Some(estimate(text)),
+                            ),
                             false,
                         );
                     }
@@ -735,26 +733,10 @@ pub fn ordered(
     for (offset, item) in early {
         if offset > last_prompt && last_prompt >= 0 {
             if !first_reset {
-                push(
-                    2,
-                    offset,
-                    item.kind,
-                    item.tool,
-                    item.label,
-                    item.tokens,
-                    false,
-                );
+                push(2, offset, item, false);
             }
         } else {
-            push(
-                1,
-                offset,
-                item.kind,
-                item.tool,
-                item.label,
-                item.tokens,
-                false,
-            );
+            push(1, offset, item, false);
         }
     }
     if let Some(attribution) = attribution {
@@ -768,10 +750,12 @@ pub fn ordered(
                         push(
                             i + 2,
                             requests[i].offset,
-                            Kind::Call,
-                            Some(call.tool.name().to_owned()),
-                            call.tool.description.clone(),
-                            call.argument_tokens,
+                            message_item(
+                                Kind::Call,
+                                Some(call.tool.name().to_owned()),
+                                call.tool.description.clone(),
+                                call.argument_tokens,
+                            ),
                             false,
                         );
                     }
@@ -788,10 +772,12 @@ pub fn ordered(
                 push(
                     i + 1,
                     requests[i].offset,
-                    kind,
-                    Some(output.tool.name().to_owned()),
-                    output.description(),
-                    output.estimate,
+                    message_item(
+                        kind,
+                        Some(output.tool.name().to_owned()),
+                        output.description(),
+                        output.estimate,
+                    ),
                     false,
                 );
             }
@@ -877,35 +863,50 @@ pub fn ordered(
         ranges,
         windows,
         followups,
+        trailing,
     })
 }
 
+/// Longest assistant preview kept for message search, in characters.
+pub const ASSISTANT_PREVIEW_CHARS: usize = 480;
+
+fn message_item(kind: Kind, tool: Option<String>, label: String, tokens: Option<i64>) -> Item {
+    Item {
+        kind,
+        tool,
+        label,
+        tokens,
+        call_id: None,
+        preview: None,
+    }
+}
+
+/// Assistant text keeps its generic label; the bounded preview is separate
+/// so the dashboard never receives it.
+fn assistant_item(text: &str, tokens: Option<i64>) -> Item {
+    let prefix = &text[..text.floor_char_boundary(text.len().min(4 * ASSISTANT_PREVIEW_CHARS))];
+    let words = prefix.split_whitespace().collect::<Vec<_>>().join(" ");
+    Item {
+        preview: (!words.is_empty()).then(|| crate::label(&words, ASSISTANT_PREVIEW_CHARS)),
+        ..message_item(Kind::Assistant, None, "Assistant text".into(), tokens)
+    }
+}
+
 fn text_item(kind: Kind, text: &str) -> Item {
+    let tokens = Some(estimate_text(text, o200k_base_singleton()));
     let label = match kind {
         Kind::Prompt => titles::user_preview(text).unwrap_or_else(|| "User prompt".into()),
         Kind::System => "System or injected context".into(),
-        Kind::Assistant => "Assistant text".into(),
+        Kind::Assistant => return assistant_item(text, tokens),
         Kind::Thinking => "Thinking".into(),
         Kind::Summary => "Compaction summary".into(),
         _ => kind.id().into(),
     };
-    Item {
-        kind,
-        tool: None,
-        label,
-        tokens: Some(estimate_text(text, o200k_base_singleton())),
-        call_id: None,
-    }
+    message_item(kind, None, label, tokens)
 }
 
 fn attachment_item() -> Item {
-    Item {
-        kind: Kind::Attachment,
-        tool: None,
-        label: "Attachment".into(),
-        tokens: None,
-        call_id: None,
-    }
+    message_item(Kind::Attachment, None, "Attachment".into(), None)
 }
 
 fn qwen_items(message: &Value, kind: Kind) -> impl Iterator<Item = Item> {

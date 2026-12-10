@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+- Add `lens mcp`, a read-only MCP server on stdio for AI coding agents. Its
+  bounded tools are `lens_overview`, `lens_list_sessions`,
+  `lens_session_summary`, `lens_session_context`, `lens_session_timing` and
+  `lens_search_messages`, and they reuse the dashboard's views of the index
+  and journals.
+
 ## [0.4.3] - 2026-12-05
 
 - Use -V for version, -v for diagnostics on stderr, and --help for help.

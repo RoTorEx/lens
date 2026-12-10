@@ -52,14 +52,8 @@ pub fn run(db: &Path, sources: Sources, out: &mut dyn Write) -> Result<()> {
         "Serving local sessions on loopback. Press Ctrl+C to stop."
     )?;
     out.flush()?;
-    let mut app = App {
-        index,
-        db: db.to_owned(),
-        sources,
-        port,
-        projects: HashMap::new(),
-        details: HashMap::new(),
-    };
+    let mut app = App::new(index, db, sources);
+    app.port = port;
     for request in server.incoming_requests() {
         let response = app.route(&request);
         let _ = request.respond(response);
@@ -67,7 +61,9 @@ pub fn run(db: &Path, sources: Sources, out: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
-struct App {
+/// Builds the dashboard data from the index and journals. `lens mcp` reuses
+/// it without the HTTP layer, so both read the same derived views.
+pub(crate) struct App {
     index: Index,
     db: PathBuf,
     sources: Sources,
@@ -150,6 +146,17 @@ fn page(title: &str, call: &str) -> String {
 }
 
 impl App {
+    pub(crate) fn new(index: Index, db: &Path, sources: Sources) -> Self {
+        Self {
+            index,
+            db: db.to_owned(),
+            sources,
+            port: 0,
+            projects: HashMap::new(),
+            details: HashMap::new(),
+        }
+    }
+
     fn route(&mut self, request: &HttpRequest) -> Reply {
         let mut hosts = request
             .headers()
@@ -242,7 +249,7 @@ impl App {
             .clone()
     }
 
-    fn sessions(&mut self, query: &HashMap<String, String>) -> Result<Value> {
+    pub(crate) fn sessions(&mut self, query: &HashMap<String, String>) -> Result<Value> {
         let discovery = Discovery::read(
             &self.sources.home,
             &self.sources.claude,
@@ -312,7 +319,7 @@ impl App {
     /// The period overview: lifetime figures of the sessions active in the
     /// period, their hourly activity, the typical input by request number
     /// and Harness labels from recorded launches. Index data only.
-    fn overview(&mut self, query: &HashMap<String, String>) -> Result<Value> {
+    pub(crate) fn overview(&mut self, query: &HashMap<String, String>) -> Result<Value> {
         let discovery = Discovery::read(
             &self.sources.home,
             &self.sources.claude,
@@ -378,7 +385,7 @@ impl App {
         }))
     }
 
-    fn session(&mut self, id: &str) -> Result<Value> {
+    pub(crate) fn session(&mut self, id: &str) -> Result<Value> {
         let key = self.find(id)?;
         let detail = self.session_detail(&key)?;
         let recording_key = detail.recording_key.clone();
@@ -405,6 +412,33 @@ impl App {
         value["recordingStatus"] = json!(recording);
         value["now"] = json!(Utc::now().timestamp_millis());
         Ok(value)
+    }
+
+    /// Lifetime figures of one session, as on Overview.
+    pub(crate) fn session_figures(&mut self, id: &str) -> Result<Value> {
+        let key = self.find(id)?;
+        self.index.refresh_session(&key)?;
+        let (session, requests, compactions) = self.index.timeline(&key)?;
+        Ok(crate::overview::session_figures(
+            &session,
+            &requests,
+            &compactions,
+            None,
+            None,
+        ))
+    }
+
+    /// Journal-order message items of one session, without tool attribution
+    /// or snapshots. Message search reads prompt labels and assistant
+    /// previews from them.
+    pub(crate) fn message_items(&mut self, id: &str) -> Result<Ordered> {
+        let key = self.find(id)?;
+        self.index.refresh_session(&key)?;
+        let (session, requests, compactions) = self.index.timeline(&key)?;
+        if !std::fs::symlink_metadata(&session.path).is_ok_and(|meta| meta.is_file()) {
+            return Err(SelectionError::JournalUnavailable.into());
+        }
+        crate::messages::ordered(&session, &requests, &compactions, None)
     }
 
     fn session_detail(&mut self, key: &str) -> Result<&SessionDetail> {
@@ -693,7 +727,7 @@ impl App {
         Ok(self.index.session(id)?.key)
     }
 
-    fn context(&mut self, id: &str, query: &HashMap<String, String>) -> Result<Value> {
+    pub(crate) fn context(&mut self, id: &str, query: &HashMap<String, String>) -> Result<Value> {
         let key = self.find(id)?;
         let expected = query.get("revision").map(String::as_str);
         let cached = self.details.get(&key).is_some_and(|cached| {
@@ -725,7 +759,7 @@ impl App {
         Ok(detail.context(index, rows))
     }
 
-    fn timing(&mut self, id: &str) -> Result<Value> {
+    pub(crate) fn timing(&mut self, id: &str) -> Result<Value> {
         let key = self.find(id)?;
         self.index.refresh_session(&key)?;
         let (session, requests, compactions) = self.index.timeline(&key)?;

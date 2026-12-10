@@ -2,6 +2,7 @@ mod detail;
 mod evidence;
 mod index;
 mod journal;
+mod mcp;
 mod messages;
 mod overview;
 mod review;
@@ -136,6 +137,8 @@ enum Command {
     },
     /// Summarize dated evidence for a harness review.
     Review(review::Args),
+    /// Serve read-only Lens tools to AI agents over MCP on stdio.
+    Mcp,
     /// Print the installed Lens version.
     Version,
     /// Install the latest stable GitHub release in the active Lens home.
@@ -311,6 +314,15 @@ fn run(cli: Cli) -> Result<u8> {
         telemetry::show_run(io::stdout().lock(), &db, run)?;
         return Ok(0);
     }
+    if let Some(Command::Mcp) = command {
+        let sources = web::Sources {
+            home,
+            claude,
+            codex,
+        };
+        mcp::run(&db, sources, io::stdin().lock(), io::stdout().lock())?;
+        return Ok(0);
+    }
     if let Some(Command::Watch) = command {
         let sources = web::Sources {
             home,
@@ -378,6 +390,7 @@ fn run(cli: Cli) -> Result<u8> {
         | Command::Codex(_)
         | Command::Claude(_)
         | Command::Watch
+        | Command::Mcp
         | Command::Update { .. }
         | Command::Startup { .. }
         | Command::Record { .. }

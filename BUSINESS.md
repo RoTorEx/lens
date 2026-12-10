@@ -69,9 +69,9 @@ from the size of incoming tool results.
 
 - The dashboard is served by the binary on loopback for the operator's own
   browser. It reads the index and journals on request and persists nothing
-  new. Display names and prompt previews travel only to that page. The
-  served page loads scripts from the dashboard origin and cannot be framed
-  by another page.
+  new. Display names and prompt previews travel only to that page and to
+  the agent that runs `lens mcp`. The served page loads scripts from the
+  dashboard origin and cannot be framed by another page.
 - The list uses index data only: counters, peak, cache share, compactions,
   activity span and a downsampled input series. Tool attribution is read per
   session when it is opened, because a journal scan per listed session is too
@@ -129,7 +129,8 @@ from the size of incoming tool results.
   stay ungrouped rather than being dated into a version.
 - The session Summary uses the session API only. Iterations, compactions
   (input of the last request before and the first after), tool calls,
-  repeated targets and request pauses are derived in the browser. A
+  repeated targets and request pauses are derived in the browser, and
+  `lens_session_summary` derives the same figures with the same rules. A
   repeat is a second call of one tool on the same named file or target.
   Shell calls are labelled by program only and are grouped by program
   instead. A skill call shows the skill name and never its arguments.
@@ -195,6 +196,8 @@ from the size of incoming tool results.
 | Fifteen minutes | Idle gap: a longer pause between requests is excluded from active time, and a session is active now within it (`IDLE_GAP_MS`, `IDLE_GAP`) | Typical pause before stepping away; protected by `active_time_skips_idle_pauses_and_undated_requests` |
 | Ten sessions | Minimum sessions at a request number for the typical-input curve (`CURVE_MIN_SESSIONS`); fewer make quartiles noise | Real 7-day curve was erratic beyond request 150 with three; `curve_stops_below_the_minimum_session_count` |
 | Five sessions, lower quartile | Minimum sessions with a first compaction and the quantile used for the recommended length (`RECOMMEND_MIN`, `RECOMMEND_Q`) | Three in four compactions happen later; fewer sessions give no recommendation |
+| 64 KiB | Largest `lens mcp` tool result (`MAX_RESULT_BYTES`). A larger result is a tool error asking for a narrower call | Keeps one call a small share of an agent's context. Fifty listed sessions measured about 29 KB on the operator's history. Protected by the payload assertion in `read_tools_return_bounded_views_of_indexed_sessions` |
+| 480 characters | Longest assistant reply preview kept for message search (`ASSISTANT_PREVIEW_CHARS`); prompts keep their 160-character display preview | Long enough to recognise a decision or answer, short enough that 30 matches stay a few kilobytes |
 
 ## Stage boundary
 
@@ -342,6 +345,29 @@ where the provider reports those separately.
 - The index stores the normalized numbers and source metadata. The Claude
   control session runs without native session persistence.
 
+## Agent tools
+
+`lens mcp` gives an AI coding agent the dashboard's views as typed,
+read-only MCP tools on stdio, so the agent does not parse terminal output
+or the SQLite index. It serves the operator's own agent on the same machine.
+
+- The tools reuse the dashboard's derivations, so a figure matches the
+  dashboard for the same period and session. Each result is a bounded
+  projection. Lists have a top-N limit and report their totals. Labels are
+  clipped. One result is at most 64 KiB, so a call cannot flood the
+  agent's context window with a session dump.
+- Message search sends prompt previews and the first 480 characters of
+  assistant replies to the calling agent. The agent's model provider then
+  receives them. This is the only path by which Lens passes assistant
+  text on. The index still stores no text. The previews exist in memory
+  while a search runs, and the dashboard JSON never includes reply
+  previews. A reply that no recorded request has carried yet, such as a
+  session's latest answer, is still searchable.
+- Search scans the most recently active sessions, at most 50, because each
+  session costs a journal scan.
+- Recorded text is untrusted historical data. The server instructions and
+  every text-bearing result say so.
+
 ## Code map
 
 - src/journal.rs reads and normalizes the client records.
@@ -355,5 +381,7 @@ where the provider reports those separately.
 - src/overview.rs derives the period overview figures from the index.
 - src/web.rs serves the loopback dashboard and its JSON API; its pages and
   components come from design/dashboard.
+- src/mcp.rs serves `lens mcp`: stdio JSON-RPC and bounded projections of
+  the dashboard views for agents.
 - src/tui.rs handles navigation and the layout. Modules under src/tui own the
   session grid, the sectioned reader and the context history.

@@ -548,6 +548,7 @@ fn items(
         label,
         tokens,
         call_id: None,
+        preview: None,
     };
     let blocks: Vec<Value> = match &message["content"] {
         Value::String(text) => vec![json!({ "type": "text", "text": text })],

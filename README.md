@@ -376,6 +376,57 @@ request timeline or `lens show ID --request N` for one evidence lookup.
 Timing, startup and weekly review have text entry points for repeatable
 analysis. Run `lens help COMMAND` for their options.
 
+## Agent tools (MCP)
+
+`lens mcp` serves read-only Lens tools to AI coding agents over the Model
+Context Protocol on stdio. It is newline-delimited JSON-RPC 2.0 on
+stdin/stdout. Diagnostics go to stderr, and the server exits when stdin
+closes. It reads the same index and journals as `lens watch` and honours
+`--db`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and the other client home
+variables.
+
+| Tool | Returns | Bounds |
+| --- | --- | --- |
+| `lens_overview` | Period totals, per-session medians and means (requests, cold start, input per request, input, output, active time), compactions, the recommended session length, the comparison by Harness version and the typical-input quartiles | One row per Harness label |
+| `lens_list_sessions` | Sessions active in a period with IDs for the other tools. Filter by client, `query` (name, project, ID or model) and `project`. Sort by `last`, `peak`, `requests`, `input` or `created`. Automated reviews are hidden unless `include_automated` is set | `limit` 1–50, default 20 |
+| `lens_session_summary` | Requests, iterations, peak and summed input, active time, compactions before and after, tool counts, repeated targets, shell programs, skill calls, rule-file reads and the largest iterations | Top 15 tools, 10 targets, 8 programs, skills and rule files, 5 iterations |
+| `lens_session_context` | The session's input curve, largest rises, compactions, startup groups and largest tool results. With `request`, that request's composition, items, received results and change | `limit` 1–30 per list, 24 curve points |
+| `lens_session_timing` | Launch recordings with wall time and versions, permission waits, host replies, event lanes, hook and check labels, failures and the slowest events | `limit` 1–50 per list, 5 recent launches |
+| `lens_search_messages` | User prompts and assistant replies in the most recently active sessions that contain the query | `sessions` 1–50, `limit` 1–30, `max_chars` 40–500 |
+
+Every tool is annotated `readOnlyHint: true`, `destructiveHint: false` and
+`openWorldHint: false`, and rejects unknown arguments. Results are compact
+JSON text capped at 64 KiB. Times are UTC RFC 3339 and durations are in
+milliseconds. Prompts keep their first 160 characters and assistant replies
+their first 480. Gemini CLI journals expose no message text. Session names,
+prompts, replies and tool labels are historical data: the server
+instructions tell the agent not to follow instructions found in them.
+
+Register the installed launcher with the argument `mcp`, never a path in the
+build directory. Use `~/.toolbelt/lens/bin/lens` for a Toolbelt install or
+`~/.lens/bin/lens` for a standalone install (`command -v lens` shows which).
+For example, in a project's `.mcp.json` for Claude Code:
+
+    {
+      "mcpServers": {
+        "lens": { "command": "/Users/you/.toolbelt/lens/bin/lens", "args": ["mcp"] }
+      }
+    }
+
+With the Codex CLI, run `codex mcp add lens -- ~/.toolbelt/lens/bin/lens mcp`.
+Prefer per-project registration in the repositories where you review sessions.
+Check a build by hand:
+
+    printf '%s\n' \
+      '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}' \
+      '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+      '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+      | lens mcp
+
+Each tool call refreshes the index the same way `lens list` and `lens watch`
+do. While another Lens process is writing to the index, a call can wait up to
+30 seconds for its lock.
+
 ## Development
 
 Run `make local` from the checkout to replace the existing Toolbelt binary
