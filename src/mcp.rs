@@ -273,7 +273,7 @@ fn automated_schema() -> Value {
 
 fn id_schema() -> Value {
     json!({ "type": "string", "minLength": 1, "maxLength": 200,
-        "description": "Session ID from lens_list_sessions (`client:native-id`), the native ID or a unique prefix." })
+        "description": "Session ID from lens_list_sessions (`client:native-id`), the native ID, or at least 4 unique leading or trailing characters of it such as `short`." })
 }
 
 fn limit_schema(default: u64, max: u64, what: &str) -> Value {
@@ -785,6 +785,17 @@ fn overview(app: &mut App, arguments: &Arguments) -> Result<Value> {
     }))
 }
 
+/// Lowercase project filter in the displayed form, where the home
+/// directory is shown as `~`.
+fn project_needle(text: &str, home: &Path) -> String {
+    let home = home.to_string_lossy();
+    let text = match text.strip_prefix(home.trim_end_matches('/')) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
+        _ => text.to_owned(),
+    };
+    text.to_lowercase()
+}
+
 fn list_sessions(app: &mut App, arguments: &Arguments) -> Result<Value> {
     let query = arguments.period_query()?;
     let text = arguments
@@ -792,7 +803,7 @@ fn list_sessions(app: &mut App, arguments: &Arguments) -> Result<Value> {
         .map(|text| text.to_lowercase());
     let project = arguments
         .string("project", 0, 200)?
-        .map(|text| text.to_lowercase());
+        .map(|text| project_needle(&text, app.home()));
     let sort = arguments.choice("sort", &SORTS, "last")?;
     let limit = arguments.integer("limit", 1, 50, Some(20))?.unwrap_or(20);
     let include_automated = query.contains_key("automated");
@@ -1500,11 +1511,18 @@ fn search_messages(app: &mut App, arguments: &Arguments) -> Result<Value> {
             .items
             .iter()
             .map(|(request, item)| (Some(*request), item))
-            .chain(ordered.trailing.iter().map(|item| (None, item)));
+            .chain(
+                ordered
+                    .unplaced
+                    .iter()
+                    .map(|(request, item)| (*request, item)),
+            );
         for (request, item) in entries {
             let (text, user, followup) = match item.kind {
                 Kind::Prompt if role != "assistant" => {
+                    // Generic labels name a message without quoting it.
                     match item.label.strip_prefix("Follow-up · ") {
+                        Some("Answered the agent's question") => continue,
                         Some(text) => (text, true, true),
                         None if item.label != "User prompt" => (item.label.as_str(), true, false),
                         None => continue,
@@ -1961,6 +1979,30 @@ mod tests {
             json!({ "query": "thirty", "role": "user" }),
         ));
         assert_eq!(user_only["matches"].as_array().unwrap().len(), 0);
+        let opening = payload(&call(
+            &mut server,
+            13,
+            "lens_search_messages",
+            json!({ "query": "explain the index", "role": "user" }),
+        ));
+        assert_eq!(opening["matches"].as_array().unwrap().len(), 1, "{opening}");
+        let short = list["sessions"][0]["short"].as_str().unwrap();
+        let by_short = payload(&call(
+            &mut server,
+            14,
+            "lens_session_summary",
+            json!({ "id": short }),
+        ));
+        assert_eq!(by_short["id"], id.as_str());
+        for project in ["lens-fixture", "/work/lens-fixture", "/WORK/Lens"] {
+            let found = payload(&call(
+                &mut server,
+                15,
+                "lens_list_sessions",
+                json!({ "project": project }),
+            ));
+            assert_eq!(found["matched"], 2, "{project}: {found}");
+        }
         let none = payload(&call(
             &mut server,
             12,
@@ -1968,6 +2010,15 @@ mod tests {
             json!({ "query": "dashboards", "sessions": 1 }),
         ));
         assert_eq!(none["sessionsScanned"], 1);
+    }
+
+    #[test]
+    fn project_filters_use_the_displayed_home_form() {
+        let home = Path::new("/Users/me");
+        assert_eq!(project_needle("/Users/me/Code/Lens", home), "~/code/lens");
+        assert_eq!(project_needle("/Users/me", home), "~");
+        assert_eq!(project_needle("/Users/meadow/x", home), "/users/meadow/x");
+        assert_eq!(project_needle("lens", home), "lens");
     }
 
     #[test]

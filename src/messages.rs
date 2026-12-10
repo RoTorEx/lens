@@ -137,9 +137,11 @@ pub struct Ordered {
     pub windows: Vec<Option<i64>>,
     /// Messages the user sent while the agent was working, by journal offset.
     pub followups: Vec<(i64, String)>,
-    /// Prompts and replies recorded after the last request, which no
-    /// recorded request has carried yet. Only message search reads them.
-    pub trailing: Vec<Item>,
+    /// Prompts and replies that no request's context lists, with the request
+    /// that received them when known: an opening prompt counted in a startup
+    /// estimate (request 1), or a message after the last request (`None`).
+    /// Only message search reads them.
+    pub unplaced: Vec<(Option<usize>, Item)>,
 }
 
 impl Ordered {
@@ -163,7 +165,7 @@ pub fn ordered(
             ranges: vec![(0, 0); requests.len()],
             windows: vec![None; requests.len()],
             followups: Vec::new(),
-            trailing: Vec::new(),
+            unplaced: Vec::new(),
         });
     }
     let bpe = o200k_base_singleton();
@@ -197,7 +199,7 @@ pub fn ordered(
     // after the agent started working in it is a follow-up, not a new turn.
     let (mut turn_active, mut turn_worked) = (false, false);
     let mut last_prompt = -1i64;
-    let mut trailing = Vec::new();
+    let mut unplaced = Vec::new();
     let epoch = |offset: i64| compactions.partition_point(|marker| *marker <= offset);
     let mut push = |request: usize, offset: i64, item: Item, envelope: bool| {
         // The first request is the startup context plus the first prompt.
@@ -209,10 +211,12 @@ pub fn ordered(
                 || matches!(item.kind, Kind::Prompt | Kind::System | Kind::Summary));
         if (request > 1 || (request == 1 && first_ok)) && request <= requests.len() {
             observed.push((request, offset, item));
-        } else if request == requests.len() + 1
-            && matches!(item.kind, Kind::Prompt | Kind::Assistant)
+        } else if matches!(item.kind, Kind::Prompt | Kind::Assistant)
+            && (request == 1 || request == requests.len() + 1)
         {
-            trailing.push(item);
+            // Search still finds a message no request's context lists: an
+            // opening prompt inside a startup estimate, or the latest reply.
+            unplaced.push(((request <= requests.len()).then_some(request), item));
         }
     };
     journal::scan(
@@ -863,7 +867,7 @@ pub fn ordered(
         ranges,
         windows,
         followups,
-        trailing,
+        unplaced,
     })
 }
 

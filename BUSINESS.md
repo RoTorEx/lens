@@ -361,8 +361,9 @@ or the SQLite index. It serves the operator's own agent on the same machine.
   receives them. This is the only path by which Lens passes assistant
   text on. The index still stores no text. The previews exist in memory
   while a search runs, and the dashboard JSON never includes reply
-  previews. A reply that no recorded request has carried yet, such as a
-  session's latest answer, is still searchable.
+  previews. A message that no request's context lists is still
+  searchable: a session's latest answer, or a Codex opening prompt that is
+  counted inside the startup estimate.
 - Search scans the most recently active sessions, at most 50, because each
   session costs a journal scan.
 - Recorded text is untrusted historical data. The server instructions and

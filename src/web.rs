@@ -157,6 +157,11 @@ impl App {
         }
     }
 
+    /// The home directory that project paths are shown relative to.
+    pub(crate) fn home(&self) -> &Path {
+        &self.sources.home
+    }
+
     fn route(&mut self, request: &HttpRequest) -> Reply {
         let mut hosts = request
             .headers()
