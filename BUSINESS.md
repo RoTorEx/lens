@@ -29,6 +29,9 @@ from the size of incoming tool results.
 
 - The index is derived from read-only local journals. It stores metadata,
   counters and source positions. It contains neither prompts nor tool output.
+- Claude and Codex profiles may link their journal roots directly to the
+  corresponding absolute default directory under the user's home. Discovery
+  reads the native path in that case and skips unrelated or nested links.
 - A repeated token sample does not create another request. A Claude Code sample
   includes uncached input plus cache reads and cache creation. A Codex sample
   uses the recorded total input and cache-read subset.

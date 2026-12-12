@@ -141,6 +141,16 @@ pub struct Discovery {
     pub unreadable: usize,
 }
 
+// A profile can share the native journal directory. Walk that stable path
+// directly so retargeting the link cannot redirect an indexed journal.
+fn profile_root(profile: &Path, native: &Path, name: &str) -> PathBuf {
+    let root = profile.join(name);
+    if profile != native && fs::read_link(&root).is_ok_and(|link| link == native.join(name)) {
+        return native.join(name);
+    }
+    root
+}
+
 impl Discovery {
     pub fn read(home: &Path, claude: &Path, codex: &Path) -> Self {
         let qwen = Client::Qwen.config_dir(home);
@@ -148,10 +158,21 @@ impl Discovery {
             .or_else(|| providers::qwen_runtime_dir(&qwen, home))
             .unwrap_or(qwen);
         let gemini = Client::Gemini.config_dir(home);
+        let native_claude = home.join(".claude");
+        let native_codex = home.join(".codex");
         let roots = [
-            (Client::Claude, claude.join("projects")),
-            (Client::Codex, codex.join("sessions")),
-            (Client::Codex, codex.join("archived_sessions")),
+            (
+                Client::Claude,
+                profile_root(claude, &native_claude, "projects"),
+            ),
+            (
+                Client::Codex,
+                profile_root(codex, &native_codex, "sessions"),
+            ),
+            (
+                Client::Codex,
+                profile_root(codex, &native_codex, "archived_sessions"),
+            ),
             (Client::Qwen, qwen.join("projects")),
             (Client::Kimi, Client::Kimi.config_dir(home).join("sessions")),
             (

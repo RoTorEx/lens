@@ -335,6 +335,45 @@ fn codex_request_evidence_counts_typed_input_within_the_selected_interval() {
 }
 
 #[test]
+fn profile_links_to_native_journal_roots_preserve_review_coverage() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let home = &fixture.0;
+    let profile = home.join("profile");
+    fs::create_dir(&profile).unwrap();
+    fixture.journal(
+        ".claude/projects/demo/main.jsonl",
+        &[claude_usage("one", 20, 2)],
+    );
+    fixture.journal(
+        ".codex/sessions/rollout-demo-12345678-9012-3456-7890-123456789054.jsonl",
+        &[codex_usage(100, 100)],
+    );
+    fixture.journal("other/hidden.jsonl", &[claude_usage("hidden", 30, 2)]);
+    symlink(home.join("other"), home.join(".claude/projects/nested")).unwrap();
+    symlink(home.join(".claude/projects"), profile.join("projects")).unwrap();
+    symlink(home.join(".codex/sessions"), profile.join("sessions")).unwrap();
+    let review = || {
+        let output = fixture
+            .command()
+            .env("CLAUDE_CONFIG_DIR", &profile)
+            .env("CODEX_HOME", &profile)
+            .args(["review", "--until", "2026-07-21T00:00:00Z", "--json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let report = review();
+    assert_eq!(report["clients"]["claude"]["journals"], 1);
+    assert_eq!(report["clients"]["codex"]["journals"], 1);
+    fs::remove_file(profile.join("projects")).unwrap();
+    symlink(home.join("other"), profile.join("projects")).unwrap();
+    assert!(review()["clients"]["claude"].is_null());
+}
+
+#[test]
 fn weekly_review_uses_request_dates_and_the_cache_eligible_denominator() {
     let fixture = Fixture::new();
     let native_id = "12345678-9012-3456-7890-123456789054";
