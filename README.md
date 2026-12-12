@@ -1,7 +1,25 @@
 # Lens
 
-Lens is a local Rust CLI for inspecting context growth and timing in Codex,
-Claude Code, Qwen Code, Kimi Code, Antigravity CLI and Gemini CLI sessions.
+Lens helps developers see which coding sessions consumed the most context
+and where time went. Inspect local session history in the terminal, open a
+dashboard or query the index from an [MCP client](#agent-tools-mcp).
+
+## Inspect your sessions
+
+With Git and stable Rust, build a local copy and list recent Codex sessions.
+
+```sh
+git clone https://github.com/RoTorEx/lens.git
+cd lens
+demo="$(mktemp -d)" || exit 1
+make local INSTALL_DIR="$demo/bin"
+"$demo/bin/lens" list --client codex
+```
+
+The list depends on local session history. See [installation options](#install-and-update)
+for a permanent installation and [development](#development) for checks.
+
+## Record a launch
 
     lens -- codex
     lens -- claude
@@ -481,3 +499,7 @@ The Release workflow checks and packages the Apple Silicon binary. The
 publisher verifies the archive and checksum on all runs and attaches both to
 the GitHub release on a version tag. Verify that the tagged workflow succeeds
 and both assets appear on the [Releases page](https://github.com/RoTorEx/lens/releases).
+
+## License
+
+[MIT](LICENSE)

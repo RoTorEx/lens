@@ -4,6 +4,10 @@ version = "0.4.4"
 edition = "2024"
 publish = false
 description = "Inspect context growth in local coding-agent sessions"
+readme = "README.md"
+license = "MIT"
+repository = "https://github.com/RoTorEx/lens"
+keywords = ["cli", "coding-agents", "context-window", "profiling", "mcp"]
 
 [dependencies]
 anyhow = "1"
