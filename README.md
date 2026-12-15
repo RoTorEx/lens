@@ -451,8 +451,7 @@ Run `make local` from the checkout to replace the existing Toolbelt binary
 or install a fresh build under `~/.lens/bin`. Pass `INSTALL_DIR` to choose
 a different bin directory. Run `make check` before committing changes.
 
-Product scope and accounting rules are in [BUSINESS.md](BUSINESS.md). Run
-make vibe-pull to refresh the local Vibecoding Kernel files when needed.
+Product scope and accounting rules are in [BUSINESS.md](BUSINESS.md).
 
 ### Design board
 
