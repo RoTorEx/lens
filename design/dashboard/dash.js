@@ -105,7 +105,7 @@ window.Dash = (() => {
   };
   const fixture = window.LensFixture;
   const api = {
-    home: (q) => (fixture ? fixture.home(q) : getJson(`/api/sessions?${new URLSearchParams(q)}`)),
+    home: (q) => (fixture ? fixture.home(q) : getJson(`/api/home?${new URLSearchParams(q)}`)),
     story: (id) => (fixture ? fixture.story(id) : getJson(`/api/story?${new URLSearchParams({ id })}`)),
   };
 

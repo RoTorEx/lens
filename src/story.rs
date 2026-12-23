@@ -722,7 +722,7 @@ impl Story {
 }
 
 /// Requests that directly follow at least one compaction.
-fn cuts(requests: &[Request], compactions: &[i64]) -> Vec<usize> {
+pub fn cuts(requests: &[Request], compactions: &[i64]) -> Vec<usize> {
     let mut cuts: Vec<usize> = compactions
         .iter()
         .map(|marker| requests.partition_point(|request| request.offset <= *marker))

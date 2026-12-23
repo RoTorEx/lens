@@ -8,6 +8,9 @@
   prompt and everything the agent did for it. Pauses, named compactions and
   what filled the context sit on the same timeline. Overview and the earlier
   session views stay available from the top bar.
+- Show every session of a period on one page: which sessions burn more than
+  usual, the running total, the hours, the tokens per session, how fast the
+  context fills up, and the table. A click on a chart filters the page.
 - Add `lens watch --port` to choose the local port.
 
 ## [0.4.4] - 2026-12-10

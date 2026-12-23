@@ -78,6 +78,11 @@ from the size of incoming tool results.
   means that the last reply ends with a question mark. Codex commands keep
   their own time and exit code, and the page says that the log does not name
   the script that ran them.
+- Home counts requests inside whole local days: a period of 7 days is today
+  and the 6 days before it. A session that also ran earlier shows its whole
+  total in a separate column. "Usual" is a straight line through the sessions
+  of the period on logarithmic axes; "well above" is 1.5 times that. All
+  charts and the table add up the same 15-minute slots.
 - The dashboard is served by the binary on loopback for the operator's own
   browser. It reads the index and journals on request and persists nothing
   new. Display names and prompt previews travel only to that page and to
@@ -391,6 +396,7 @@ or the SQLite index. It serves the operator's own agent on the same machine.
 - src/titles.rs reads client titles and derives display previews in memory.
 - src/messages.rs estimates per-message context for the dashboard in memory.
 - src/overview.rs derives the period overview figures from the index.
+- src/home.rs adds up the requests of a period in 15-minute slots.
 - src/story.rs derives one session as iterations, calls and context by
   destination, in memory.
 - src/web.rs serves the loopback dashboard and its JSON API; its pages and

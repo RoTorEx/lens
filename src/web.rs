@@ -236,6 +236,7 @@ impl App {
                 let id = query.get("id").map(String::as_str).unwrap_or_default();
                 app.session(id)
             }),
+            "/api/home" => self.api(|app| app.home_data(&query)),
             "/api/story" => self.api(|app| {
                 let id = query.get("id").map(String::as_str).unwrap_or_default();
                 app.story(id)
@@ -448,6 +449,62 @@ impl App {
         value["recordingStatus"] = json!(recording);
         value["now"] = json!(Utc::now().timestamp_millis());
         Ok(value)
+    }
+
+    /// Every session active in the period, in slots. Index data only.
+    fn home_data(&mut self, query: &HashMap<String, String>) -> Result<Value> {
+        let discovery = Discovery::read(
+            &self.sources.home,
+            &self.sources.claude,
+            &self.sources.codex,
+        );
+        let refresh = self.index.refresh(&discovery)?;
+        let now = Utc::now().timestamp_millis();
+        let period = query.get("period").map_or("7d", String::as_str);
+        let since = crate::home::period_start(period, now);
+        let timelines = self.index.period_timelines(since, None)?;
+        let listed: Vec<Session> = timelines.iter().map(|(s, _, _)| s.clone()).collect();
+        let titles = crate::titles::read(&self.sources.codex, &listed);
+        let mut sessions = Vec::with_capacity(timelines.len());
+        for (session, requests, compactions) in &timelines {
+            let times = crate::home::times(requests, session.started);
+            let cuts = crate::story::cuts(requests, compactions);
+            let slots = crate::home::slots(requests, &times, &cuts, since);
+            if slots.is_empty() {
+                continue;
+            }
+            sessions.push(json!({
+                "id": session.key,
+                "name": titles.get(&session.key).cloned().unwrap_or_else(|| session.project().to_owned()),
+                "project": self.project(session.cwd.as_deref()),
+                "client": session.client.id(),
+                "review": session.client == Client::Codex
+                    && session.model.as_deref() == Some("codex-auto-review"),
+                "first": times.first(),
+                "last": times.last(),
+                "total": requests.iter().map(|r| r.usage.input).sum::<i64>(),
+                "requests": requests.len(),
+                "peak": session.peak,
+                "firstCut": cuts.first(),
+                "curve": crate::home::ordinals()
+                    .map_while(|n| requests.get(n - 1))
+                    .map(|r| r.usage.input)
+                    .collect::<Vec<_>>(),
+                "slots": slots,
+            }));
+        }
+        Ok(json!({
+            "now": now,
+            "period": period,
+            "since": since,
+            "slotMs": crate::home::SLOT_MS,
+            "slotFields": crate::home::SLOT_FIELDS,
+            "ordinals": crate::home::ordinals().collect::<Vec<_>>(),
+            "sessions": sessions,
+            "empty": self.index.overview(since, None, true)?.empty,
+            "unreadable": refresh.unreadable,
+            "roots": discovery.roots_found,
+        }))
     }
 
     /// One session as iterations, calls and the context of every request.

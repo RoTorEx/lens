@@ -183,6 +183,17 @@ const story = (id) => {
     calls: s.calls.map((c) => ({ key: key(s, c), at: ms(s, c.at), took: Math.round(c.took * 1000), failed: c.failed, exit: c.exit, to: c.dest, target: c.target, request: c.req, sent: c.args, returned: c.size, in: codex(s) || !c.reads ? null : c.in, reads: codex(s) ? 0 : c.reads })),
   };
 };
-const home = () => ({ now, sessions: SESSIONS.map((s) => ({ id: sid(s), name: s.title, project: s.project, client: codex(s) ? "codex" : "claude", last: ms(s, s.reqs.at(-1).at), requests: s.reqs.length, compactions: s.cuts, sumInput: s.reqs.reduce((a, q) => a + q.ctx, 0) })) });
-window.LensFixture = Object.assign(window.LensFixture || {}, { story: async (id) => story(id), home: async () => home() });
+const SLOT = 15 * 60000;
+const ORDINALS = [...Array.from({ length: 10 }, (_, i) => 1 + 2 * i), ...Array.from({ length: 71 }, (_, i) => 21 + 4 * i)];
+const FIELDS = ["at", "burn", "cached", "known", "requests", "cuts", "active"];
+const home = (period = "7d") => {
+  const since = period === "all" ? null : new Date(2026, 11, { today: 23, "7d": 17, "30d": -6 }[period]).getTime();
+  const sessions = SESSIONS.map((s) => {
+    const slots = new Map(); let before = null;
+    s.reqs.forEach((q) => { const at = ms(s, q.at), k = Math.floor(at / SLOT) * SLOT; if (since !== null && at < since) return; const r = slots.get(k) || slots.set(k, FIELDS.map((f) => f === "at" ? k : 0)).get(k); [q.ctx, q.ctx - q.fresh, q.ctx, 1, q.cut ? 1 : 0, before !== null && at - before <= PAUSE_MS ? at - before : 0].forEach((v, i) => { r[i + 1] += v; }); before = at; });
+    return { id: sid(s), name: s.title, project: s.project, client: codex(s) ? "codex" : "claude", review: false, first: ms(s, s.reqs[0].at), last: ms(s, s.reqs.at(-1).at), total: s.reqs.reduce((a, q) => a + q.ctx, 0), requests: s.reqs.length, peak: s.peak, firstCut: s.reqs.find((q) => q.cut)?.i ?? null, curve: ORDINALS.filter((n) => n <= s.reqs.length).map((n) => s.reqs[n - 1].ctx), slots: [...slots.values()].sort((a, b) => a[0] - b[0]) };
+  }).filter((s) => s.slots.length);
+  return { now, period, since, slotMs: SLOT, slotFields: FIELDS, ordinals: ORDINALS, sessions, empty: 0, unreadable: 0, roots: 2 };
+};
+window.LensFixture = Object.assign(window.LensFixture || {}, { story: async (id) => story(id), home: async ({ period } = {}) => home(period) });
 })();

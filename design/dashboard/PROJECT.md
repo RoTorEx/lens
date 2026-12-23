@@ -34,6 +34,11 @@ pages in one browser tab replace reading context growth in the terminal:
 and the session view, `home.js` the table, the charts and the router,
 `dash.css` the styles. The earlier pages keep their URLs.
 
+- **Home**: five charts, then the table, on one scrolling page. A switch in
+  the fixed bar jumps between the charts and the table. Data: `/api/home`,
+  15-minute slots that the page adds up, so every total has one source. A
+  chart ignores its own filter; every filter is a chip that removes itself.
+  A chart appears only when its data exists.
 - **Iteration**: one prompt and every request until the next. A finished
   background task also starts one. Prompts that no request answered join the
   next answered one.

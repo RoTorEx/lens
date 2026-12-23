@@ -2788,6 +2788,44 @@ fn story_splits_a_session_into_iterations_with_pauses_and_compactions() {
 }
 
 #[test]
+fn home_totals_agree_with_the_session_list_and_the_story() {
+    let fixture = Fixture::new();
+    fixture.journal(".claude/projects/demo/orchard.jsonl", &orchard_journal());
+    let (_server, port, address) = watch(&fixture);
+    let home = dashboard_json(port, &address, "/api/home?period=all");
+    let session = &home["sessions"][0];
+    let fields = home["slotFields"].as_array().unwrap();
+    let sum = |name: &str| -> i64 {
+        let column = fields.iter().position(|f| f == name).unwrap();
+        session["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|slot| slot[column].as_i64().unwrap())
+            .sum()
+    };
+    let story = dashboard_json(port, &address, "/api/story?id=claude%3Aorchard");
+    let burned: i64 = story["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r[1].as_i64().unwrap())
+        .sum();
+    assert_eq!(burned, 4_400);
+    assert_eq!(session["total"], burned);
+    assert_eq!(sum("burn"), burned);
+    assert_eq!(sum("requests"), 5);
+    assert_eq!(sum("cuts"), 1);
+    // Three and three minutes of work; both long pauses are left out.
+    assert_eq!(sum("active"), 6 * 60_000);
+    assert_eq!(session["curve"], json!([1_000, 1_400, 500]));
+    assert_eq!(session["firstCut"], 3);
+    // The invented session is older than a week.
+    let week = dashboard_json(port, &address, "/api/home?period=7d");
+    assert_eq!(week["sessions"], json!([]));
+}
+
+#[test]
 fn story_shows_codex_commands_with_their_own_time_and_exit_code() {
     let fixture = Fixture::new();
     let id = "12345678-9012-3456-7890-123456789012";

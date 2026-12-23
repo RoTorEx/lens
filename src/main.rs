@@ -1,5 +1,6 @@
 mod detail;
 mod evidence;
+mod home;
 mod index;
 mod journal;
 mod mcp;
