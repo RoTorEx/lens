@@ -89,6 +89,12 @@ from the size of incoming tool results.
   to the session's own log; a request copied from another log counts once.
   Overview, Sessions, the terminal viewer and `lens mcp` count the main agent
   only, and those pages are labelled. "Worked" time is the main agent's.
+- "What did the tokens go on?" splits the burned total, not the size of
+  results: a result counts again in every request that read it. What a
+  subagent burned goes to Subagents, whatever it read itself. A log that could
+  not be read to the end counts as not explained. With one destination chosen,
+  every number of tokens on the page means only that destination and carries
+  `~`; the usual line is hidden because it is not known for a part.
 - Home counts requests inside whole local days: a period of 7 days is today
   and the 6 days before it. A session that also ran earlier shows its whole
   total in a separate column. "Usual" is a straight line through the sessions

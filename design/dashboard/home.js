@@ -35,8 +35,13 @@
     cache.set(id, f);
     return f;
   };
-  const val = (s, key) => figures(s, key).burn;
-  const rows = (key) => HOME.data.sessions.filter((s) => figures(s, key).requests > 0 && [...FL].every(([k, f]) => k === key || k === 'day' || f.test(s)));
+  // Choosing a destination changes what is counted: every number of tokens on
+  // the page then means only what went there.
+  const cause = () => FL.get('cause')?.val;
+  const about = () => (cause() ? D.est(cause()) : '');
+  const amount = (r) => (cause() ? r[`b_${cause()}`] || 0 : r.burn);
+  const val = (s, key) => amount(figures(s, key));
+  const rows = (key) => HOME.data.sessions.filter((s) => figures(s, key).requests > 0 && [...FL].every(([k, f]) => k === key || k === 'day' || k === 'cause' || f.test(s)));
   const total = (L, key) => sum(L, (s) => val(s, key));
   const setF = (key, val0, label, test, extra = {}) => {
     if (val0 === null || FL.get(key)?.val === val0) FL.delete(key); else FL.set(key, { val: val0, label, test, ...extra });
@@ -71,6 +76,7 @@
     agent: (a) => setF('agent', a, client(a), (s) => s.client === a),
     review: () => setF('review', 'hidden', 'Without automatic reviews', (s) => !s.review),
     q: (v) => setF('q', v || null, `“${esc(v || '')}”`, (s) => `${s.name} ${s.project}`.toLowerCase().includes(v.toLowerCase())),
+    cause: (k) => setF('cause', k, `Only ${D.CAUSE[k].toLowerCase()}`, () => true),
     size: (i) => setF('size', i, `${binName(i)} burned`, (s) => val(s) >= BINS[i] && val(s) < BINS[i + 1]),
     failed: () => setF('failed', 'yes', 'With failed calls', (s) => figures(s).failed > 0),
     long: (n) => setF('long', n, `${n} requests or more`, (s) => s.requests >= n),
@@ -102,18 +108,24 @@
     ['calls', 'Calls', (s) => figures(s).calls, (s) => counted(s, 'calls'), (L) => summed(L, 'calls')],
     ['failed', 'Failed', (s) => figures(s).failed, failedCell, (L) => summed(L, 'failed')],
     ['cuts', 'Compacted', (s) => figures(s).cuts, (s) => (figures(s).cuts ? int(figures(s).cuts) : dot), (L) => int(sum(L, (s) => figures(s).cuts))],
-    ['burn', 'Burned', (s) => val(s), (s, L) => `<b>${fmt(val(s))}</b>${bar(val(s), L.max, 'start', 3)}`, (L) => fmt(total(L))],
-    ['whole', 'Whole session', (s) => s.total, (s) => (s.total === val(s) ? dot : fmt(s.total)), () => ''],
+    ['burn', 'Burned', (s) => val(s), (s, L) => `<b>${about()}${fmt(val(s))}</b>${bar(val(s), L.max, cause() || 'start', 3)}`, (L) => about() + fmt(total(L))],
+    ['whole', 'Whole session', (s) => s.total, (s) => (s.total === figures(s).burn ? dot : fmt(s.total)), () => ''],
   ];
+  const mix = (s) => {
+    const f = figures(s);
+    const parts = D.ORDER.filter((k) => f[`b_${k}`] > 0);
+    return `<span class="dx-mix" data-tip="${esc(parts.map((k) => `${D.SHORT[k]} ${D.pct(f[`b_${k}`], f.burn)}`).join('\n'))}">${parts.map((k) => `<i style="width:${(f[`b_${k}`] / f.burn) * 100}%;${D.bg(k)}"></i>`).join('')}</span>`;
+  };
   const EXTRA = [
     ['fresh', 'New', (s) => figures(s).known - figures(s).cached, (s) => (figures(s).known ? fmt(figures(s).known - figures(s).cached) : none('This log does not say what came from cache')), (L) => fmt(sum(L, (s) => figures(s).known - figures(s).cached))],
     ['subs', 'Subagents', (s) => figures(s).subs, (s) => (figures(s).subs ? `${int(figures(s).subs)}, ${fmt(figures(s).sub)}` : dot), (L) => { const n = sum(L, (s) => figures(s).subs); return n ? `${int(n)}, ${fmt(sum(L, (s) => figures(s).sub))}` : dot; }],
     ['peak', 'Peak', (s) => s.peak, (s) => fmt(s.peak), () => ''],
+    ['mix', 'What burned it', (s) => figures(s).b_start / Math.max(1, figures(s).burn), (s) => (wait() || !s.facts ? counted(s, 'its') : mix(s)), () => '', 1],
     ...DEST.map((k) => [`n_${k}`, D.SHORT[k], (s) => figures(s)[`n_${k}`], (s) => heat(s, k), (L) => summed(L, `n_${k}`)]),
   ];
   // The last column appears only when a session has requests outside the
   // counted days, so that its own page shows a larger number.
-  const columns = (L) => [...COLS, ...(HOME.more ? EXTRA : [])].filter((c) => c[0] !== 'whole' || L.some((s) => s.total !== val(s)));
+  const columns = (L) => [...COLS, ...(HOME.more ? EXTRA : [])].filter((c) => c[0] !== 'whole' || L.some((s) => s.total !== figures(s).burn));
   const table = () => {
     const L = rows();
     const [key, dir] = HOME.sort;
@@ -139,6 +151,7 @@
   const work = { word: 'call', of: (s) => figures(s).calls };
   const ABOVE = LX(1.5);
   const usual = () => {
+    if (cause()) return null;
     const P = HOME.data.sessions.filter((s) => work.of(s) >= 5 && val(s) > 0).map((s) => [LX(work.of(s)), LX(val(s))]);
     if (P.length < 8) return null;
     const mx = sum(P, (p) => p[0]) / P.length;
@@ -175,7 +188,7 @@
       const x = X(work.of(s)).toFixed(1);
       const y = Y(val(s)).toFixed(1);
       const above = over(s, fit) >= ABOVE;
-      const c = `class="dx-mk${above ? ' dx-above' : ''}${pass.has(s) ? '' : ' dx-faint'}" data-s="${esc(s.id)}" data-go="${D.base(s)}" role="button" tabindex="${many ? -1 : 0}" aria-label="Open ${esc(s.name)}" data-tip="${esc(s.name)}\n${client(s.client)}, ${esc(s.project)}\n${fmt(val(s))} burned, ${plural(work.of(s), work.word)}${above ? `\n${(10 ** over(s, fit)).toFixed(1)} times the usual` : ''}\nClick to open"`;
+      const c = `class="dx-mk${above ? ' dx-above' : ''}${pass.has(s) ? '' : ' dx-faint'}" data-s="${esc(s.id)}" data-go="${D.base(s)}" role="button" tabindex="${many ? -1 : 0}" aria-label="Open ${esc(s.name)}" data-tip="${esc(s.name)}\n${client(s.client)}, ${esc(s.project)}\n${about()}${fmt(val(s))} burned, ${plural(work.of(s), work.word)}${above ? `\n${(10 ** over(s, fit)).toFixed(1)} times the usual` : ''}\nClick to open"`;
       const k = r * 1.25;
       return s.client === 'codex' ? `<path ${c} d="M${x},${y - k}l${k},${k}l${-k},${k}l${-k},${-k}Z"/>` : s.client === 'claude' ? `<circle ${c} cx="${x}" cy="${y}" r="${r}"/>` : `<rect ${c} x="${x - r}" y="${y - r}" width="${2 * r}" height="${2 * r}"/>`;
     };
@@ -226,7 +239,7 @@
   // 2. Running total over the period, or day against day.
   const steps1 = (L, from, to) => {
     const at = new Map();
-    L.forEach((s) => s.slots.forEach((r) => { if (r.at >= from && r.at < to) at.set(r.at, (at.get(r.at) || 0) + r.burn); }));
+    L.forEach((s) => s.slots.forEach((r) => { if (r.at >= from && r.at < to) at.set(r.at, (at.get(r.at) || 0) + amount(r)); }));
     let v = 0;
     // A slot counts at its end, and never later than now.
     return [...at].sort((a, b) => a[0] - b[0]).map(([x, y]) => [Math.min(x + HOME.data.slotMs, HOME.data.now), (v += y)]);
@@ -269,7 +282,7 @@
       }).join('');
       return svg(W, H, `${yAxis(nice(mx), Y, l, w)}${FL.size ? `<path class="dx-ln0" d="${path(all)}"/>` : ''}<path class="dx-ar" d="${path(C, 1)}"/><path class="dx-ln" d="${path(C)}"/>
         ${Bk.map((k, i) => `${i && i % every === 0 ? `<line class="dx-grid" x1="${X(k.from)}" x2="${X(k.from)}" y1="${t}" y2="${H}"/>` : ''}${i % every === 0 && X(k.from) + 30 < l + w ? text(X(k.from) + 4, H - 6, k.short) : ''}`).join('')}${big}
-        ${Bk.map((k) => { const T = C.filter((p) => p[0] <= k.to).at(-1)?.[1] || 0; return hit(`cd${k.from}`, () => F.day(k), X(k.from) + 0.5, 0, X(k.to) - X(k.from) - 1, H, `${k.long}\n${fmt(T)} in total by its end, ${fmt(sum(L, (s) => sum(s.slots.filter((r) => r.at >= k.from && r.at < k.to), (r) => r.burn)))} in it`, on('day', k.from)); }).join('')}`, 'Running total of tokens over the period');
+        ${Bk.map((k) => { const T = C.filter((p) => p[0] <= k.to).at(-1)?.[1] || 0; return hit(`cd${k.from}`, () => F.day(k), X(k.from) + 0.5, 0, X(k.to) - X(k.from) - 1, H, `${k.long}\n${fmt(T)} in total by its end, ${fmt(sum(L, (s) => sum(s.slots.filter((r) => r.at >= k.from && r.at < k.to), (r) => amount(r))))} in it`, on('day', k.from)); }).join('')}`, 'Running total of tokens over the period');
     }
     const L = rows('day');
     const D1 = raceDays().map((k) => ({ ...k, P: steps1(L, k.from, k.to).map(([x, y]) => [x - k.from, y]) })).filter((k) => k.P.length);
@@ -299,7 +312,7 @@
     const h = H - t - b;
     const step = w / Bk.length;
     const fine = Bk.length <= 7 ? 12 : 1;
-    const bins = (L, key) => { const o = Bk.map(() => Array(fine).fill(0)); L.forEach((s) => s.slots.forEach((r) => { if (!inside(r.at, key)) return; const i = Bk.findIndex((k) => r.at < k.to); if (i >= 0) o[i][Math.min(fine - 1, Math.floor(((r.at - Bk[i].from) / (Bk[i].to - Bk[i].from)) * fine))] += r.burn; })); return o; };
+    const bins = (L, key) => { const o = Bk.map(() => Array(fine).fill(0)); L.forEach((s) => s.slots.forEach((r) => { if (!inside(r.at, key)) return; const i = Bk.findIndex((k) => r.at < k.to); if (i >= 0) o[i][Math.min(fine - 1, Math.floor(((r.at - Bk[i].from) / (Bk[i].to - Bk[i].from)) * fine))] += amount(r); })); return o; };
     const all = bins(rows('day'), 'day');
     const now = bins(rows());
     const mx = Math.max(1, ...all.flat()) * 1.04;
@@ -312,7 +325,7 @@
       const T = sum(all[i]);
       const cols = (o, c) => o[i].map((v, j) => (v ? `<rect class="${c}" x="${(x + pad + j * bw).toFixed(1)}" y="${Y(v).toFixed(1)}" width="${Math.max(1, bw - (step < 66 ? 0.6 : 2)).toFixed(1)}" height="${Math.max(1, t + h - Y(v)).toFixed(1)}" rx="1"/>` : '')).join('');
       const strong = on('day', k.from) ? 'class="dx-name"' : '';
-      const head = i % label || (fine === 1 && x + 38 > W) ? '' : `${text(x + pad, 13, step < 58 && fine > 1 ? new Date(k.from).toLocaleDateString('en-GB', { weekday: 'short' }) : k.short, strong)}${fine > 1 ? text(x + pad, 28, T ? (step < 66 ? round(T) : fmt(T)) : '–', T ? 'class="dx-name"' : '') : ''}`;
+      const head = i % label || (fine === 1 && x + 38 > W) ? '' : `${text(x + pad, 13, step < 58 && fine > 1 ? new Date(k.from).toLocaleDateString('en-GB', { weekday: 'short' }) : k.short, strong)}${fine > 1 ? text(x + pad, 28, T ? (step < 66 ? round(T >= 1e6 ? Math.round(T / 1e6) * 1e6 : T) : fmt(T)) : '–', T ? 'class="dx-name"' : '') : ''}`;
       return `${cols(all, 'dx-b0')}${cols(now, 'dx-b1')}${fine > 1 && i ? `<line class="dx-grid" x1="${x}" x2="${x}" y1="6" y2="${H}"/>` : ''}${head}${hit(`day${k.from}`, () => F.day(k), x + 0.5, 0, step - 1, H, `${k.long}\n${fmt(T)} burned, ${plural(rows('day').filter((s) => s.slots.some((r) => r.at >= k.from && r.at < k.to)).length, 'session')}`, on('day', k.from))}`;
     }).join('')}<line class="dx-axis" x1="${l}" x2="${l + w}" y1="${t + h}" y2="${t + h}"/>${fine > 1 ? text(l, H - 5, 'Each day from midnight to midnight') : ''}`, 'Tokens burned by time');
   };
@@ -364,6 +377,31 @@
       }).join('')}${C.some((c) => c.cuts.some((n) => n <= N)) ? `${text(W - 88, 12, 'first')}${text(W - 88, 27, 'compaction')}` : ''}
       ${T.map((n, i) => { const wide = X(T[0]) - l; return hit(`long${n}`, () => F.long(n), X(n) - wide / 2, t, wide - 1, h + 20, `At request ${n}\n${C.map(({ a, P }) => { const p = P.filter((q) => q[0] <= n).at(-1); return P.at(-1)[0] >= n ? `${client(a)}: half of the sessions between ${fmt(p[2])} and ${fmt(p[3])}` : `${client(a)}: fewer than ${FEW} sessions this long`; }).join('\n')}\nKeep sessions with ${n} requests or more`, on('long', n)); }).join('')}`, 'Context by request number');
   };
+  // 6. What did the tokens go on? A result counts again every time the model
+  // reads it, so this follows the burned total and not the size of results.
+  const went = () => {
+    const L = rows('cause');
+    const T = sum(L, (s) => figures(s).burn);
+    const by = Object.fromEntries(D.ORDER.map((k) => [k, sum(L, (s) => figures(s)[`b_${k}`])]));
+    // A log that could not be read to the end explains nothing.
+    by.gap += T - sum(Object.values(by));
+    return { T, R: Object.entries(by).filter(([, v]) => v > 0).sort((a, b) => (a[0] === 'gap') - (b[0] === 'gap') || b[1] - a[1]) };
+  };
+  const what = (W, H) => {
+    if (wait()) return `<div class="dx-msg dx-read" style="height:${H}px"><strong>Reading the logs</strong><p>This chart needs whole logs.</p></div>`;
+    const { T, R } = went();
+    if (!R.length) return empty(W, H);
+    const l = 138;
+    const w = W - l - 96;
+    const st = Math.min(26, H / R.length);
+    const mx = R.reduce((a, x) => Math.max(a, x[1]), 1);
+    return svg(W, H, R.map(([k, v], i) => {
+      const y = i * st;
+      const h = Math.min(16, st - 6);
+      const bw = Math.max(1.5, (v / mx) * w);
+      return `<rect x="${l}" y="${y + (st - h) / 2}" width="${bw}" height="${h}" rx="3" fill="${D.COLOR[k]}"${cause() && cause() !== k ? ' opacity="0.3"' : ''}/>${text(0, y + st / 2 + 4, k === 'gap' ? D.SHORT.gap : D.CAUSE[k], on('cause', k) ? 'class="dx-name"' : '')}${text(l + bw + 8, y + st / 2 + 4, `<tspan class="dx-tb">${D.est(k)}${fmt(v)}</tspan> ${D.pct(v, T)}`)}${hit(`cause${k}`, () => F.cause(k), 0, y + 1, W, st - 2, `${D.CAUSE[k]}\n${D.est(k)}${fmt(v)}, ${D.pct(v, T)} of the tokens`, on('cause', k))}`;
+    }).join(''), 'Tokens by destination');
+  };
   const empty = (W, H, words = 'Nothing here with these filters') => svg(W, H, text(W / 2, H / 2, words, 'text-anchor="middle"'), words);
   // Work that needs the drawn marks, run after the page is in place.
   const after = [];
@@ -371,29 +409,33 @@
   // ---------------------------------------------------------------- answers
   const KEY = () => { const has = new Set(HOME.data.sessions.map((s) => s.client)); return `<span class="dx-key">${has.has('claude') ? '<svg width="11" height="11"><circle cx="5.5" cy="5.5" r="4.5"/></svg> Claude Code ' : ''}${has.has('codex') ? '<svg width="13" height="13"><path d="M6.5,0L13,6.5L6.5,13L0,6.5Z"/></svg> Codex ' : ''}${[...has].some((c) => c !== 'claude' && c !== 'codex') ? '<svg width="11" height="11"><rect x="1" y="1" width="9" height="9"/></svg> other agents' : ''}</span>`; };
   const without = () => { const n = rows().filter((s) => !work.of(s)).length; return n ? ` ${plural(n, 'session')} without calls ${n === 1 ? 'is' : 'are'} only in the table.` : ''; };
-  const nowDays = () => raceDays().map((k) => sum(rows('day'), (s) => sum(s.slots.filter((r) => r.at >= k.from && r.at < Math.min(k.to, k.from + HOME.data.now - midnight(HOME.data.now))), (r) => r.burn)));
+  const nowDays = () => raceDays().map((k) => sum(rows('day'), (s) => sum(s.slots.filter((r) => r.at >= k.from && r.at < Math.min(k.to, k.from + HOME.data.now - midnight(HOME.data.now))), (r) => amount(r))));
   const CH = {
     scatter: {
       q: () => 'Which sessions burn more than usual?', f: scatter,
-      a: () => { if (wait()) return 'Not known yet'; const fit = usual(); if (!fit) return 'Too few sessions to say what is usual'; const n = rows().filter((s) => over(s, fit) >= ABOVE).length; return n ? `${plural(n, 'session')} well above the line` : 'None of them stands out'; },
-      n: () => `Each mark is a session. The dashed line is usual for that many ${work.word}s, dark marks burned at least 1.5 times as much. Click to open, drag a box to filter. ${KEY()}${wait() ? '' : without()}`,
+      a: () => { if (wait()) return 'Not known yet'; if (cause()) return 'Usual is not known for one destination'; const fit = usual(); if (!fit) return 'Too few sessions to say what is usual'; const n = rows().filter((s) => over(s, fit) >= ABOVE).length; return n ? `${plural(n, 'session')} well above the line` : 'None of them stands out'; },
+      n: () => `Each mark is a session. ${cause() ? 'Height is only what went to the chosen destination.' : `The dashed line is usual for that many ${work.word}s, dark marks burned at least 1.5 times as much.`} Click to open, drag a box to filter. ${KEY()}${wait() ? '' : without()}`,
     },
     cum: {
       q: () => (HOME.race && canRace() ? 'Is today ahead of other days?' : 'How did it add up?'), f: cumul, tools: () => (canRace() ? `<span class="dx-seg">${[[false, 'Whole period'], [true, 'Day by day']].map(([k, n]) => `<button class="dx-opt" type="button" aria-pressed="${HOME.race === k}" ${act(`race${k}`, () => { HOME.race = k; drawHome(); })}>${n}</button>`).join('')}</span>` : ''),
       a: () => {
-        if (HOME.race && canRace()) { const [t0, ...rest] = nowDays(); return `${fmt(t0)} by ${clock(HOME.data.now)}, more than on ${rest.filter((v) => v < t0).length} of the ${rest.length} days before`; }
+        if (HOME.race && canRace()) { const [t0, ...rest] = nowDays(); return `${about()}${fmt(t0)} by ${clock(HOME.data.now)}, more than on ${rest.filter((v) => v < t0).length} of the ${rest.length} days before`; }
         const L = [...rows()].sort((a, b) => val(b) - val(a));
-        return L.length > 2 ? `${fmt(total(L))}, ${D.pct(total(L.slice(0, 2)), total(L))} of it from two sessions` : fmt(total(L));
+        return L.length > 2 ? `${about()}${fmt(total(L))}, ${D.pct(total(L.slice(0, 2)), total(L))} of it from two sessions` : about() + fmt(total(L));
       },
       n: () => (HOME.race && canRace() ? `Every line is a day, counted from midnight. Today stops at ${clock(HOME.data.now)}.` : 'The line grows with every request. Click a day to count only that day.'),
     },
+    what: {
+      q: () => 'What did the tokens go on?', f: what,
+      a: () => { if (wait()) return 'Not known yet'; const { T, R } = went(); const k = R.find(([c]) => c !== 'gap'); return k ? `${D.CAUSE[k[0]]}, ${D.est(k[0])}${D.pct(k[1], T)}` : 'Nothing here'; },
+    },
     when: {
       q: () => 'When were the tokens burned?', f: when,
-      a: () => { const L = rows('day'); if (!L.length) return 'Nothing here'; const best = buckets().map((k) => [k, sum(L, (s) => sum(s.slots.filter((r) => r.at >= k.from && r.at < k.to), (r) => r.burn))]).reduce((a, b) => (b[1] > a[1] ? b : a)); return `Most: ${best[0].long}, ${fmt(best[1])}`; },
+      a: () => { const L = rows('day'); if (!L.length) return 'Nothing here'; const best = buckets().map((k) => [k, sum(L, (s) => sum(s.slots.filter((r) => r.at >= k.from && r.at < k.to), (r) => amount(r)))]).reduce((a, b) => (b[1] > a[1] ? b : a)); return `Most: ${best[0].long}, ${about()}${fmt(best[1])}`; },
     },
     dist: {
       q: () => 'How much does a session burn?', f: dist,
-      a: () => { const L = rows().filter((s) => val(s) > 0); return L.length ? `Half burn less than ${fmt(quantile(L.map((s) => val(s))))}` : 'Nothing here'; },
+      a: () => { const L = rows().filter((s) => val(s) > 0); return L.length ? `Half burn less than ${about()}${fmt(quantile(L.map((s) => val(s))))}` : 'Nothing here'; },
     },
     fills: {
       q: () => 'How fast does the context fill up?', f: fills,
@@ -437,14 +479,14 @@
     const caret = focus?.id === 'dx-q' ? focus.selectionStart : null;
     const top = $('#dx-scroll')?.scrollTop || 0;
     after.length = 0;
-    const share = !T || !known ? '' : `<small>${D.pct(cached, known)} of it read again from cache${known < T ? ', where the log says' : ''}</small>`;
+    const share = cause() ? `<small>only ${D.CAUSE[cause()].toLowerCase()}</small>` : !T || !known ? '' : `<small>${D.pct(cached, known)} of it read again from cache${known < T ? ', where the log says' : ''}</small>`;
     el.innerHTML = `<div class="dx-tools">${D.crumbs(null, null, null, d.sessions.length)}
       <span class="dx-seg" aria-label="Period">${PERIODS.map(([k, n]) => `<button class="dx-opt" type="button" aria-pressed="${HOME.period === k}" ${act(`p:${k}`, () => setPeriod(k))}>${n}</button>`).join('')}</span>
       <div class="dx-fw"><button class="lx-btn" type="button" id="dx-fbtn" aria-expanded="${HOME.pop}" ${act('pop', () => { HOME.pop = !HOME.pop; drawHome(); if (HOME.pop) $('#dx-q').focus(); })}>Filter</button>${HOME.pop ? filterBox() : ''}</div>
       ${[...FL].map(([k, f]) => `<button class="dx-chip" type="button" ${act(`x:${k}`, () => { FL.delete(k); drawHome(); })} aria-label="Remove filter ${f.label}">${f.label} <span aria-hidden="true">×</span></button>`).join('')}
-      <span class="dx-sp"></span>${jump(L.length)}<p class="dx-tot"><b class="dx-big">${fmt(T)}</b> burned ${FL.size ? `in ${plural(L.length, 'session')}` : words}${share}</p></div>
-      <div class="dx-col dx-grow" id="dx-scroll"><div class="dx-r1">${card('scatter')}${card('cum')}</div><div class="dx-r2">${['when', 'dist', 'fills'].map(card).join('')}</div><div class="dx-tw" id="dx-table">${table()}</div></div>
-      <p class="dx-foot">Burned: everything the model read ${esc(words)}, repeats from cache and the work of subagents included. Click a session to open it.${d.unreadable ? ` ${plural(d.unreadable, 'log')} could not be read.` : ''}${d.unreadSubagents ? ` ${plural(d.unreadSubagents, 'subagent log')} could not be read, so totals miss them.` : ''}${d.empty ? ` ${plural(d.empty, 'log')} without usage counters left out.` : ''}</p>`;
+      <span class="dx-sp"></span>${jump(L.length)}<p class="dx-tot"><b class="dx-big">${about()}${fmt(T)}</b> burned ${FL.size ? `in ${plural(L.length, 'session')}` : words}${share}</p></div>
+      <div class="dx-col dx-grow" id="dx-scroll"><div class="dx-r1">${card('scatter')}${card('cum')}</div><div class="dx-r2">${['what', 'when', 'dist', 'fills'].map(card).join('')}</div><div class="dx-tw" id="dx-table">${table()}</div></div>
+      <p class="dx-foot">Burned: everything the model read ${esc(words)}, repeats from cache and the work of subagents included. ~ is an estimate. Click a session to open it.${d.unreadable ? ` ${plural(d.unreadable, 'log')} could not be read.` : ''}${d.unreadSubagents ? ` ${plural(d.unreadSubagents, 'subagent log')} could not be read, so totals miss them.` : ''}${d.empty ? ` ${plural(d.empty, 'log')} without usage counters left out.` : ''}</p>`;
     $$('[data-v]', el).forEach((e) => { e.innerHTML = CH[e.dataset.v].f(e.clientWidth, e.clientHeight); });
     after.forEach((f) => f());
     $('#dx-scroll').scrollTop = top;
@@ -457,6 +499,7 @@
     HOME.rows = 200;
     FL.delete('day');
     FL.delete('box');
+    FL.delete('cause');
     try { sessionStorage.setItem('lens.period', k); } catch { /* storage unavailable */ }
     $('#dx-status').textContent = 'Reading the logs…';
     await loadHome();
@@ -607,7 +650,9 @@
       const d = await api.home({ period });
       if (mine !== turn) return;
       HOME.done = null;
-      show(d);
+      // One destination is known only after whole logs are read; the page keeps
+      // the last complete read until then.
+      if (d.pending && cause() && HOME.data) $('#dx-status').textContent = 'Reading the logs…'; else show(d);
       if (!d.pending) return;
       for (let left = Infinity; left; ) {
         const f = await api.facts({ period });

@@ -82,7 +82,7 @@ const subagent = (s, c, depth) => {
   const n = depth > 1 ? 5 : 8 + Math.floor(rs() * 11), a = { kind: c.target, task: c.task, parent: c, depth, p: c.p, at: c.at, reqs: [], calls: [], fresh: 0, out: 0 }; c.sub = a; s.subs.push(a);
   let ctx = 19000 + Math.round(rs() * 6000), prev = 0; const slot = (c.took / 60) * 0.97 / n;
   for (let j = 0; j < n; j++) {
-    const at = c.at + j * slot, out = Math.round(150 + rs() ** 3 * 1500), q = { i: j, at, ctx, out, calls: [] }; a.fresh += ctx - prev; a.out += out; prev = ctx;
+    const at = c.at + j * slot, out = Math.round(150 + rs() ** 3 * 1500), q = { i: j, at, ctx, out, fresh: ctx - prev, calls: [] }; a.fresh += ctx - prev; a.out += out; prev = ctx;
     const m = j === n - 1 ? 0 : rs() < 0.24 ? 2 + (rs() < 0.4 ? 1 : 0) : 1;
     for (let k = 0; k < m; k++) { const nest = depth === 1 && c.target === "Review" && s.day === 1 && c.p === 4 && j === 4 && !k, dest = nest ? "agents" : ["files", "shell", "files", "shell", "web"][Math.floor(rs() * (s.agent === "Codex" ? 2 : 4.3))], F = dest === "files" ? FILES[s.project] : TARGET[dest], target = nest ? "Explore" : F[Math.floor(rs() ** 1.8 * F.length)]; const x = { s: s.id, n: 0, own: a, dest, target, task: nest ? "Find who else writes this field" : undefined, req: c.req, sreq: j, p: c.p, at: at + slot * 0.2, took: slot * 60 * (nest ? 0.75 : 0.05 + rs() * 0.6), failed: !nest && rs() < 0.05, args: Math.round(40 + rs() ** 4 * 500), size: Math.round((SIZE[dest] || 1500) * (0.1 + rs() ** 3 * 2.2)), reads: n - 1 - j }; q.calls.push(x); a.calls.push(x); }
     ctx += out * 0.6 + q.calls.reduce((v, x) => v + x.size + x.args, 0) | 0; a.reqs.push(q);

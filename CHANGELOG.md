@@ -14,6 +14,9 @@
 - Count iterations, calls and failures for every session on that page. The
   first time Lens reads whole logs in the background, then it keeps the
   numbers in its index. No text from a log is stored.
+- Show what the tokens went on: shell output, files, instructions, messages
+  and so on, for every session at once. Click one to count only that on the
+  whole page. The split is an estimate.
 - List the calls of an iteration with their time, duration, failure and size,
   and open one to see its input and output. The text is read from the log when
   you open the call, is not stored, and values that look like keys are hidden.

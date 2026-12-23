@@ -39,7 +39,7 @@ takes only `--port` to choose the local port; everything else is in the browser.
 server answers only requests addressed to that loopback host and sends no
 cross-origin headers.
 
-- **Home** shows the sessions of a period in five charts and a table. Click a
+- **Home** shows the sessions of a period in six charts and a table. Click a
   chart to filter everything, or a session to open it. Open one to see its
   iterations on a timeline: each prompt with everything the agent did for it,
   the pauses between them, every compaction with its size before and after,

@@ -57,7 +57,8 @@ window.Dash = (() => {
     apps: 'var(--colors-series4)', web: 'var(--colors-series6)', agents: 'var(--colors-series7)', other: 'var(--colors-series5)',
     chat: 'var(--colors-structure2)', gap: 'url(#dx-hatch)',
   };
-  const est = (k) => (k === 'gap' ? '' : '~');
+  // What is not explained is a remainder of estimates, so it is one too.
+  const est = (k) => (k ? '~' : '');
   const bg = (k) => (k === 'gap'
     ? 'background:repeating-linear-gradient(135deg,var(--colors-structure1) 0 3px,var(--colors-hatch) 3px 4px)'
     : `background:${COLOR[k]}`);
