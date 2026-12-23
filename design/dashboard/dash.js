@@ -440,6 +440,9 @@ window.Dash = (() => {
   const held = (s, i) => s.calls.filter((c) => c.reads && c.returned && c.in <= i && c.in + c.reads > i);
   const placeOf = (s, c) => (c.own ? c.own.p : s.reqs[c.request].p);
   const callHref = (s, c) => `${base(s)}/c${c.n + 1}`;
+  // Whether a short text surely fits a box this wide. A cut number would read
+  // as another number, so it is left to the tooltip instead.
+  const fits = (t, w) => t.length * 7.6 + 14 <= w;
   const treemap = (s, i, W, H) => {
     const q = s.reqs[i];
     const inside = held(s, i);
@@ -452,7 +455,7 @@ window.Dash = (() => {
       const big = C.filter((c) => (c.returned / total) * g.w * (g.h - head) > 1100).slice(0, 14);
       const rest = C.slice(big.length);
       const box = `left:${g.x}px;top:${g.y}px;width:${g.w}px;height:${g.h}px`;
-      const label = `<b class="dx-cut1">${SHORT[g.k]} <span class="dx-num">${est(g.k)}${fmt(g.v)}</span></b>`;
+      const label = `<b class="dx-cut1">${SHORT[g.k]}${fits(`${SHORT[g.k]} ${est(g.k)}${fmt(g.v)}`, g.w) ? ` <span class="dx-num">${est(g.k)}${fmt(g.v)}</span>` : ''}</b>`;
       const tip = `${CAUSE[g.k]}\n${est(g.k)}${fmt(g.v)}, ${pct(g.v, q.ctx)} of the context${C.length ? `\n${plural(C.length, 'result')}` : ''}`;
       const soft = g.k === 'chat' || g.k === 'gap' ? ' dx-soft' : g.k === 'start' ? ' dx-deep' : '';
       if (!big.length) return `<div class="dx-mg${soft}" style="${box};${bg(g.k)}" data-tip="${esc(tip)}">${g.w > 58 && g.h > 18 ? label : ''}</div>`;
@@ -460,12 +463,12 @@ window.Dash = (() => {
       const cells = pack([...big.map((c) => ({ c, v: c.returned })), { rest: rest.length, v: other }], 0, head, g.w, g.h - head);
       return `<div class="dx-mg" style="${box};background:color-mix(in srgb,${COLOR[g.k]} 62%,var(--colors-surface))" data-tip="${esc(tip)}">${head ? label : ''}${cells.map((b) => {
         const at = `left:${b.x}px;top:${b.y}px;width:${b.w}px;height:${b.h}px`;
-        if (!b.c) return `<span class="dx-mr" style="${at}" data-tip="${b.rest ? `${plural(b.rest, 'smaller result')}, ` : 'Older results without a call here, '}~${fmt(b.v)}">${b.rest && b.w > 56 && b.h > 17 ? `${b.rest} more` : ''}</span>`;
+        if (!b.c) return `<span class="dx-mr" style="${at}" data-tip="${b.rest ? `${plural(b.rest, 'smaller result')}, ` : 'Older results without a call here, '}~${fmt(b.v)}">${b.rest && fits(`${b.rest} more`, b.w) && b.h > 17 ? `${b.rest} more` : ''}</span>`;
         return cell(s, b, at, bg(g.k));
       }).join('')}</div>`;
     }).join('')}</div>`;
   };
-  const cell = (s, b, at, fill) => `<a class="dx-mc${ST.call === b.c.n ? ' dx-on' : ''}" href="${callHref(s, b.c)}"${ST.call !== null ? ' data-swap' : ''} aria-label="Open call ${esc(b.c.target)}" style="${at};${fill}" data-tip="${esc(b.c.target)}, ~${fmt(b.c.returned)}\nCalled at ${clock(b.c.at)}. Click to open">${b.w > 46 && b.h > 17 ? `<span class="dx-cut1">${b.c.failed ? '✕ ' : ''}${esc(b.c.target)}</span>${b.h > 33 ? `<span class="dx-num">~${fmt(b.c.returned)}</span>` : ''}` : ''}</a>`;
+  const cell = (s, b, at, fill) => `<a class="dx-mc${ST.call === b.c.n ? ' dx-on' : ''}" href="${callHref(s, b.c)}"${ST.call !== null ? ' data-swap' : ''} aria-label="Open call ${esc(b.c.target)}" style="${at};${fill}" data-tip="${esc(b.c.target)}, ~${fmt(b.c.returned)}\nCalled at ${clock(b.c.at)}. Click to open">${b.w > 46 && b.h > 17 ? `<span class="dx-cut1">${b.c.failed ? '✕ ' : ''}${esc(b.c.target)}</span>${b.h > 33 && fits(`~${fmt(b.c.returned)}`, b.w) ? `<span class="dx-num">~${fmt(b.c.returned)}</span>` : ''}` : ''}</a>`;
 
   // ---------------------------------------------------------------- places
   const stepTo = (d) => {

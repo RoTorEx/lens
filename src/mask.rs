@@ -207,7 +207,7 @@ mod tests {
             "commit 3c14190f0b7a3e5d9c2b4a6f8e1d0c3b5a7f9e2d",
             "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
             "token = $ORCHARD_TOKEN",
-            "/Users/dev/Projects/Orchard/apps/web/src/components/HarvestLogTable2026.tsx",
+            "/srv/projects/Orchard/apps/web/src/components/HarvestLogTable2026.tsx",
             "id 6f1c2b1e-5d0a-4a7e-9d8f-0a1b2c3d4e5f",
             "the secret of a good plum is patience",
         ] {
