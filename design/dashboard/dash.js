@@ -150,7 +150,7 @@ window.Dash = (() => {
   // ---------------------------------------------------------------- state
   // `it` is an iteration index, `call` a call number from 0, `pt` the request
   // whose context is open, `bad` the filter for failed calls.
-  const ST = { id: null, it: null, call: null, pt: null, tab: 'calls', bad: false, sx: null, fit: false, more: false };
+  const ST = { id: null, it: null, call: null, pt: null, tab: 'calls', top: 'its', bad: false, sx: null, fit: false, more: false };
   // The text of the open call. It is dropped when the call is closed.
   const OPEN = { key: null, data: null, error: null, full: false };
   const view = { s: null, root: null, go: () => {}, draw: () => {} };
@@ -583,10 +583,75 @@ window.Dash = (() => {
     view.draw();
   };
 
+  // ---------------------------------------------------------------- tree
+  // Only what the log records: the prompt, its requests in order and the
+  // calls each request sent. Without a link to the request no arrow is drawn.
+  const chip = (s, c) => `<a class="dx-chp${ST.call === c.n ? ' dx-on' : ''}${c.failed ? ' dx-no' : ''}" id="dx-c${c.n + 1}" href="${callHref(s, c)}"${ST.call !== null ? ' data-swap' : ''} data-tip="${DEST[c.to]}, ${esc(c.target)}${c.failed ? ', failed' : ''}\n${clock(c.at)}, took ${took(c.took)}${c.returned == null ? '' : `, returned ~${fmt(c.returned)}`}\nClick to open">${swatch(c.to)}${c.failed ? '✕ ' : ''}${esc(chipText(c))}</a>`;
+  const chipText = (c) => (c.target.length > 34 ? `${c.target.slice(0, 33).trimEnd()}…` : c.target);
+  const chipWidth = (c) => (chipText(c).length + (c.failed ? 2 : 0)) * 7.4 + 32;
+  const flow = (s, reqs, W, plain) => {
+    let out = '';
+    let row = [];
+    let w = 0;
+    let at = null;
+    const flush = () => {
+      if (row.length) out += `<div class="dx-tr"><span class="dx-num lx-muted">${clock(at)}</span><div class="dx-flw">${row.join(plain ? '' : '<i class="dx-arr">→</i>')}</div></div>`;
+      row = [];
+      w = 0;
+    };
+    reqs.forEach((q) => {
+      if (q.cut) { flush(); out += `<p class="dx-cutn"><b>${cutText(q)}</b> at ${clock(q.at)}. The same iteration goes on.</p>`; }
+      if (!q.calls.length) return;
+      (plain ? q.calls.map((c) => [c]) : [q.calls]).forEach((G) => {
+        const need = sum(G, chipWidth) + (G.length > 1 ? 14 + G.length * 4 : 0) + (plain ? 6 : 24);
+        if (w + need > W - 52) flush();
+        if (!row.length) at = G[0].at ?? q.at;
+        row.push(G.length > 1 ? `<span class="dx-tog" data-tip="${G.length} calls sent by one request">${G.map((c) => chip(s, c)).join('')}</span>` : chip(s, G[0]));
+        w += need;
+      });
+    });
+    flush();
+    return out;
+  };
+  const used = (calls) => legend(new Set(calls.map((c) => c.to)));
+  const treeView = (s, p, W) => {
+    const R = s.reqs.slice(p.from, p.to + 1);
+    if (!p.calls.length) return callsView(s, p);
+    const silent = R.filter((q) => !q.calls.length).length;
+    const how = s.linked
+      ? `${plural(R.length, 'request')}, ${plural(p.calls.length, 'call')}. An arrow leads to the next request. Calls in one frame were sent by the same request.${silent ? ` ${plural(silent, 'request')} without calls ${silent === 1 ? 'is' : 'are'} left out.` : ''}`
+      : `${plural(R.length, 'request')}, ${plural(p.calls.length, 'call')}, in the order they ran. ${client(s.client)} does not log which script ran which command, so no such line is drawn.`;
+    return `<p class="dx-key1">${how} ${used(p.calls)}</p><div class="dx-tree"><p class="dx-nd"><b>${BY[p.by] || BY.you}</b> ${esc(p.text)}</p>${flow(s, R, W - 20, !s.linked)}${p.state || p.outcome ? `<p class="dx-nd">${p.state ? `<b>${stateMark(p)}</b> ` : ''}${esc(p.outcome || '')}</p>` : ''}</div>`;
+  };
+  // The same tree for the whole session, one line per iteration.
+  const treeAll = (s, W) => {
+    const most = Math.max(...s.prompts.map((p) => p.to - p.from + 1));
+    const room = W - (W > 1100 ? 640 : 470);
+    const st = clamp(room / most, 2, 9);
+    const sq = Math.min(6, st - 0.6);
+    // A very long iteration keeps its order: several requests share a column.
+    const per = Math.max(1, Math.ceil((most * st) / room));
+    const H = 24;
+    const strip = (p) => {
+      const cols = [];
+      s.reqs.slice(p.from, p.to + 1).forEach((q, j) => { const k = Math.floor(j / per); (cols[k] ??= { cut: false, calls: [] }).calls.push(...q.calls); cols[k].cut ||= !!q.cut; });
+      return svg(cols.length * st + 4, H, cols.map((q, j) => {
+        // A failed call is never hidden behind the others.
+        const calls = [...q.calls].sort((a, b) => !!b.failed - !!a.failed).slice(0, 3);
+        return `${q.cut ? `<line class="dx-cut" x1="${j * st}" x2="${j * st}" y1="0" y2="${H}"/>` : ''}${calls.map((c, k) => (c.failed
+          ? `<path class="dx-fx" d="M${j * st + 0.5},${H - 7 - k * 7.5}l${Math.max(sq, 4)},6m0,-6l-${Math.max(sq, 4)},6"/>`
+          : `<rect x="${j * st + 0.5}" y="${H - 7 - k * 7.5}" width="${sq}" height="6" rx="1" fill="${COLOR[c.to]}"/>`)).join('')}`;
+      }).join(''), plural(p.to - p.from + 1, 'request'));
+    };
+    const column = per > 1 ? `A column is ${per} requests` : 'A column is a request';
+    return `<p class="dx-key1">${column}, a square is a call ${s.linked ? 'it sent' : 'that ran at it'}, up to three in a column. A cross is a failed call, a tall line is a compaction. ${used(s.calls)}</p><div class="dx-tall">${s.prompts.map((p) => `<button class="dx-tp" type="button" id="it${p.i + 1}" ${act(`ti${p.i}`, () => { ST.tab = 'tree'; view.go(`${base(s)}/i${p.i + 1}`); })}><span class="dx-pn">${p.i + 1}</span><b class="dx-cut1">${esc(p.text)}</b><span class="dx-num lx-muted">${plural(p.calls.length, 'call')}${p.failed ? `, <span class="dx-bad">✕ ${p.failed}</span>` : ''}</span>${strip(p)}</button>`).join('')}</div>`;
+  };
+
   // Views of one iteration, one at a time.
   const TABS = [
     { id: 'calls', name: (s, p) => `Calls <span class="lx-muted">${int(p.calls.length)}</span>`, body: callsView, tools: callTools },
     { id: 'ctx', name: () => 'Context', body: contextView },
+    { id: 'tree', name: () => 'Tree', body: () => '<div id="dx-tree"></div>' },
   ];
   const tabOf = () => TABS.find((t) => t.id === ST.tab) || TABS[0];
   const iterationBody = (s, p) => {
@@ -596,10 +661,12 @@ window.Dash = (() => {
   const sessionHtml = (s, p, c) => `${p ? '' : about(s)}
     <div class="dx-pad">${p ? '' : `<div class="dx-cap"><h2>Context over time</h2>${legend(s.used)}</div>`}${crowded(s) && !c ? strip(s) : ''}<div class="dx-cw" id="dx-wv" style="height:${tall(p, c)}px"></div></div>
     ${p ? `<section class="dx-sheet${c ? ' dx-two' : ''}"><div class="dx-main">${c ? '' : iterationHead(s, p)}${iterationBody(s, p)}</div>${c ? `<aside class="dx-col dx-dr" data-keep="c${c.n}">${callView(s, c)}</aside>` : ''}</section>`
-    : `<div class="dx-cap dx-pad"><h2>Iterations</h2><span class="lx-muted">Choose one here or on the line above.</span></div><div class="dx-col dx-pad dx-grow" data-keep="its" id="dx-ibd">${iterationTable(s)}</div>`}`;
+    : `<div class="dx-tabs dx-pad" role="tablist">${[['its', 'Iterations'], ['tree', 'Tree']].map(([k, n]) => `<button role="tab" type="button" aria-selected="${ST.top === k}" ${act(`top:${k}`, () => { ST.top = k; view.draw(); })}>${n}</button>`).join('')}<span class="lx-muted dx-end">Choose an iteration here or on the line above.</span></div><div class="dx-col dx-pad dx-grow" data-keep="its${ST.top}" id="dx-ibd">${ST.top === 'tree' ? '<div id="dx-tree"></div>' : iterationTable(s)}</div>`}`;
   const afterSession = (s, p, c) => {
     readCall(s, c);
     drawTimeline(s, p, c);
+    const tree = $('#dx-tree');
+    if (tree) tree.innerHTML = p ? treeView(s, p, tree.clientWidth) : treeAll(s, tree.clientWidth);
     const map = $('#dx-tm');
     if (map) map.innerHTML = treemap(s, pointOf(s, p), map.clientWidth, clamp($('#dx-ibd').clientHeight - 66, 170, 420));
   };
@@ -607,6 +674,6 @@ window.Dash = (() => {
   return {
     MIN, $, $$, sum, clamp, esc, int, fmt, pct, plural, times, clock, span, took, midnight, daysAgo, dayName, client, CLIENTS,
     DEST, SHORT, CAUSE, ORDER, COLOR, est, bg, swatch, dot, failedMark, bar, legend, text, svg, DEFS, nice, round, acts, act, api,
-    model, ST, view, base, stepTo, steps, crumbs, sessionHtml, afterSession, TABS,
+    model, ST, view, base, stepTo, steps, crumbs, sessionHtml, afterSession, axis, treeView, treeAll,
   };
 })();

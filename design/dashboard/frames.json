@@ -139,6 +139,26 @@
       "id": "context-dark",
       "name": "Session \u00b7 context of one iteration \u00b7 dark",
       "file": "context-dark.html"
+    },
+    {
+      "id": "tree",
+      "name": "Session \u00b7 tree of one iteration \u00b7 light",
+      "file": "tree.html"
+    },
+    {
+      "id": "tree-dark",
+      "name": "Session \u00b7 tree of one iteration \u00b7 dark",
+      "file": "tree-dark.html"
+    },
+    {
+      "id": "tree-all",
+      "name": "Session \u00b7 tree of every iteration \u00b7 light",
+      "file": "tree-all.html"
+    },
+    {
+      "id": "tree-all-dark",
+      "name": "Session \u00b7 tree of every iteration \u00b7 dark",
+      "file": "tree-all-dark.html"
     }
   ]
 }

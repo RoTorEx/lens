@@ -54,6 +54,10 @@ and the session view, `home.js` the table, the charts and the router,
   An open call takes the right half, and its request is marked on the
   timeline. Data: `/api/call`, asked for once per opened call and dropped on
   close. What a log does not record is named, never shown as zero.
+- **Tree**: only what the log records. Calls of one request share a frame, an
+  arrow leads to the next request, a compaction cuts the flow. Without a link
+  between a call and its request there are no frames and no arrows, and the
+  view says why.
 - **States**: loading, no usage counters, journal unavailable, one iteration,
   more iterations than fit (a strip scrolls, or all fit at once), no failure
   flags in the log (shown as a dash, not as zero).
@@ -81,6 +85,8 @@ reviewed proposal; the frames below run the production renderer.
 | iteration, iteration-dark | One iteration with its calls |
 | call, call-dark | One open call with a hidden value and an error |
 | context, context-dark | What filled the context of one iteration |
+| tree, tree-dark | The calls of one iteration as a tree |
+| tree-all, tree-all-dark | Every iteration as one line of the tree |
 | iterations-many, iterations-many-dark | Forty iterations with the scrolling strip |
 | sessions | Light theme, last 7 days, newest last request first, automated reviews hidden |
 | sessions-dark | The same in the dark theme |

@@ -19,6 +19,7 @@ check: check-design
 check-design:
 	sh -n scripts/run-frameground.sh
 	node scripts/check-design.mjs
+	node scripts/check-dash.mjs
 
 design:
 	sh scripts/run-frameground.sh

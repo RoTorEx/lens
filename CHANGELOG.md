@@ -18,6 +18,9 @@
   and open one to see its input and output. The text is read from the log when
   you open the call, is not stored, and values that look like keys are hidden.
   Hiding is a guess and can miss a key.
+- Show an iteration, or the whole session, as a tree: requests in order and
+  the calls each one sent. Codex does not log which script ran a command, so
+  its tree shows only the order.
 - Add `lens watch --port` to choose the local port.
 
 ## [0.4.4] - 2026-12-10

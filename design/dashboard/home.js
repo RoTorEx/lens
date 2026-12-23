@@ -474,7 +474,7 @@
   function route() {
     const next = read();
     const was = { ...ST };
-    if (next.id !== was.id) Object.assign(ST, { more: false, tab: app.dataset.tab || 'calls', sx: null, fit: false });
+    if (next.id !== was.id) Object.assign(ST, { more: false, tab: app.dataset.tab || 'calls', top: app.dataset.tab === 'tree' ? 'tree' : 'its', sx: null, fit: false });
     // A call belongs to the iteration of the request that ran it.
     const known = stories.get(next.id);
     if (next.call !== null && known) {
@@ -679,7 +679,7 @@
   let timer;
   addEventListener('resize', () => { clearTimeout(timer); timer = setTimeout(() => (ST.id === null ? drawHome() : draw()), 80); });
   addEventListener('hashchange', route);
-  if (app.dataset.tab) ST.tab = app.dataset.tab;
+  if (app.dataset.tab) Object.assign(ST, { tab: app.dataset.tab, top: app.dataset.tab === 'tree' ? 'tree' : 'its' });
   if (app.dataset.open && !location.hash) history.replaceState(null, '', location.pathname + location.search + app.dataset.open);
   route();
   loadHome();
