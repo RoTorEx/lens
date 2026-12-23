@@ -8,6 +8,7 @@ mod overview;
 mod review;
 mod snapshot;
 mod startup;
+mod story;
 mod telemetry;
 mod titles;
 mod tui;
@@ -102,7 +103,11 @@ enum Command {
     #[command(hide = true)]
     Claude(AgentArgs),
     /// Serve the local web dashboard and print its link.
-    Watch,
+    Watch {
+        /// Use this local port instead of 7341 or a free one.
+        #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1024..))]
+        port: Option<u16>,
+    },
     /// Print a table of sessions ranked by peak request input.
     List(ListArgs),
     /// Show requests and tool output estimates for one session.
@@ -323,13 +328,13 @@ fn run(cli: Cli) -> Result<u8> {
         mcp::run(&db, sources, io::stdin().lock(), io::stdout().lock())?;
         return Ok(0);
     }
-    if let Some(Command::Watch) = command {
+    if let Some(Command::Watch { port }) = command {
         let sources = web::Sources {
             home,
             claude,
             codex,
         };
-        web::run(&db, sources, &mut io::stdout().lock())?;
+        web::run(&db, sources, port, &mut io::stdout().lock())?;
         return Ok(0);
     }
     let interactive = io::stdin().is_terminal()
@@ -389,7 +394,7 @@ fn run(cli: Cli) -> Result<u8> {
         Command::Version
         | Command::Codex(_)
         | Command::Claude(_)
-        | Command::Watch
+        | Command::Watch { .. }
         | Command::Mcp
         | Command::Update { .. }
         | Command::Startup { .. }

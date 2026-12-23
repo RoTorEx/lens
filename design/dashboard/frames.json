@@ -79,6 +79,46 @@
       "id": "beta-timing-dark",
       "name": "Beta proposal \u00b7 Timing \u00b7 dark",
       "file": "beta-timing-dark.html"
+    },
+    {
+      "id": "home",
+      "name": "Home \u00b7 light",
+      "file": "home.html"
+    },
+    {
+      "id": "home-dark",
+      "name": "Home \u00b7 dark",
+      "file": "home-dark.html"
+    },
+    {
+      "id": "iterations",
+      "name": "Session \u00b7 iterations \u00b7 light",
+      "file": "iterations.html"
+    },
+    {
+      "id": "iterations-dark",
+      "name": "Session \u00b7 iterations \u00b7 dark",
+      "file": "iterations-dark.html"
+    },
+    {
+      "id": "iteration",
+      "name": "Session \u00b7 one iteration \u00b7 light",
+      "file": "iteration.html"
+    },
+    {
+      "id": "iteration-dark",
+      "name": "Session \u00b7 one iteration \u00b7 dark",
+      "file": "iteration-dark.html"
+    },
+    {
+      "id": "iterations-many",
+      "name": "Session \u00b7 forty iterations \u00b7 light",
+      "file": "iterations-many.html"
+    },
+    {
+      "id": "iterations-many-dark",
+      "name": "Session \u00b7 forty iterations \u00b7 dark",
+      "file": "iterations-many-dark.html"
     }
   ]
 }

@@ -149,6 +149,21 @@ impl Ordered {
         let (start, end) = self.ranges.get(request).copied().unwrap_or((0, 0));
         self.items[start..end].iter().map(|(_, item)| item)
     }
+
+    /// Token sums per request, grouped by the caller's classes.
+    pub fn split_by<const N: usize>(&self, class: impl Fn(&Item) -> usize) -> Vec<[i64; N]> {
+        let mut running = Vec::with_capacity(self.items.len() + 1);
+        let mut total = [0i64; N];
+        running.push(total);
+        for (_, item) in &self.items {
+            total[class(item)] += item.tokens.unwrap_or(0);
+            running.push(total);
+        }
+        self.ranges
+            .iter()
+            .map(|&(start, end)| std::array::from_fn(|i| running[end][i] - running[start][i]))
+            .collect()
+    }
 }
 
 pub fn ordered(

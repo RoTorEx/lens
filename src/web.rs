@@ -22,6 +22,7 @@ use crate::index::{Index, Request, Session, SessionLookupError};
 use crate::journal::{Client, Discovery};
 use crate::messages::{Kind, Ordered};
 use crate::snapshot::Snapshot;
+use crate::story::{Parts, Story};
 use crate::tui::reader::visible_project;
 
 const PORT: u16 = 7341;
@@ -32,6 +33,9 @@ const DETAILS_LIMIT: usize = 3;
 const TOKENS_CSS: &str = include_str!("../design/dashboard/tokens.css");
 const COMPONENTS_CSS: &str = include_str!("../design/dashboard/components.css");
 const LENS_JS: &str = include_str!("../design/dashboard/lens.js");
+const DASH_CSS: &str = include_str!("../design/dashboard/dash.css");
+const DASH_JS: &str = include_str!("../design/dashboard/dash.js");
+const HOME_JS: &str = include_str!("../design/dashboard/home.js");
 
 pub struct Sources {
     pub home: PathBuf,
@@ -39,11 +43,16 @@ pub struct Sources {
     pub codex: PathBuf,
 }
 
-pub fn run(db: &Path, sources: Sources, out: &mut dyn Write) -> Result<()> {
+pub fn run(db: &Path, sources: Sources, port: Option<u16>, out: &mut dyn Write) -> Result<()> {
     let index = Index::open(db)?;
-    let listener = TcpListener::bind(("127.0.0.1", PORT))
-        .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))
-        .context("open a local port for the dashboard")?;
+    let listener = match port {
+        // A chosen port is a promise: say when it is taken.
+        Some(port) => TcpListener::bind(("127.0.0.1", port))
+            .with_context(|| format!("open local port {port} for the dashboard"))?,
+        None => TcpListener::bind(("127.0.0.1", PORT))
+            .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))
+            .context("open a local port for the dashboard")?,
+    };
     let port = listener.local_addr()?.port();
     let server = Server::from_listener(listener, None).map_err(anyhow::Error::from_boxed)?;
     writeln!(out, "Lens dashboard: http://127.0.0.1:{port}/")?;
@@ -70,6 +79,7 @@ pub(crate) struct App {
     port: u16,
     projects: HashMap<String, String>,
     details: HashMap<String, SessionDetail>,
+    stories: HashMap<String, (crate::journal::FileStamp, Story)>,
 }
 
 struct SessionDetail {
@@ -145,6 +155,18 @@ fn page(title: &str, call: &str) -> String {
     )
 }
 
+const HOME_PAGE: &str = concat!(
+    "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n",
+    "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
+    "  <title>Lens · Home</title>\n  <link rel=\"icon\" href=\"data:,\">\n",
+    "  <link rel=\"stylesheet\" href=\"/assets/tokens.css\">\n",
+    "  <link rel=\"stylesheet\" href=\"/assets/components.css\">\n",
+    "  <link rel=\"stylesheet\" href=\"/assets/dash.css\">\n</head>\n",
+    "<body class=\"dx-page\">\n  <div id=\"app\" data-dash></div>\n",
+    "  <script src=\"/assets/dash.js\"></script>\n",
+    "  <script src=\"/assets/home.js\"></script>\n</body>\n</html>\n"
+);
+
 impl App {
     pub(crate) fn new(index: Index, db: &Path, sources: Sources) -> Self {
         Self {
@@ -154,6 +176,7 @@ impl App {
             port: 0,
             projects: HashMap::new(),
             details: HashMap::new(),
+            stories: HashMap::new(),
         }
     }
 
@@ -185,7 +208,8 @@ impl App {
         let (path, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
         let query = parse_query(query);
         match path {
-            "/" | "/sessions.html" => reply(
+            "/" | "/home.html" => reply(200, "text/html; charset=utf-8", HOME_PAGE),
+            "/sessions.html" => reply(
                 200,
                 "text/html; charset=utf-8",
                 page("Sessions", "sessions"),
@@ -198,6 +222,9 @@ impl App {
             "/session.html" => reply(200, "text/html; charset=utf-8", page("Session", "session")),
             "/assets/tokens.css" => reply(200, "text/css; charset=utf-8", TOKENS_CSS),
             "/assets/components.css" => reply(200, "text/css; charset=utf-8", COMPONENTS_CSS),
+            "/assets/dash.css" => reply(200, "text/css; charset=utf-8", DASH_CSS),
+            "/assets/dash.js" => reply(200, "text/javascript; charset=utf-8", DASH_JS),
+            "/assets/home.js" => reply(200, "text/javascript; charset=utf-8", HOME_JS),
             "/assets/lens.js" => reply(200, "text/javascript; charset=utf-8", LENS_JS),
             "/api/sessions" => self.api(|app| app.sessions(&query)),
             "/api/overview" => self.api(|app| app.overview(&query)),
@@ -208,6 +235,10 @@ impl App {
             "/api/session" => self.api(|app| {
                 let id = query.get("id").map(String::as_str).unwrap_or_default();
                 app.session(id)
+            }),
+            "/api/story" => self.api(|app| {
+                let id = query.get("id").map(String::as_str).unwrap_or_default();
+                app.story(id)
             }),
             "/api/timing" => self.api(|app| {
                 let id = query.get("id").map(String::as_str).unwrap_or_default();
@@ -419,6 +450,41 @@ impl App {
         Ok(value)
     }
 
+    /// One session as iterations, calls and the context of every request.
+    fn story(&mut self, id: &str) -> Result<Value> {
+        let key = self.find(id)?;
+        self.index.refresh_session(&key)?;
+        let (session, requests, compactions) = self.index.timeline(&key)?;
+        if !std::fs::symlink_metadata(&session.path).is_ok_and(|meta| meta.is_file()) {
+            return Err(SelectionError::JournalUnavailable.into());
+        }
+        if self
+            .stories
+            .get(&key)
+            .is_none_or(|(stamp, _)| *stamp != session.stamp)
+        {
+            let story = tell(&self.sources.codex, &session, requests, &compactions)?;
+            if self.stories.len() >= DETAILS_LIMIT {
+                self.stories.clear();
+            }
+            self.stories.insert(key.clone(), (session.stamp, story));
+        }
+        let titles = crate::titles::read(&self.sources.codex, std::slice::from_ref(&session));
+        let mut value = self.stories[&key].1.json();
+        value["id"] = json!(session.key);
+        value["name"] = json!(
+            titles
+                .get(&session.key)
+                .cloned()
+                .unwrap_or_else(|| session.project().to_owned())
+        );
+        value["project"] = json!(self.project(session.cwd.as_deref()));
+        value["client"] = json!(session.client.id());
+        value["model"] = json!(session.model);
+        value["now"] = json!(Utc::now().timestamp_millis());
+        Ok(value)
+    }
+
     /// Lifetime figures of one session, as on Overview.
     pub(crate) fn session_figures(&mut self, id: &str) -> Result<Value> {
         let key = self.find(id)?;
@@ -459,36 +525,8 @@ impl App {
         {
             return Ok(&self.details[key]);
         }
-        let snapshot = if session.client == Client::Claude {
-            crate::snapshot::collect(&session, &requests)
-                .context("read the recorded request snapshots")?
-        } else {
-            None
-        };
+        let (snapshot, attribution, ordered) = analyze(&session, &requests, &compactions)?;
         let receipts = snapshot.as_ref().map(Snapshot::receipts);
-        let mut attribution = detail::collect(&session, &requests, &compactions).ok();
-        if let (Some(snapshot), Some(receipts), Some(attribution)) =
-            (&snapshot, &receipts, &mut attribution)
-        {
-            let mut targets = HashMap::new();
-            for (issuer, calls) in attribution.calls_by_request.iter().enumerate() {
-                for call in calls {
-                    let observed = receipts.get(call.id.as_str()).copied();
-                    let (target, _, _) =
-                        result_route(issuer, call.result, observed, Some(snapshot));
-                    targets.insert(call.id.clone(), target);
-                }
-            }
-            attribution.reconcile_outputs(|id, journal| {
-                targets.get(id).copied().unwrap_or_else(|| {
-                    receipts.get(id).copied().or_else(|| {
-                        journal.filter(|&request| !complete_membership(snapshot, request))
-                    })
-                })
-            });
-        }
-        let ordered =
-            crate::messages::ordered(&session, &requests, &compactions, attribution.as_ref())?;
         let followup_at: std::collections::HashSet<i64> = ordered
             .followups
             .iter()
@@ -515,7 +553,8 @@ impl App {
             }
         }
 
-        let (startup, initial_estimate) = self.startup_estimate(&session, requests.first());
+        let (startup, initial_estimate) =
+            startup_estimate(&self.sources.codex, &session, requests.first());
         let titles = crate::titles::read(&self.sources.codex, std::slice::from_ref(&session));
         let project = self.project(session.cwd.as_deref());
 
@@ -779,49 +818,6 @@ impl App {
         Ok(value)
     }
 
-    /// A journal estimate is tied to the initial Codex request and model.
-    /// Saved baselines supply reference windows separately.
-    fn startup_estimate(&self, session: &Session, first: Option<&Request>) -> (Value, Option<i64>) {
-        let mut startup = json!({ "source": "unavailable", "groups": [] });
-        if session.client != Client::Codex {
-            return (startup, None);
-        }
-        let instructions = crate::startup::core_instructions(&self.sources.codex, Client::Codex);
-        let Some(sample) = first.and_then(|first| {
-            crate::startup::from_session(session, first, instructions.as_deref())
-                .ok()
-                .flatten()
-        }) else {
-            return (startup, None);
-        };
-        let groups: Vec<_> = sample
-            .snapshot
-            .categories
-            .iter()
-            .filter(|category| !category.deferred && category.tokens > 0)
-            .map(|category| {
-                let items: Vec<_> = category
-                    .sources
-                    .iter()
-                    .filter_map(|source| {
-                        Some(json!({ "name": source.name, "tokens": source.tokens? }))
-                    })
-                    .collect();
-                let items = if items.is_empty() {
-                    vec![json!({ "name": category.name, "tokens": category.tokens })]
-                } else {
-                    items
-                };
-                json!({ "group": category.name, "tokens": category.tokens, "items": items })
-            })
-            .collect();
-        let estimate = (!groups.is_empty()).then(|| sample.snapshot.estimated());
-        if estimate.is_some() {
-            startup = json!({ "source": "estimate", "groups": groups });
-        }
-        (startup, estimate)
-    }
-
     fn reference_windows(&self) -> HashMap<String, i64> {
         let mut windows = HashMap::new();
         if let Ok((baselines, _)) = self.index.read_baselines() {
@@ -949,6 +945,111 @@ impl SessionDetail {
     }
 }
 
+fn tell(
+    codex: &Path,
+    session: &Session,
+    requests: Vec<Request>,
+    compactions: &[i64],
+) -> Result<Story> {
+    let (snapshot, attribution, ordered) = analyze(session, &requests, compactions)?;
+    let (_, startup) = startup_estimate(codex, session, requests.first());
+    Story::build(
+        session,
+        requests,
+        compactions,
+        &Parts {
+            snapshot: snapshot.as_ref(),
+            attribution: attribution.as_ref(),
+            ordered: &ordered,
+            startup,
+        },
+    )
+}
+
+/// Reads what the evidence views and the story share: exact request contents
+/// where the journal holds them, tool attribution and journal-order contents.
+fn analyze(
+    session: &Session,
+    requests: &[Request],
+    compactions: &[i64],
+) -> Result<(Option<Snapshot>, Option<detail::Attribution>, Ordered)> {
+    let snapshot = if session.client == Client::Claude {
+        crate::snapshot::collect(session, requests)
+            .context("read the recorded request snapshots")?
+    } else {
+        None
+    };
+    let receipts = snapshot.as_ref().map(Snapshot::receipts);
+    let mut attribution = detail::collect(session, requests, compactions).ok();
+    if let (Some(snapshot), Some(receipts), Some(attribution)) =
+        (&snapshot, &receipts, &mut attribution)
+    {
+        let mut targets = HashMap::new();
+        for (issuer, calls) in attribution.calls_by_request.iter().enumerate() {
+            for call in calls {
+                let observed = receipts.get(call.id.as_str()).copied();
+                let (target, _, _) = result_route(issuer, call.result, observed, Some(snapshot));
+                targets.insert(call.id.clone(), target);
+            }
+        }
+        attribution.reconcile_outputs(|id, journal| {
+            targets.get(id).copied().unwrap_or_else(|| {
+                receipts
+                    .get(id)
+                    .copied()
+                    .or_else(|| journal.filter(|&request| !complete_membership(snapshot, request)))
+            })
+        });
+    }
+    let ordered = crate::messages::ordered(session, requests, compactions, attribution.as_ref())?;
+    Ok((snapshot, attribution, ordered))
+}
+
+/// A journal estimate is tied to the initial Codex request and model.
+/// Saved baselines supply reference windows separately.
+fn startup_estimate(
+    codex: &Path,
+    session: &Session,
+    first: Option<&Request>,
+) -> (Value, Option<i64>) {
+    let mut startup = json!({ "source": "unavailable", "groups": [] });
+    if session.client != Client::Codex {
+        return (startup, None);
+    }
+    let instructions = crate::startup::core_instructions(codex, Client::Codex);
+    let Some(sample) = first.and_then(|first| {
+        crate::startup::from_session(session, first, instructions.as_deref())
+            .ok()
+            .flatten()
+    }) else {
+        return (startup, None);
+    };
+    let groups: Vec<_> = sample
+        .snapshot
+        .categories
+        .iter()
+        .filter(|category| !category.deferred && category.tokens > 0)
+        .map(|category| {
+            let items: Vec<_> = category
+                .sources
+                .iter()
+                .filter_map(|source| Some(json!({ "name": source.name, "tokens": source.tokens? })))
+                .collect();
+            let items = if items.is_empty() {
+                vec![json!({ "name": category.name, "tokens": category.tokens })]
+            } else {
+                items
+            };
+            json!({ "group": category.name, "tokens": category.tokens, "items": items })
+        })
+        .collect();
+    let estimate = (!groups.is_empty()).then(|| sample.snapshot.estimated());
+    if estimate.is_some() {
+        startup = json!({ "source": "estimate", "groups": groups });
+    }
+    (startup, estimate)
+}
+
 #[derive(Default)]
 struct ToolSizes {
     arguments: Option<i64>,
@@ -967,7 +1068,7 @@ fn difference(before: &Value, after: &Value) -> Option<i64> {
     Some(after.as_i64()?.saturating_sub(before.as_i64()?))
 }
 
-fn result_route(
+pub(crate) fn result_route(
     issuer: usize,
     journal: detail::ResultState,
     observed: Option<usize>,
@@ -1017,7 +1118,7 @@ fn comparison_boundary(
     }
 }
 
-fn digest(text: &str) -> String {
+pub(crate) fn digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 

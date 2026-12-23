@@ -27,6 +27,33 @@ pages in one browser tab replace reading context growth in the terminal:
      permission wait and host response, an observed timeline by source,
      the longest intervals, hooks and checks, and a chronological event list.
 
+## Home and the session view
+
+`/` is one page with two levels: every session, then one session. It answers
+"which sessions burn tokens, and on what". `dash.js` holds the shared marks
+and the session view, `home.js` the table, the charts and the router,
+`dash.css` the styles. The earlier pages keep their URLs.
+
+- **Iteration**: one prompt and every request until the next. A finished
+  background task also starts one. Prompts that no request answered join the
+  next answered one.
+- **Timeline**: iterations follow each other in proportion to their length.
+  A pause above 15 minutes takes one fixed place, whatever its length. A
+  compaction is a line with both sizes. Data: `/api/story`.
+- **Context**: each request's input split into instructions, results by
+  destination, messages and the unexplained rest. The parts always add up to
+  the reported input: estimates carry `~`, and an overshoot scales them down.
+- **States**: loading, no usage counters, journal unavailable, one iteration,
+  more iterations than fit (a strip scrolls, or all fit at once), no failure
+  flags in the log (shown as a dash, not as zero).
+- **Acceptance**: the inputs of a story add up to the session total in the
+  table; Back returns to the same row; every control works from the keyboard;
+  nothing is cut at 1440 and 1100 px in both themes.
+
+`dash-fixture.js` is the board's invented data in the same API shape.
+
+## Earlier pages
+
 The frames load `fixture.js`, a deterministic synthetic payload shaped exactly
 like the API, before `lens.js`. The served pages load `lens.js` only and read
 `/api/sessions`, `/api/session`, `/api/context` and `/api/timing`. No real
@@ -38,6 +65,10 @@ reviewed proposal; the frames below run the production renderer.
 
 | Frame | State |
 | --- | --- |
+| home, home-dark | Home with the sessions of an invented studio |
+| iterations, iterations-dark | One session: timeline, iteration line and table |
+| iteration, iteration-dark | One iteration with its context before a compaction |
+| iterations-many, iterations-many-dark | Forty iterations with the scrolling strip |
 | sessions | Light theme, last 7 days, newest last request first, automated reviews hidden |
 | sessions-dark | The same in the dark theme |
 | session | Light theme, session `a3f9c1` opened on its largest rise |

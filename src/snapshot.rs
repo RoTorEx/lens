@@ -91,6 +91,38 @@ impl Snapshot {
         )
     }
 
+    /// Token sums per reconstructed request, grouped by the caller's classes.
+    pub fn split_by<const N: usize>(
+        &self,
+        class: impl Fn(&Item) -> usize,
+    ) -> Vec<Option<[i64; N]>> {
+        let units: Vec<[i64; N]> = self
+            .units
+            .iter()
+            .map(|unit| {
+                let mut sums = [0; N];
+                for item in unit.iter().flatten() {
+                    sums[class(item)] += item.tokens.unwrap_or(0);
+                }
+                sums
+            })
+            .collect();
+        self.members
+            .iter()
+            .map(|members| {
+                members.as_ref().map(|members| {
+                    let mut sums = [0; N];
+                    for &unit in members {
+                        for (sum, value) in sums.iter_mut().zip(units[unit as usize]) {
+                            *sum += value;
+                        }
+                    }
+                    sums
+                })
+            })
+            .collect()
+    }
+
     /// First request whose saved membership establishes each tool receipt.
     pub fn receipts(&self) -> HashMap<&str, usize> {
         let mut receipts = HashMap::new();

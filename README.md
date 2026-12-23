@@ -35,10 +35,14 @@ Run `lens --help` for the command list, interactive workflows and key bindings.
 
 `lens watch` serves a web dashboard on `127.0.0.1` (port 7341, or a free port
 when it is taken) and prints its link. Press Ctrl+C to stop it. The command
-takes no options: choose the period, client and session in the browser. The
+takes only `--port` to choose the local port; everything else is in the browser. The
 server answers only requests addressed to that loopback host and sends no
 cross-origin headers.
 
+- **Home** lists the sessions of the last 7 days. Open one to see its
+  iterations on a timeline: each prompt with everything the agent did for it,
+  the pauses between them, every compaction with its size before and after,
+  and what filled the context at any moment.
 - **Overview** summarises the sessions active in a period: their state,
   requests, median and mean input and output per session, cold start,
   active time and compactions. Charts show activity per day by client,

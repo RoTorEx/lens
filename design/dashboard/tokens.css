@@ -33,11 +33,14 @@
   --colors-tooltip: #191c1f;
   --colors-on-tooltip: #f2f4f5;
   --colors-tooltip-muted: #a9b1b8;
+  --colors-bad: #b3261e;
+  --colors-good: #0a7a2a;
   --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
   --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
   --text-xs: 11px;
   --text-sm: 12px;
   --text-md: 13px;
+  --text-base: 14px;
   --text-lg: 15px;
   --text-xl: 20px;
   --text-xxl: 26px;
@@ -95,6 +98,8 @@
   --colors-tooltip: #eceef0;
   --colors-on-tooltip: #191b1e;
   --colors-tooltip-muted: #4f5a62;
+  --colors-bad: #ff8a80;
+  --colors-good: #4fcf6b;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
@@ -131,5 +136,7 @@
     --colors-tooltip: #eceef0;
     --colors-on-tooltip: #191b1e;
     --colors-tooltip-muted: #4f5a62;
+    --colors-bad: #ff8a80;
+    --colors-good: #4fcf6b;
   }
 }

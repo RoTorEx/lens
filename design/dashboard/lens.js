@@ -211,6 +211,7 @@
     return `<header class="lx-topbar">
       <a class="lx-brand" href="${esc(listHref())}" data-role="home">${ICON.lens}lens</a>
       <nav class="lx-topnav" aria-label="Lens">
+        <a href="${esc(link('home.html'))}">Home</a>
         <a href="${esc(overviewHref())}" data-role="nav-overview"${current === 'overview' ? ' aria-current="page"' : ''}>Overview</a>
         <a href="${esc(listHref())}" data-role="back"${current === 'sessions' ? ' aria-current="page"' : ''}>Sessions</a>
       </nav>

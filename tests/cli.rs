@@ -1310,6 +1310,14 @@ fn watch_serves_the_dashboard_and_session_data_on_loopback() {
 
     let (status, page) = http_get(port, address, "/");
     assert_eq!(status, 200);
+    assert!(page.contains("data-dash") && page.contains("/assets/home.js"));
+    assert!(!page.contains("<script>") && !page.contains("fixture"));
+    for asset in ["dash.css", "dash.js", "home.js"] {
+        assert_eq!(http_get(port, address, &format!("/assets/{asset}")).0, 200);
+    }
+    assert_eq!(http_get(port, address, "/assets/dash-fixture.js").0, 404);
+    let (status, page) = http_get(port, address, "/sessions.html");
+    assert_eq!(status, 200);
     assert!(page.contains("data-lens-page=\"sessions\"") && page.contains("/assets/lens.js"));
     assert!(!page.contains("<script>"));
     let (status, script) = http_get(port, address, "/assets/lens.js");
@@ -2595,4 +2603,232 @@ fn indexed_count(fixture: &Fixture) -> i64 {
         .index()
         .query_row("SELECT count(*) FROM requests", [], |r| r.get(0))
         .unwrap()
+}
+
+/// One dated Claude record. `minute` counts from noon on 2026-07-20.
+fn claude_at(minute: u32, mut record: Value) -> Value {
+    record["timestamp"] = json!(format!(
+        "2026-07-20T{:02}:{:02}:00Z",
+        12 + minute / 60,
+        minute % 60
+    ));
+    record
+}
+
+fn claude_request(minute: u32, id: &str, input: i64, stop: &str, content: Value) -> Value {
+    claude_at(
+        minute,
+        json!({
+            "type":"assistant", "cwd":"/fixtures/orchard", "requestId":id,
+            "message":{
+                "id":id, "model":"claude-fixture", "stop_reason":stop, "content":content,
+                "usage":{"input_tokens":input, "cache_read_input_tokens":0,
+                    "cache_creation_input_tokens":0, "output_tokens":10},
+            }
+        }),
+    )
+}
+
+fn claude_user(minute: u32, content: Value) -> Value {
+    claude_at(
+        minute,
+        json!({"type":"user", "message":{"role":"user","content":content}}),
+    )
+}
+
+fn tool_use(id: &str, name: &str, input: Value) -> Value {
+    json!({"type":"tool_use","id":id,"name":name,"input":input})
+}
+
+fn tool_result(id: &str, text: &str, failed: bool) -> Value {
+    json!({"type":"tool_result","tool_use_id":id,"content":text,"is_error":failed})
+}
+
+/// Three prompts, a pause, a compaction inside the second one, a background
+/// task and an interruption, with invented contents.
+fn orchard_journal() -> Vec<Value> {
+    let mut task = claude_user(
+        100,
+        json!("<task-notification><summary>The export finished</summary></task-notification>"),
+    );
+    task["origin"] = json!({"kind":"task-notification"});
+    vec![
+        claude_user(0, json!("Read the harvest log")),
+        claude_request(
+            1,
+            "r1",
+            1_000,
+            "tool_use",
+            json!([
+                tool_use("c1", "Bash", json!({"command":"git status"})),
+                tool_use(
+                    "c2",
+                    "Read",
+                    json!({"file_path":"/fixtures/orchard/log.ts"})
+                ),
+            ]),
+        ),
+        claude_user(2, json!([tool_result("c1", "three trees changed", false)])),
+        claude_user(3, json!([tool_result("c2", "no such file", true)])),
+        claude_request(
+            4,
+            "r2",
+            1_200,
+            "end_turn",
+            json!([{"type":"text","text":"Which log do you mean?"}]),
+        ),
+        // 40 minutes later: a long pause.
+        claude_user(44, json!("The one from Monday")),
+        claude_request(
+            45,
+            "r3",
+            1_400,
+            "tool_use",
+            json!([tool_use(
+                "c3",
+                "mcp__tracker__get_issue",
+                json!({"id":"T-1"})
+            )]),
+        ),
+        claude_user(46, json!([tool_result("c3", "a ripe apple", false)])),
+        claude_at(
+            47,
+            json!({"type":"system","subtype":"compact_boundary","content":"Conversation compacted"}),
+        ),
+        claude_request(
+            48,
+            "r4",
+            300,
+            "end_turn",
+            json!([{"type":"text","text":"Counted the apples."}]),
+        ),
+        task,
+        claude_request(
+            101,
+            "r5",
+            500,
+            "tool_use",
+            json!([tool_use("c4", "Bash", json!({"command":"ls"}))]),
+        ),
+        claude_user(102, json!("[Request interrupted by user]")),
+    ]
+}
+
+#[test]
+fn story_splits_a_session_into_iterations_with_pauses_and_compactions() {
+    let fixture = Fixture::new();
+    fixture.journal(".claude/projects/demo/orchard.jsonl", &orchard_journal());
+    let (_server, port, address) = watch(&fixture);
+    let story = dashboard_json(port, &address, "/api/story?id=claude%3Aorchard");
+
+    let iterations = story["iterations"].as_array().unwrap();
+    let field = |name: &str| {
+        iterations
+            .iter()
+            .map(|i| i[name].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(field("from"), [0, 2, 4]);
+    assert_eq!(field("to"), [1, 3, 4]);
+    assert_eq!(field("by"), ["you", "you", "task"]);
+    assert_eq!(field("state"), ["asked", "done", "stopped"]);
+    assert_eq!(
+        field("text"),
+        [
+            "Read the harvest log",
+            "The one from Monday",
+            "The export finished"
+        ]
+    );
+    assert_eq!(iterations[1]["outcome"], "Counted the apples.");
+    // The pause is the time between two iterations; the page compares it with
+    // the threshold that Overview uses for idle time.
+    let gap = iterations[1]["at"].as_i64().unwrap() - iterations[0]["end"].as_i64().unwrap();
+    assert_eq!(gap, 40 * 60_000);
+    assert_eq!(story["idleGapMs"], 15 * 60_000);
+
+    // The compaction belongs to the request after it.
+    assert_eq!(story["cuts"], json!([3]));
+    let requests = story["requests"].as_array().unwrap();
+    let inputs: Vec<i64> = requests.iter().map(|r| r[1].as_i64().unwrap()).collect();
+    assert_eq!(inputs, [1_000, 1_200, 1_400, 300, 500]);
+    for request in requests {
+        let split: i64 = request[4]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_i64().unwrap())
+            .sum();
+        assert_eq!(split, request[1].as_i64().unwrap());
+    }
+
+    let calls = story["calls"].as_array().unwrap();
+    let call = |name: &str| calls.iter().map(|c| c[name].clone()).collect::<Vec<_>>();
+    assert_eq!(call("to"), ["shell", "files", "apps", "shell"]);
+    assert_eq!(call("request"), [0, 0, 2, 4]);
+    assert_eq!(
+        call("failed"),
+        [json!(false), json!(true), json!(false), Value::Null]
+    );
+    assert_eq!(call("took")[..2], [json!(60_000), json!(120_000)]);
+    assert_eq!(calls[0]["target"], "git status");
+    assert_eq!(calls[2]["target"], "tracker · get_issue");
+    // Results stay until the compaction: c1 is read by requests 2 and 3.
+    assert_eq!(
+        (&calls[0]["in"], &calls[0]["reads"]),
+        (&json!(1), &json!(2))
+    );
+    // The compaction dropped this one before the model could read it.
+    assert_eq!(
+        (&calls[2]["in"], &calls[2]["reads"]),
+        (&Value::Null, &json!(0))
+    );
+    assert_eq!(http_get(port, &address, "/api/story").0, 400);
+    assert_eq!(http_get(port, &address, "/api/story?id=nope").0, 404);
+}
+
+#[test]
+fn story_shows_codex_commands_with_their_own_time_and_exit_code() {
+    let fixture = Fixture::new();
+    let id = "12345678-9012-3456-7890-123456789012";
+    fixture.journal(
+        &format!(".codex/sessions/2026/07/20/rollout-demo-{id}.jsonl"),
+        &[
+            codex("session_meta", json!({"cwd":"/fixtures/beta"})),
+            codex("event_msg", json!({"type":"user_message","message":"Count the boats"})),
+            codex(
+                "response_item",
+                json!({"type":"custom_tool_call","name":"exec","call_id":"s1",
+                    "input":"await tools.exec_command({cmd: 'git status'})"}),
+            ),
+            codex_usage(20, 20),
+            codex(
+                "event_msg",
+                json!({"type":"item_completed","started_at_ms":1_000,"completed_at_ms":3_500,"item":{
+                    "type":"CommandExecution","id":"x1","command":["zsh","-lc","git status"],
+                    "status":"failed","exit_code":2,"aggregated_output":"two boats"}}),
+            ),
+            codex(
+                "response_item",
+                json!({"type":"custom_tool_call_output","call_id":"s1",
+                    "output":[{"type":"input_text","text":"Script completed"}]}),
+            ),
+            codex_usage(65, 45),
+            codex("event_msg", json!({"type":"agent_message","message":"Two boats."})),
+            codex("event_msg", json!({"type":"task_complete"})),
+        ],
+    );
+    let (_server, port, address) = watch(&fixture);
+    let story = dashboard_json(port, &address, &format!("/api/story?id=codex%3A{id}"));
+    // The log does not name the script that ran a command.
+    assert_eq!(story["linked"], false);
+    let calls = story["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["target"], "git status");
+    assert_eq!(calls[0]["took"], 2_500);
+    assert_eq!(calls[0]["exit"], 2);
+    assert_eq!(calls[0]["failed"], true);
+    assert_eq!(calls[0]["request"], 0);
+    assert_eq!(story["iterations"][0]["state"], "done");
+    assert_eq!(story["iterations"][0]["outcome"], "Two boats.");
 }

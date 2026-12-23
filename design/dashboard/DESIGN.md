@@ -35,6 +35,8 @@ colors:
   tooltip: '#191c1f'
   onTooltip: '#f2f4f5'
   tooltipMuted: '#a9b1b8'
+  bad: '#b3261e'
+  good: '#0a7a2a'
 dark:
   canvas: '#111315'
   surface: '#191b1e'
@@ -68,6 +70,8 @@ dark:
   tooltip: '#eceef0'
   onTooltip: '#191b1e'
   tooltipMuted: '#4f5a62'
+  bad: '#ff8a80'
+  good: '#4fcf6b'
 font:
   sans: '-apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif'
   mono: 'ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace'
@@ -75,6 +79,7 @@ text:
   xs: 11px
   sm: 12px
   md: 13px
+  base: 14px
   lg: 15px
   xl: 20px
   xxl: 26px

@@ -70,6 +70,14 @@ from the size of incoming tool results.
 
 ## Dashboard
 
+- `/` shows every session and one session as iterations. A pause is a gap
+  above 15 minutes between iterations and always takes the same width. The
+  input of each request is split into instructions, results by destination,
+  messages and the unexplained rest; the parts add up to the reported input.
+  An outcome comes from the log's own turn end; "ended with a question" only
+  means that the last reply ends with a question mark. Codex commands keep
+  their own time and exit code, and the page says that the log does not name
+  the script that ran them.
 - The dashboard is served by the binary on loopback for the operator's own
   browser. It reads the index and journals on request and persists nothing
   new. Display names and prompt previews travel only to that page and to
@@ -234,7 +242,7 @@ The [roadmap](ROADMAP.md) tracks the stage outcomes and acceptance checks.
   `--` ends Lens option parsing. Other native programs launch without a
   recording. `lens watch` serves the local dashboard for existing journals;
   `lens` with no command opens the terminal viewer, which also covers
-  timing recordings. The dashboard takes no command options; the period,
+  timing recordings. Its only command option is the local port; the period,
   client and session are chosen in the browser.
 - An opt-in launch uses the installed client's authentication, permissions and
   terminal. The ephemeral Lens receiver listens on loopback and persists
@@ -383,6 +391,8 @@ or the SQLite index. It serves the operator's own agent on the same machine.
 - src/titles.rs reads client titles and derives display previews in memory.
 - src/messages.rs estimates per-message context for the dashboard in memory.
 - src/overview.rs derives the period overview figures from the index.
+- src/story.rs derives one session as iterations, calls and context by
+  destination, in memory.
 - src/web.rs serves the loopback dashboard and its JSON API; its pages and
   components come from design/dashboard.
 - src/mcp.rs serves `lens mcp`: stdio JSON-RPC and bounded projections of

@@ -4,6 +4,11 @@
 
 - Include Claude and Codex sessions when a profile links its journal directory
   directly to the default location.
+- Open `lens watch` on a new page. A session is now a line of iterations: one
+  prompt and everything the agent did for it. Pauses, named compactions and
+  what filled the context sit on the same timeline. Overview and the earlier
+  session views stay available from the top bar.
+- Add `lens watch --port` to choose the local port.
 
 ## [0.4.4] - 2026-12-10
 

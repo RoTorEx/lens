@@ -37,8 +37,8 @@ const names = tokenNames(tokens);
 
 // Components and scripts use tokens only.
 const problems = [];
-const styles = ['components.css', 'beta.css'];
-const scripts = ['lens.js', 'beta.js'];
+const styles = ['components.css', 'beta.css', 'dash.css'];
+const scripts = ['lens.js', 'beta.js', 'dash.js', 'home.js'];
 for (const file of styles) {
   const css = read(file).replace(/\/\*[\s\S]*?\*\//g, '');
   for (const [, literal] of css.matchAll(/(#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?|oklch)\()/g)) problems.push(`${file}: raw colour ${literal}`);
