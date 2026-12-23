@@ -18,6 +18,7 @@ use tiktoken_rs::o200k_base_singleton;
 use crate::detail::{self, Attribution, ToolMark, estimate_text};
 use crate::index::{Request, Session};
 use crate::journal::{self, Client, Frame, providers};
+use crate::mask::mask;
 use crate::messages::{Item, Kind, Ordered};
 use crate::overview::IDLE_GAP_MS;
 use crate::snapshot::Snapshot;
@@ -196,7 +197,10 @@ fn target(tool: &str, description: &str, to: usize) -> String {
 
 pub struct Call {
     pub key: String,
+    /// The log's own ID and the records that hold the call and its result.
+    pub id: String,
     pub offset: i64,
+    pub result: Option<i64>,
     pub at: Option<i64>,
     pub took: Option<i64>,
     pub failed: Option<bool>,
@@ -715,12 +719,12 @@ impl Story {
             ])).collect::<Vec<_>>(),
             "iterations": self.iterations.iter().map(|iteration| json!({
                 "from": iteration.from, "to": iteration.to, "at": iteration.at, "end": iteration.end,
-                "text": iteration.text, "by": iteration.by, "state": iteration.state.id(),
-                "outcome": iteration.outcome,
+                "text": mask(&iteration.text).0, "by": iteration.by, "state": iteration.state.id(),
+                "outcome": iteration.outcome.as_deref().map(|text| mask(text).0),
             })).collect::<Vec<_>>(),
             "calls": self.calls.iter().map(|call| json!({
                 "key": call.key, "at": call.at, "took": call.took, "failed": call.failed,
-                "exit": call.exit, "to": CLASS_IDS[call.to], "target": call.target,
+                "exit": call.exit, "to": CLASS_IDS[call.to], "target": mask(&call.target).0,
                 "request": call.request, "sent": call.sent, "returned": call.returned,
                 "in": call.first_read, "reads": call.reads,
             })).collect::<Vec<_>>(),
@@ -804,7 +808,10 @@ fn calls(
             let to = labelled_destination(tool, &call.tool.description);
             calls.push(Call {
                 key: digest(&call.id),
-                offset: mark.map_or(-1, |mark| mark.offset),
+                // Antigravity numbers its calls inside the request record.
+                offset: mark.map_or(requests[request].offset, |mark| mark.offset),
+                result: mark.and_then(|mark| mark.result_offset),
+                id: call.id.clone(),
                 at: mark.and_then(|mark| mark.at).or(requests[request].at),
                 took: mark.and_then(|mark| Some(mark.end? - mark.at?).filter(|&ms| ms >= 0)),
                 failed,
@@ -836,7 +843,9 @@ fn calls(
             });
         calls.push(Call {
             key: digest(&format!("{}:{}", item.id, item.offset)),
+            id: item.id.clone(),
             offset: item.offset,
+            result: Some(item.offset),
             at: item.at,
             took: item.took,
             failed: item.failed,

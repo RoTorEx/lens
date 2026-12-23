@@ -50,6 +50,10 @@ and the session view, `home.js` the table, the charts and the router,
 - **Context**: each request's input split into instructions, results by
   destination, messages and the unexplained rest. The parts always add up to
   the reported input: estimates carry `~`, and an overshoot scales them down.
+- **Calls**: every call of the iteration in order, compactions between them.
+  An open call takes the right half, and its request is marked on the
+  timeline. Data: `/api/call`, asked for once per opened call and dropped on
+  close. What a log does not record is named, never shown as zero.
 - **States**: loading, no usage counters, journal unavailable, one iteration,
   more iterations than fit (a strip scrolls, or all fit at once), no failure
   flags in the log (shown as a dash, not as zero).
@@ -74,7 +78,9 @@ reviewed proposal; the frames below run the production renderer.
 | --- | --- |
 | home, home-dark | Home with the sessions of an invented studio |
 | iterations, iterations-dark | One session: timeline, iteration line and table |
-| iteration, iteration-dark | One iteration with its context before a compaction |
+| iteration, iteration-dark | One iteration with its calls |
+| call, call-dark | One open call with a hidden value and an error |
+| context, context-dark | What filled the context of one iteration |
 | iterations-many, iterations-many-dark | Forty iterations with the scrolling strip |
 | sessions | Light theme, last 7 days, newest last request first, automated reviews hidden |
 | sessions-dark | The same in the dark theme |

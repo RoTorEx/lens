@@ -119,6 +119,26 @@
       "id": "iterations-many-dark",
       "name": "Session \u00b7 forty iterations \u00b7 dark",
       "file": "iterations-many-dark.html"
+    },
+    {
+      "id": "call",
+      "name": "Session \u00b7 one open call \u00b7 light",
+      "file": "call.html"
+    },
+    {
+      "id": "call-dark",
+      "name": "Session \u00b7 one open call \u00b7 dark",
+      "file": "call-dark.html"
+    },
+    {
+      "id": "context",
+      "name": "Session \u00b7 context of one iteration \u00b7 light",
+      "file": "context.html"
+    },
+    {
+      "id": "context-dark",
+      "name": "Session \u00b7 context of one iteration \u00b7 dark",
+      "file": "context-dark.html"
     }
   ]
 }

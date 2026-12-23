@@ -21,6 +21,7 @@ use crate::detail;
 use crate::facts::Reader;
 use crate::index::{Index, Request, Session, SessionLookupError};
 use crate::journal::{Client, Discovery};
+use crate::mask::mask;
 use crate::messages::{Kind, Ordered};
 use crate::snapshot::Snapshot;
 use crate::story::{Parts, Story};
@@ -103,6 +104,7 @@ enum SelectionError {
     SessionIdRequired,
     JournalUnavailable,
     RequestUnavailable,
+    CallUnavailable,
     SessionChanged,
 }
 
@@ -114,6 +116,9 @@ impl std::fmt::Display for SelectionError {
                 "The session journal is unavailable. Refresh Sessions to find its current location."
             }
             Self::RequestUnavailable => "The selected request is unavailable.",
+            Self::CallUnavailable => {
+                "This call is no longer in the log. Refresh the session and open it again."
+            }
             Self::SessionChanged => "The session changed. Refresh it before reopening the request.",
         })
     }
@@ -241,6 +246,7 @@ impl App {
             }),
             "/api/home" => self.api(|app| app.home_data(&query)),
             "/api/facts" => self.api(|app| app.facts(&query)),
+            "/api/call" => self.api(|app| app.call(&query)),
             "/api/story" => self.api(|app| {
                 let id = query.get("id").map(String::as_str).unwrap_or_default();
                 app.story(id)
@@ -261,6 +267,7 @@ impl App {
                     Some(SelectionError::SessionIdRequired) => Some((400, "session-id-required")),
                     Some(SelectionError::JournalUnavailable) => Some((404, "journal-unavailable")),
                     Some(SelectionError::RequestUnavailable) => Some((404, "request-unavailable")),
+                    Some(SelectionError::CallUnavailable) => Some((404, "call-unavailable")),
                     Some(SelectionError::SessionChanged) => Some((409, "session-changed")),
                     None => match error.downcast_ref::<SessionLookupError>() {
                         Some(SessionLookupError::Missing(_)) => Some((404, "session-unavailable")),
@@ -321,7 +328,8 @@ impl App {
             sessions.push(json!({
                 "id": session.key,
                 "short": session.short_id(),
-                "name": titles.get(&session.key).cloned().unwrap_or_else(|| session.project().to_owned()),
+                "name": titles.get(&session.key)
+                    .map_or_else(|| session.project().to_owned(), |name| mask(name).0),
                 "project": project,
                 "client": session.client.id(),
                 "model": session.model,
@@ -614,14 +622,41 @@ impl App {
         value["name"] = json!(
             titles
                 .get(&session.key)
-                .cloned()
-                .unwrap_or_else(|| session.project().to_owned())
+                .map_or_else(|| session.project().to_owned(), |name| mask(name).0)
         );
         value["project"] = json!(self.project(session.cwd.as_deref()));
         value["client"] = json!(session.client.id());
         value["model"] = json!(session.model);
         value["now"] = json!(Utc::now().timestamp_millis());
         Ok(value)
+    }
+
+    /// The input and output of one call, read from the log now. The text is
+    /// masked, sent to this page only and not kept.
+    fn call(&mut self, query: &HashMap<String, String>) -> Result<Value> {
+        let id = query
+            .get("id")
+            .filter(|id| !id.is_empty())
+            .ok_or(SelectionError::SessionIdRequired)?;
+        let wanted = query.get("call").map_or("", String::as_str);
+        let key = self.find(id)?;
+        // A growing log keeps its records, so an opened story stays usable.
+        let known = |app: &Self| {
+            app.stories
+                .get(&key)
+                .and_then(|(_, story)| story.calls.iter().position(|call| call.key == wanted))
+        };
+        let place = match known(self) {
+            Some(place) => place,
+            None => {
+                self.story(&key)?;
+                known(self).ok_or(SelectionError::CallUnavailable)?
+            }
+        };
+        let session = self.index.session(&key)?;
+        let call = &self.stories[&key].1.calls[place];
+        crate::call::open(&session, &session.path, call)?
+            .ok_or_else(|| SelectionError::CallUnavailable.into())
     }
 
     /// Lifetime figures of one session, as on Overview.

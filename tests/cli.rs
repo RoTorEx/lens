@@ -2825,6 +2825,83 @@ fn home_totals_agree_with_the_session_list_and_the_story() {
     assert_eq!(week["sessions"], json!([]));
 }
 
+fn call_of(port: u16, address: &str, session: &str, target: &str) -> Value {
+    let story = dashboard_json(port, address, &format!("/api/story?id={session}"));
+    let calls = story["calls"].as_array().unwrap();
+    let call = calls.iter().find(|c| c["target"] == target).unwrap();
+    let key = call["key"].as_str().unwrap();
+    dashboard_json(port, address, &format!("/api/call?id={session}&call={key}"))
+}
+
+#[test]
+fn an_opened_call_shows_its_text_masked_and_leaves_no_copy() {
+    let fixture = Fixture::new();
+    // Built from parts, so that no scanner takes this file for a leak.
+    let secret = format!("{}{}", "ghp_", "aB3dE5fG7hJ9kL1mN2pQ4rS6tU8vW0xY9z");
+    let mut journal = orchard_journal();
+    journal[1]["message"]["content"][0]["input"] =
+        json!({"command": format!("GH_TOKEN={secret} git status"), "description":"Look"});
+    journal[2]["message"]["content"][0]["content"] = json!([{"type":"text","text": format!("three trees\npassword: plumtree {secret}")},
+            {"type":"image","source":{"data":"AAAA"}}]);
+    let path = fixture.journal(".claude/projects/demo/orchard.jsonl", &journal);
+    let before = std::fs::read(&path).unwrap();
+    let (_server, port, address) = watch(&fixture);
+    let call = call_of(port, &address, "claude%3Aorchard", "git status");
+    let input = call["input"]["text"].as_str().unwrap();
+    let output = call["output"]["text"].as_str().unwrap();
+    assert!(
+        input.starts_with("command: GH_TOKEN=█") && input.contains("git status"),
+        "{input}"
+    );
+    assert!(output.starts_with("three trees\npassword: █"), "{output}");
+    assert!(output.ends_with("[Picture. Lens does not show it.]"));
+    assert_eq!(
+        (&call["input"]["hidden"], &call["output"]["hidden"]),
+        (&json!(1), &json!(2))
+    );
+    assert!(!call.to_string().contains(&secret[4..20]));
+
+    // Nothing of it stays: neither in the log nor in the index.
+    settled_home(port, &address);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    for entry in std::fs::read_dir(
+        fixture
+            .index()
+            .path()
+            .map(Path::new)
+            .unwrap()
+            .parent()
+            .unwrap(),
+    )
+    .unwrap()
+    .flatten()
+    .filter(|entry| entry.path().is_file())
+    {
+        let stored = std::fs::read(entry.path()).unwrap();
+        let text = String::from_utf8_lossy(&stored);
+        assert!(!text.contains("three trees") && !text.contains("plumtree"));
+    }
+
+    // A call without a result has no output; an unknown call is an error.
+    let open = call_of(port, &address, "claude%3Aorchard", "ls");
+    assert_eq!(
+        (&open["input"]["text"], &open["output"]),
+        (&json!("ls"), &Value::Null)
+    );
+    let missing = http_get(port, &address, "/api/call?id=claude%3Aorchard&call=nope");
+    assert_eq!(missing.0, 404);
+    // Another site cannot reach it through a name that points here.
+    assert_eq!(
+        http_get(
+            port,
+            "evil.example",
+            "/api/call?id=claude%3Aorchard&call=nope"
+        )
+        .0,
+        403
+    );
+}
+
 /// Home after every journal of the period has been read.
 fn settled_home(port: u16, address: &str) -> Value {
     for _ in 0..200 {

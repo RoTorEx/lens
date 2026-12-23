@@ -176,7 +176,7 @@ const story = (id) => {
   const s = SESSIONS.find((x) => sid(x) === id);
   if (!s) throw new Error("No such session on the board");
   return {
-    id, name: s.title, project: s.project, client: id.split(":")[0], model: s.model, now, idleGapMs: PAUSE_MS, linked: !codex(s), classes: CLASSES,
+    id, name: s.title, project: s.project, client: id.split(":")[0], model: s.model, now, idleGapMs: PAUSE_MS, linked: !codex(s), recordsCalls: true, classes: CLASSES,
     lastEvent: ms(s, s.end), cuts: s.reqs.filter((q) => q.cut).map((q) => q.i),
     requests: s.reqs.map((q) => { const known = Object.entries(q.by).reduce((a, [k, v]) => a + (k === "gap" ? 0 : v), 0); return [ms(s, q.at), q.ctx, q.ctx - q.fresh, q.out, CLASSES.map((k) => k === "gap" ? q.ctx - known : q.by[k] || 0)]; }),
     iterations: s.prompts.map((p) => ({ from: p.from, to: p.to, at: ms(s, p.at), end: ms(s, p.at + p.dur), text: p.text, by: p.wake ? "task" : "you", state: p.state === "live" ? "open" : p.state, outcome: p.outcome })),
@@ -200,5 +200,12 @@ const home = (period = "7d") => {
   }).filter((s) => s.slots.length);
   return { now, period, since, slotMs: SLOT, slotFields: FIELDS, ordinals: ORDINALS, sessions, factFields: ["its", "calls", "failed", "judged"], classes: CLASSES, pending: 0, empty: 0, unreadable: 0, roots: 2 };
 };
-window.LensFixture = Object.assign(window.LensFixture || {}, { story: async (id) => story(id), home: async ({ period } = {}) => home(period) });
+// Like the server: masked text of one call and the number of hidden values.
+const callOf = (id, k) => {
+  const s = SESSIONS.find((x) => sid(x) === id), c = s && s.calls.find((x) => key(s, x) === k);
+  if (!c) throw new Error("No such call on the board");
+  const t = callText(c), part = (text) => ({ text, hidden: (text.match(/\u2588+/g) || []).length, bytes: text.length, cut: false });
+  return { key: k, input: part(t.input), output: part(t.lines.join("\n")) };
+};
+window.LensFixture = Object.assign(window.LensFixture || {}, { call: async (id, k) => callOf(id, k), story: async (id) => story(id), home: async ({ period } = {}) => home(period) });
 })();

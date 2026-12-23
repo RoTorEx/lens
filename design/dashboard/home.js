@@ -463,18 +463,24 @@
   const message = (title, body, extra = '') => `<div class="dx-msg"><strong>${esc(title)}</strong><p>${esc(body)}</p>${extra}</div>`;
 
   // ---------------------------------------------------------------- routes
-  // "#", "#s/<id>", "#s/<id>/i5". The browser's Back works everywhere.
+  // "#", "#s/<id>", "#s/<id>/i5", "#s/<id>/c12". The browser's Back works everywhere.
   const read = () => {
-    const m = location.hash.match(/^#s\/([^/]+)(?:\/i(\d+))?$/);
-    return m ? { id: decodeURIComponent(m[1]), it: m[2] ? m[2] - 1 : null } : { id: null, it: null };
+    const m = location.hash.match(/^#s\/([^/]+)(?:\/([ic])(\d+))?$/);
+    if (!m) return { id: null, it: null, call: null };
+    return { id: decodeURIComponent(m[1]), it: m[2] === 'i' ? m[3] - 1 : null, call: m[2] === 'c' ? m[3] - 1 : null };
   };
   const stories = new Map();
   let shown = null;
   function route() {
     const next = read();
     const was = { ...ST };
-    if (next.id !== was.id) Object.assign(ST, { more: false, tab: 'ctx', sx: null, fit: false });
-    if (next.id !== was.id || next.it !== was.it) ST.pt = null;
+    if (next.id !== was.id) Object.assign(ST, { more: false, tab: app.dataset.tab || 'calls', sx: null, fit: false });
+    // A call belongs to the iteration of the request that ran it.
+    const known = stories.get(next.id);
+    if (next.call !== null && known) {
+      if (!known.calls[next.call]) next.call = null; else next.it = known.reqs[known.calls[next.call].request].p;
+    }
+    if (next.id !== was.id || next.it !== was.it) Object.assign(ST, { pt: null, bad: false });
     Object.assign(ST, next);
     if (next.id !== null && was.id === null) HOME.top = $('#dx-scroll')?.scrollTop || 0;
     $('#dx-home').hidden = next.id !== null;
@@ -497,7 +503,16 @@
     }
     if (stories.has(next.id)) { draw(); focusBack(was); } else load(next.id);
   }
+  const reveal = (el) => {
+    const box = el?.closest('.dx-col');
+    if (!box) return;
+    const a = el.getBoundingClientRect();
+    const b = box.getBoundingClientRect();
+    if (a.top < b.top + 40 || a.bottom > b.bottom - 24) box.scrollTop += a.top - b.top - b.height * 0.35;
+  };
   const focusBack = (was) => {
+    const row = ST.call !== null ? $(`#dx-c${ST.call + 1}`) : was.call !== null && was.id === ST.id && was.it === ST.it ? $(`#dx-c${was.call + 1}`) : null;
+    if (row) { reveal(row); if (ST.call === null) row.focus({ preventScroll: true }); return; }
     if (ST.it === null && was.id === ST.id && was.it !== null) {
       const row = $(`#it${was.it + 1}`);
       row?.scrollIntoView({ block: 'nearest' });
@@ -516,7 +531,7 @@
       if (ST.id === id) el.innerHTML = `${D.crumbs(null, null, null)}${message('Lens could not open this session', error.message, '<a class="lx-btn" href="#">All sessions</a>')}`;
       return;
     }
-    if (ST.id === id) draw();
+    if (ST.id === id) { draw(); focusBack({ ...ST }); }
   }
   function draw() {
     const s = stories.get(ST.id);
@@ -526,13 +541,15 @@
     document.title = `Lens · ${s.name}`;
     if (!s.prompts.length) { el.innerHTML = `${D.crumbs(s)}${message('No requests in this log', 'Lens found the session, but its log has no usage counters.')}`; return; }
     if (ST.it !== null && !s.prompts[ST.it]) ST.it = null;
+    if (ST.call !== null) { if (s.calls[ST.call]) ST.it = s.reqs[s.calls[ST.call].request].p; else ST.call = null; }
     const p = ST.it === null ? null : s.prompts[ST.it];
+    const c = ST.call === null ? null : s.calls[ST.call];
     const active = document.activeElement;
     const focus = shown === s && el.contains(active) && (active.id ? `#${active.id}` : active.dataset.a ? `[data-a="${CSS.escape(active.dataset.a)}"]` : active.getAttribute('aria-label') ? `[aria-label="${CSS.escape(active.getAttribute('aria-label'))}"]` : null);
     const keep = {};
     $$('[data-keep]', el).forEach((x) => { keep[x.dataset.keep] = x.scrollTop; });
-    el.innerHTML = `${D.crumbs(s, p, null)}${D.sessionHtml(s, p)}`;
-    D.afterSession(s, p);
+    el.innerHTML = `${D.crumbs(s, p, c)}${D.sessionHtml(s, p, c)}`;
+    D.afterSession(s, p, c);
     $$('[data-keep]', el).forEach((x) => { x.scrollTop = keep[x.dataset.keep] || 0; });
     if (focus) $(focus, el)?.focus({ preventScroll: true });
     shown = s;
@@ -646,7 +663,7 @@
     if (e.key === 'Escape' && HOME.pop) { HOME.pop = false; drawHome(); $('#dx-fbtn').focus(); return; }
     if (e.key === 'Escape' && tip.style.display === 'block') { showTip(0, 0, ''); return; }
     if (/INPUT|SELECT/.test(t.tagName) || e.metaKey || e.ctrlKey || e.altKey || ST.id === null || !view.s) return;
-    if (e.key === 'Escape') { go(ST.it !== null ? D.base(view.s) : '#'); return; }
+    if (e.key === 'Escape') { go(ST.call !== null ? `${D.base(view.s)}/i${ST.it + 1}` : ST.it !== null ? D.base(view.s) : '#', ST.call !== null); return; }
     const d = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
     const h = d && !t.closest?.('#dx-tsc') && D.stepTo(d);
     if (h) { e.preventDefault(); go(h, true); }
@@ -662,6 +679,7 @@
   let timer;
   addEventListener('resize', () => { clearTimeout(timer); timer = setTimeout(() => (ST.id === null ? drawHome() : draw()), 80); });
   addEventListener('hashchange', route);
+  if (app.dataset.tab) ST.tab = app.dataset.tab;
   if (app.dataset.open && !location.hash) history.replaceState(null, '', location.pathname + location.search + app.dataset.open);
   route();
   loadHome();

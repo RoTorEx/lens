@@ -31,7 +31,7 @@ window.Dash = (() => {
     if (m >= 60) return `${Math.floor(m / 60)}h${m % 60 ? ` ${m % 60}m` : ''}`;
     return m ? `${m}m` : `${Math.max(1, Math.round(ms / 1e3))}s`;
   };
-  const took = (ms) => (ms == null ? 'not logged' : ms < 100 ? '<0.1s' : ms >= MIN ? span(ms)
+  const took = (ms) => (ms == null ? 'not logged' : ms < 100 ? '<0.1s' : ms >= 10 * MIN ? span(ms) : Math.round(ms / 1e3) >= 60 ? `${Math.floor(Math.round(ms / 1e3) / 60)}m ${Math.round(ms / 1e3) % 60}s`
     : ms >= 1e4 ? `${Math.round(ms / 1e3)}s` : `${(ms / 1e3).toFixed(1)}s`);
   const midnight = (at) => new Date(at).setHours(0, 0, 0, 0);
   const daysAgo = (at, now) => Math.round((midnight(now) - midnight(at)) / 864e5);
@@ -107,6 +107,7 @@ window.Dash = (() => {
   const api = {
     home: (q) => (fixture ? fixture.home(q) : getJson(`/api/home?${new URLSearchParams(q)}`)),
     facts: (q) => getJson(`/api/facts?${new URLSearchParams(q)}`),
+    call: (id, call) => (fixture ? fixture.call(id, call) : getJson(`/api/call?${new URLSearchParams({ id, call })}`)),
     story: (id) => (fixture ? fixture.story(id) : getJson(`/api/story?${new URLSearchParams({ id })}`)),
   };
 
@@ -147,9 +148,11 @@ window.Dash = (() => {
   };
 
   // ---------------------------------------------------------------- state
-  // `it` is an iteration index, `call` a call key, `pt` the request whose
-  // context is open.
-  const ST = { id: null, it: null, call: null, pt: null, tab: 'ctx', sx: null, fit: false, more: false };
+  // `it` is an iteration index, `call` a call number from 0, `pt` the request
+  // whose context is open, `bad` the filter for failed calls.
+  const ST = { id: null, it: null, call: null, pt: null, tab: 'calls', bad: false, sx: null, fit: false, more: false };
+  // The text of the open call. It is dropped when the call is closed.
+  const OPEN = { key: null, data: null, error: null, full: false };
   const view = { s: null, root: null, go: () => {}, draw: () => {} };
   const base = (s) => `#s/${encodeURIComponent(s.id)}`;
 
@@ -403,6 +406,7 @@ window.Dash = (() => {
     return out;
   };
   const held = (s, i) => s.calls.filter((c) => c.reads && c.returned && c.in <= i && c.in + c.reads > i);
+  const callHref = (s, c) => `${base(s)}/c${c.n + 1}`;
   const treemap = (s, i, W, H) => {
     const q = s.reqs[i];
     const inside = held(s, i);
@@ -428,11 +432,12 @@ window.Dash = (() => {
       }).join('')}</div>`;
     }).join('')}</div>`;
   };
-  const cell = (s, b, at, fill) => `<span class="dx-mc" style="${at};${fill}" data-tip="${esc(b.c.target)}, ~${fmt(b.c.returned)}\nCalled at ${clock(b.c.at)}">${b.w > 46 && b.h > 17 ? `<span class="dx-cut1">${b.c.failed ? '✕ ' : ''}${esc(b.c.target)}</span>${b.h > 33 ? `<span class="dx-num">~${fmt(b.c.returned)}</span>` : ''}` : ''}</span>`;
+  const cell = (s, b, at, fill) => `<a class="dx-mc${ST.call === b.c.n ? ' dx-on' : ''}" href="${callHref(s, b.c)}"${ST.call !== null ? ' data-swap' : ''} aria-label="Open call ${esc(b.c.target)}" style="${at};${fill}" data-tip="${esc(b.c.target)}, ~${fmt(b.c.returned)}\nCalled at ${clock(b.c.at)}. Click to open">${b.w > 46 && b.h > 17 ? `<span class="dx-cut1">${b.c.failed ? '✕ ' : ''}${esc(b.c.target)}</span>${b.h > 33 ? `<span class="dx-num">~${fmt(b.c.returned)}</span>` : ''}` : ''}</a>`;
 
   // ---------------------------------------------------------------- places
   const stepTo = (d) => {
     const { s } = view;
+    if (ST.call !== null) return s.calls[ST.call + d] ? callHref(s, s.calls[ST.call + d]) : null;
     if (ST.it !== null) return s.prompts[ST.it + d] ? `${base(s)}/i${ST.it + d + 1}` : null;
     return null;
   };
@@ -502,8 +507,85 @@ window.Dash = (() => {
     return `<div class="dx-mo">${moments(p).map(([n, j]) => `<button class="dx-opt" type="button" aria-pressed="${i === j}" ${act(`m${j}`, () => { ST.pt = j; view.draw(); })}>${n}</button>`).join('')}<span class="lx-muted"><b class="dx-ink1">${fmt(q.ctx)}</b> in context at ${clock(q.at)}, request ${q.i + 1} of ${s.reqs.length}. Sizes with ~ are estimates.</span></div><div id="dx-tm"></div>`;
   };
 
+  // ---------------------------------------------------------------- calls
+  const onlyBad = (s) => ST.bad && (ST.call === null || s.calls[ST.call].failed);
+  const callRow = (s, c, max) => `<a class="dx-cr${ST.call === c.n ? ' dx-on' : ''}" id="dx-c${c.n + 1}" href="${callHref(s, c)}"${ST.call !== null ? ' data-swap' : ''}${ST.call === c.n ? ' aria-current="true"' : ''}><span class="dx-num lx-muted">${clock(c.at)}</span><span class="dx-cut1">${swatch(c.to)}${DEST[c.to]}</span><span class="dx-cut1 dx-nm">${c.failed ? '<span class="dx-bad">✕ failed</span> ' : ''}${esc(c.target)}</span><span class="dx-num">${c.took == null ? '–' : took(c.took)}</span>${bar(c.returned || 0, max, c.to, 5)}<span class="dx-num">${c.returned == null ? '–' : `~${fmt(c.returned)}`}</span></a>`;
+  const callsView = (s, p) => {
+    if (!p.calls.length) return `<p class="dx-none">${s.recordsCalls ? 'The agent called nothing in this iteration.' : `${client(s.client)} does not log its calls.`}</p>`;
+    const max = Math.max(1, ...p.calls.map((c) => c.returned || 0));
+    const bad = onlyBad(s);
+    const gaps = [p.calls.every((c) => c.took == null) && 'how long a call took', s.failed == null && 'whether it failed', p.calls.every((c) => c.returned == null) && 'what it returned'].filter(Boolean);
+    return `${gaps.length ? `<p class="dx-note">This log does not say ${gaps.join(' or ')}.</p>` : ''}<div class="dx-cr dx-hd"><span>Time</span><span>Where</span><span>What</span><span class="dx-num">Took</span><span></span><span class="dx-num">Returned</span></div>${s.reqs.slice(p.from, p.to + 1).map((q) => `${q.cut ? `<p class="dx-cutn"><b>${cutText(q)}</b> at ${clock(q.at)}. The same iteration goes on.</p>` : ''}${q.calls.filter((c) => !bad || c.failed).map((c) => callRow(s, c, max)).join('')}`).join('')}`;
+  };
+  const callTools = (s, p) => (p.failed ? `<button class="dx-fb" type="button" aria-pressed="${!!onlyBad(s)}" ${act('bad', () => { ST.bad = !onlyBad(s); view.draw(); })}>${onlyBad(s) ? `Show all ${plural(p.calls.length, 'call')}` : `Show only the ${p.failed} failed`}</button>` : '');
+  // What the log ties this call to.
+  const sits = (s, c) => {
+    const of = `request ${c.request + 1} of ${s.reqs.length}`;
+    if (!s.linked) return `Ran at ${of}. ${client(s.client)} does not log which script ran it.`;
+    const mates = s.reqs[c.request].calls.filter((x) => x !== c);
+    const shown = mates.slice(0, 6).map((x) => `<a href="${callHref(s, x)}" data-swap>${esc(x.target)}</a>`).join(', ');
+    return `Sent by ${of}${mates.length ? `, together with ${shown}${mates.length > 6 ? ` and ${mates.length - 6} more` : ''}` : ''}.`;
+  };
+  const stayed = (s, c) => {
+    if (!s.linked || !c.returned) return '';
+    if (!c.reads) {
+      const next = s.reqs[c.request + 1];
+      if (s.client !== 'claude') return 'The log does not show when the model read this result.';
+      return !next ? 'No later request in the log has read this result.' : next.cut ? 'Compacted away before the model could read it.' : 'The log does not show when the model read this result.';
+    }
+    const after = s.reqs[c.in + c.reads];
+    return `Stayed in the context for ${plural(c.reads, 'request')}, ${after?.cut ? `until the compaction at ${clock(after.at)}` : s.live ? 'and is still there' : 'until the session ended'}. That burned ~${fmt(c.returned * c.reads)}.`;
+  };
+  const ERROR = /\b(error|failed|failure|fatal|panic(?:ked)?|exception|traceback|denied|not found|no such)\b|✗|✕/i;
+  const hiddenNote = (part) => (part?.hidden ? `${plural(part.hidden, 'value')} that look${part.hidden === 1 ? 's' : ''} like a key ${part.hidden === 1 ? 'is' : 'are'} hidden. ` : '');
+  const callText = (c) => {
+    if (OPEN.error) return `<p class="dx-note">${esc(OPEN.error)}</p>`;
+    if (!OPEN.data) return '<p class="dx-note">Reading the log…</p>';
+    const { input, output } = OPEN.data;
+    const lines = output ? output.text.replace(/\n$/, '').split('\n') : [];
+    const n = lines.length;
+    const bad = c.failed ? lines.findIndex((l) => ERROR.test(l)) : -1;
+    const row = (i) => `<li value="${i + 1}"${i === bad ? ' class="dx-err" id="dx-err"' : ''}>${esc(lines[i]) || ' '}</li>`;
+    const range = (a, b) => { let h = ''; for (let i = a; i < b; i++) h += row(i); return h; };
+    const fold = (a, b) => (b > a ? `<li class="dx-fold"><button type="button" ${act('full', () => { OPEN.full = true; view.draw(); })}>Show ${int(b - a)} more lines</button></li>` : '');
+    let body;
+    if (OPEN.full || n <= 60) body = range(0, n);
+    else if (bad >= 0) { const a = Math.max(24, bad - 6); const b = Math.min(n, Math.max(a, bad + 12)); body = range(0, 24) + fold(24, a) + range(a, b) + fold(b, n); }
+    else body = range(0, 40) + fold(40, n - 12) + range(n - 12, n);
+    const empty = !output ? 'This log does not hold the result of the call.' : !output.text ? 'The call returned no text.' : '';
+    return `<h3>Input</h3><pre class="dx-in" tabindex="0">${esc(input.text) || ' '}</pre>
+      <p class="dx-note">${hiddenNote({ hidden: input.hidden + (output?.hidden || 0) })}Lens hides what looks like a key and can miss one. The text comes from the log on this computer and is not stored or sent anywhere.</p>
+      <h3>Output${bad >= 0 ? ` <button class="dx-fb" type="button" ${act('jump', () => $('#dx-err').scrollIntoView({ block: 'center' }))}>✕ Go to line ${bad + 1}, it mentions an error</button>` : ''}</h3>
+      ${empty ? `<p class="dx-note">${empty}</p>` : `<ol class="dx-out">${body}</ol>`}
+      ${input.cut || output?.cut ? `<p class="dx-note">Only the first 1 MB of ${fmt(Math.max(input.bytes, output?.bytes || 0))} bytes is shown.</p>` : ''}`;
+  };
+  const callView = (s, c) => {
+    const lines = OPEN.data?.output?.text ? OPEN.data.output.text.replace(/\n$/, '').split('\n').length : 0;
+    const facts = [
+      ['Result', c.failed == null ? 'Not logged' : c.failed ? '<span class="dx-bad">✕ Failed</span>' : '✓ Done', c.exit != null ? `exit code ${c.exit}` : c.failed && c.to === 'shell' ? 'no exit code in this log' : ''],
+      ['Started', c.at == null ? '–' : clock(c.at, true), ''],
+      ['Took', c.took == null ? '–' : took(c.took), c.took == null ? 'not logged' : ''],
+      ['Sent', c.sent == null ? '–' : `~${fmt(c.sent)}`, 'tokens'],
+      ['Returned', c.returned == null ? '–' : `~${fmt(c.returned)}`, c.returned == null ? 'not logged' : `tokens${lines ? `, ${plural(lines, 'line')}` : ''}`],
+    ];
+    return `<article class="dx-call" aria-label="Call ${c.n + 1}"><header><h2 class="dx-cut1">${swatch(c.to)}${DEST[c.to]}, ${esc(c.target)}</h2><span class="dx-sp"></span>${steps('call')}<a class="lx-btn dx-close" href="${base(s)}/i${s.reqs[c.request].p + 1}" data-swap>Close</a></header>
+      <dl class="dx-fa">${facts.map(([a, b, d]) => `<div><dt>${a}</dt><dd>${b}${d ? `<small>${d}</small>` : ''}</dd></div>`).join('')}</dl><p class="dx-sit">${sits(s, c)}</p>${callText(c)}<p class="dx-note">${stayed(s, c)}</p></article>`;
+  };
+  // Asks for the text once per opened call.
+  const readCall = async (s, c) => {
+    if (!c) { Object.assign(OPEN, { key: null, data: null, error: null, full: false }); return; }
+    if (OPEN.key === c.key) return;
+    Object.assign(OPEN, { key: c.key, data: null, error: null, full: false });
+    let got;
+    try { got = { data: await api.call(s.id, c.key) }; } catch (error) { got = { error: error.message }; }
+    if (OPEN.key !== c.key) return;
+    Object.assign(OPEN, got);
+    view.draw();
+  };
+
   // Views of one iteration, one at a time.
   const TABS = [
+    { id: 'calls', name: (s, p) => `Calls <span class="lx-muted">${int(p.calls.length)}</span>`, body: callsView, tools: callTools },
     { id: 'ctx', name: () => 'Context', body: contextView },
   ];
   const tabOf = () => TABS.find((t) => t.id === ST.tab) || TABS[0];
@@ -511,12 +593,13 @@ window.Dash = (() => {
     const tab = tabOf();
     return `<div class="dx-tabs" role="tablist">${TABS.map((t) => `<button role="tab" type="button" aria-selected="${t === tab}" ${act(`t:${t.id}`, () => { ST.tab = t.id; view.draw(); })}>${t.name(s, p)}</button>`).join('')}${tab.tools ? tab.tools(s, p) : ''}</div><div class="dx-col dx-ibd" data-keep="b${p.i}${tab.id}" id="dx-ibd">${tab.body(s, p)}</div>`;
   };
-  const sessionHtml = (s, p) => `${p ? '' : about(s)}
-    <div class="dx-pad">${p ? '' : `<div class="dx-cap"><h2>Context over time</h2>${legend(s.used)}</div>`}${crowded(s) ? strip(s) : ''}<div class="dx-cw" id="dx-wv" style="height:${tall(p, null)}px"></div></div>
-    ${p ? `<section class="dx-sheet"><div class="dx-main">${iterationHead(s, p)}${iterationBody(s, p)}</div></section>`
+  const sessionHtml = (s, p, c) => `${p ? '' : about(s)}
+    <div class="dx-pad">${p ? '' : `<div class="dx-cap"><h2>Context over time</h2>${legend(s.used)}</div>`}${crowded(s) && !c ? strip(s) : ''}<div class="dx-cw" id="dx-wv" style="height:${tall(p, c)}px"></div></div>
+    ${p ? `<section class="dx-sheet${c ? ' dx-two' : ''}"><div class="dx-main">${c ? '' : iterationHead(s, p)}${iterationBody(s, p)}</div>${c ? `<aside class="dx-col dx-dr" data-keep="c${c.n}">${callView(s, c)}</aside>` : ''}</section>`
     : `<div class="dx-cap dx-pad"><h2>Iterations</h2><span class="lx-muted">Choose one here or on the line above.</span></div><div class="dx-col dx-pad dx-grow" data-keep="its" id="dx-ibd">${iterationTable(s)}</div>`}`;
-  const afterSession = (s, p) => {
-    drawTimeline(s, p, null);
+  const afterSession = (s, p, c) => {
+    readCall(s, c);
+    drawTimeline(s, p, c);
     const map = $('#dx-tm');
     if (map) map.innerHTML = treemap(s, pointOf(s, p), map.clientWidth, clamp($('#dx-ibd').clientHeight - 66, 170, 420));
   };

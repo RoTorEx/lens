@@ -78,6 +78,11 @@ from the size of incoming tool results.
   means that the last reply ends with a question mark. Codex commands keep
   their own time and exit code, and the page says that the log does not name
   the script that ran them.
+- The input and output of a call are read from its log records when it is
+  opened. They are never stored, cached or logged, and travel only to the
+  loopback page. Values that look like keys are replaced before the text
+  leaves the reader, and there is no way to show them; the page says that the
+  check can miss one. Prompts, answers and call labels pass the same check.
 - Home counts requests inside whole local days: a period of 7 days is today
   and the 6 days before it. A session that also ran earlier shows its whole
   total in a separate column. "Usual" is a straight line through the sessions
@@ -403,6 +408,8 @@ or the SQLite index. It serves the operator's own agent on the same machine.
 - src/facts.rs reads whole journals on background threads for the figures
   Home stores.
 - src/home.rs adds up the requests of a period in 15-minute slots.
+- src/call.rs reads the text of one opened call; src/mask.rs hides key-like
+  values in it.
 - src/story.rs derives one session as iterations, calls and context by
   destination, in memory.
 - src/web.rs serves the loopback dashboard and its JSON API; its pages and
