@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use tiny_http::{Header, Method, Request as HttpRequest, Response, Server, StatusCode};
 
 use crate::detail;
+use crate::facts::Reader;
 use crate::index::{Index, Request, Session, SessionLookupError};
 use crate::journal::{Client, Discovery};
 use crate::messages::{Kind, Ordered};
@@ -80,6 +81,7 @@ pub(crate) struct App {
     projects: HashMap<String, String>,
     details: HashMap<String, SessionDetail>,
     stories: HashMap<String, (crate::journal::FileStamp, Story)>,
+    reader: Reader,
 }
 
 struct SessionDetail {
@@ -177,6 +179,7 @@ impl App {
             projects: HashMap::new(),
             details: HashMap::new(),
             stories: HashMap::new(),
+            reader: Reader::new(),
         }
     }
 
@@ -237,6 +240,7 @@ impl App {
                 app.session(id)
             }),
             "/api/home" => self.api(|app| app.home_data(&query)),
+            "/api/facts" => self.api(|app| app.facts(&query)),
             "/api/story" => self.api(|app| {
                 let id = query.get("id").map(String::as_str).unwrap_or_default();
                 app.story(id)
@@ -458,7 +462,14 @@ impl App {
             &self.sources.claude,
             &self.sources.codex,
         );
-        let refresh = self.index.refresh(&discovery)?;
+        // After reading the journals the page asks again without a refresh,
+        // so the figures still belong to the listed revisions.
+        let unreadable = if query.get("settled").is_some_and(|v| v == "1") {
+            0
+        } else {
+            self.index.refresh(&discovery)?.unreadable
+        };
+        let stored = self.index.facts()?;
         let now = Utc::now().timestamp_millis();
         let period = query.get("period").map_or("7d", String::as_str);
         let since = crate::home::period_start(period, now);
@@ -466,6 +477,7 @@ impl App {
         let listed: Vec<Session> = timelines.iter().map(|(s, _, _)| s.clone()).collect();
         let titles = crate::titles::read(&self.sources.codex, &listed);
         let mut sessions = Vec::with_capacity(timelines.len());
+        let mut pending = 0;
         for (session, requests, compactions) in &timelines {
             let times = crate::home::times(requests, session.started);
             let cuts = crate::story::cuts(requests, compactions);
@@ -473,7 +485,22 @@ impl App {
             if slots.is_empty() {
                 continue;
             }
+            let mut facts = Value::Null;
+            match stored.get(&session.key) {
+                Some((revision, data)) if *revision == facts_revision(session) => {
+                    if let Some(data) = data {
+                        facts = serde_json::from_str(data)?;
+                    }
+                }
+                _ => pending += 1,
+            }
+            if let (Some(since), Some(rows)) =
+                (since, facts.get_mut("rows").and_then(Value::as_array_mut))
+            {
+                rows.retain(|row| row[0].as_i64().is_some_and(|at| at >= since));
+            }
             sessions.push(json!({
+                "facts": facts,
                 "id": session.key,
                 "name": titles.get(&session.key).cloned().unwrap_or_else(|| session.project().to_owned()),
                 "project": self.project(session.cwd.as_deref()),
@@ -501,10 +528,65 @@ impl App {
             "slotFields": crate::home::SLOT_FIELDS,
             "ordinals": crate::home::ordinals().collect::<Vec<_>>(),
             "sessions": sessions,
+            "factFields": crate::facts::FIELDS,
+            "classes": crate::story::CLASS_IDS,
+            "pending": pending,
             "empty": self.index.overview(since, None, true)?.empty,
-            "unreadable": refresh.unreadable,
+            "unreadable": unreadable,
             "roots": discovery.roots_found,
         }))
+    }
+
+    /// Reads the journals of a period that changed since their figures were
+    /// stored, a batch at a time. The page asks until nothing is pending.
+    fn facts(&mut self, query: &HashMap<String, String>) -> Result<Value> {
+        let mut save = Vec::new();
+        for done in self.reader.take() {
+            let attempts = self
+                .reader
+                .attempts
+                .entry(done.session.clone())
+                .or_default();
+            *attempts += 1;
+            if done.changed && *attempts < crate::facts::ATTEMPTS {
+                self.index.refresh_session(&done.session)?;
+                continue;
+            }
+            self.reader.attempts.remove(&done.session);
+            save.push((
+                done.session,
+                done.revision,
+                done.figures.map(|figures| figures.to_string()),
+            ));
+        }
+        if !save.is_empty() {
+            self.index.save_facts(&save)?;
+        }
+        let now = Utc::now().timestamp_millis();
+        let period = query.get("period").map_or("7d", String::as_str);
+        let since = crate::home::period_start(period, now);
+        let mut sessions = self.index.overview(since, None, true)?.sessions;
+        sessions.retain(|s| since.is_none_or(|since| s.last_request.is_none_or(|at| at >= since)));
+        let stored = self.index.facts()?;
+        let total = sessions.len();
+        sessions.retain(|session| {
+            stored
+                .get(&session.key)
+                .is_none_or(|(revision, _)| *revision != facts_revision(session))
+        });
+        let pending = sessions.len();
+        let mut jobs = Vec::new();
+        for session in &sessions {
+            if self.reader.busy() + jobs.len() >= crate::facts::QUEUE {
+                break;
+            }
+            if !self.reader.has(&session.key) {
+                let timeline = self.index.timeline(&session.key)?;
+                jobs.push((facts_revision(&timeline.0), timeline));
+            }
+        }
+        self.reader.add(&self.sources.codex, jobs);
+        Ok(json!({ "total": total, "pending": pending }))
     }
 
     /// One session as iterations, calls and the context of every request.
@@ -1002,7 +1084,7 @@ impl SessionDetail {
     }
 }
 
-fn tell(
+pub(crate) fn tell(
     codex: &Path,
     session: &Session,
     requests: Vec<Request>,
@@ -1197,6 +1279,10 @@ fn request_key(session: &str, request: &Request) -> String {
         ])
         .to_string(),
     )
+}
+
+fn facts_revision(session: &Session) -> String {
+    format!("{}:{}", crate::facts::VERSION, revision(session))
 }
 
 fn revision(session: &Session) -> String {

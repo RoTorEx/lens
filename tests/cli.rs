@@ -2825,6 +2825,61 @@ fn home_totals_agree_with_the_session_list_and_the_story() {
     assert_eq!(week["sessions"], json!([]));
 }
 
+/// Home after every journal of the period has been read.
+fn settled_home(port: u16, address: &str) -> Value {
+    for _ in 0..200 {
+        let facts = dashboard_json(port, address, "/api/facts?period=all");
+        if facts["pending"] == 0 {
+            return dashboard_json(port, address, "/api/home?period=all&settled=1");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    panic!("the journals were not read in time");
+}
+
+#[test]
+fn home_counts_calls_and_failures_like_the_story_and_stores_only_numbers() {
+    let fixture = Fixture::new();
+    fixture.journal(".claude/projects/demo/orchard.jsonl", &orchard_journal());
+    let (_server, port, address) = watch(&fixture);
+    let first = dashboard_json(port, &address, "/api/home?period=all");
+    assert_eq!(first["pending"], 1);
+    assert_eq!(first["sessions"][0]["facts"], Value::Null);
+
+    let home = settled_home(port, &address);
+    assert_eq!(home["pending"], 0);
+    let session = &home["sessions"][0];
+    assert_eq!(session["facts"]["calls"], true);
+    let rows = session["facts"]["rows"].as_array().unwrap();
+    let sum = |from: usize, to: usize| -> i64 {
+        rows.iter()
+            .flat_map(|row| &row.as_array().unwrap()[from..to])
+            .map(|v| v.as_i64().unwrap())
+            .sum()
+    };
+    assert_eq!(
+        home["factFields"],
+        json!(["its", "calls", "failed", "judged"])
+    );
+    assert_eq!([sum(1, 2), sum(2, 3), sum(3, 4), sum(4, 5)], [3, 4, 1, 3]);
+    // Input by destination adds up to the same total, and calls by
+    // destination to the same calls.
+    let classes = home["classes"].as_array().unwrap().len();
+    assert_eq!(sum(5, 5 + classes), 4_400);
+    assert_eq!(sum(5 + classes, 5 + 2 * classes), 4);
+
+    let stored: String = fixture
+        .index()
+        .query_row("SELECT data FROM session_facts", [], |row| row.get(0))
+        .unwrap();
+    assert!(
+        stored
+            .chars()
+            .all(|c| c.is_ascii_digit() || "{}[]\",:-calsrowtue".contains(c)),
+        "only numbers are stored: {stored}"
+    );
+}
+
 #[test]
 fn story_shows_codex_commands_with_their_own_time_and_exit_code() {
     let fixture = Fixture::new();

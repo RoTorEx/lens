@@ -18,8 +18,11 @@
   // ---------------------------------------------------------------- figures
   // `FL` holds the filters. A chart ignores its own filter, so the choice
   // stays visible in its place.
-  const HOME = { data: null, error: null, period: '7d', sort: ['burn', -1], rows: 200, race: false, pop: false, width: 0 };
+  const HOME = { data: null, error: null, period: '7d', sort: ['burn', -1], rows: 200, race: false, pop: false, more: false, width: 0 };
   const FL = new Map();
+  // Calls, failures and iterations come from whole logs, which Lens reads
+  // after the counters. Until then a cell says so instead of showing zero.
+  const wait = () => HOME.data.pending > 0;
   const day = () => FL.get('day')?.val;
   const inside = (at, key) => { const d = key === 'day' ? null : FL.get('day'); return !d || (at >= d.from && at < d.to); };
   const cache = new Map();
@@ -27,8 +30,8 @@
   const figures = (s, key) => {
     const id = `${key === 'day' ? 'day' : ''}|${s.id}`;
     if (cache.has(id)) return cache.get(id);
-    const f = Object.fromEntries(HOME.data.slotFields.map((k) => [k, 0]));
-    s.slots.forEach((r) => { if (inside(r.at, key)) for (const k of HOME.data.slotFields) f[k] += r[k]; });
+    const f = Object.fromEntries(HOME.data.keys.map((k) => [k, 0]));
+    s.slots.forEach((r) => { if (inside(r.at, key)) for (const k of HOME.data.keys) f[k] += r[k] || 0; });
     cache.set(id, f);
     return f;
   };
@@ -69,10 +72,24 @@
     review: () => setF('review', 'hidden', 'Without automatic reviews', (s) => !s.review),
     q: (v) => setF('q', v || null, `“${esc(v || '')}”`, (s) => `${s.name} ${s.project}`.toLowerCase().includes(v.toLowerCase())),
     size: (i) => setF('size', i, `${binName(i)} burned`, (s) => val(s) >= BINS[i] && val(s) < BINS[i + 1]),
+    failed: () => setF('failed', 'yes', 'With failed calls', (s) => figures(s).failed > 0),
     long: (n) => setF('long', n, `${n} requests or more`, (s) => s.requests >= n),
   };
 
   // ---------------------------------------------------------------- table
+  const DEST = ['shell', 'files', 'browser', 'apps', 'web', 'agents', 'other'];
+  const soon = '<span class="dx-dim" data-tip="Lens is still reading the logs">…</span>';
+  const none = (why) => `<span class="dx-dim" data-tip="${why}">–</span>`;
+  // Calls of one session, or why there is no number.
+  const counted = (s, k) => (wait() ? soon : !s.facts ? none('Lens could not read this log to the end') : !s.facts.calls ? none('This agent does not log its calls') : figures(s)[k] ? int(figures(s)[k]) : dot);
+  const failedCell = (s) => {
+    const f = figures(s);
+    if (wait() || !s.facts || !s.facts.calls) return counted(s, 'failed');
+    if (f.calls && !f.judged) return none('This log does not say whether a call failed');
+    return f.failed ? `<span class="dx-bad">✕ ${int(f.failed)}</span>` : dot;
+  };
+  const summed = (L, k) => (wait() ? soon : int(sum(L, (s) => figures(s)[k])));
+  const heat = (s, k) => { const n = figures(s)[`n_${k}`]; return n && !wait() ? `<span class="dx-heat" style="background:color-mix(in srgb,var(--colors-series1) ${Math.round(8 + 40 * Math.sqrt(n / Math.max(1, HOME.most[k])))}%,transparent)">${int(n)}</span>` : counted(s, `n_${k}`); };
   // id, name, sort value, cell, total, left aligned
   const COLS = [
     ['title', 'Session', (s) => s.name, (s) => `<a class="dx-cut1" href="${D.base(s)}">${esc(s.name)}</a>`, (L) => plural(L.length, 'session'), 1],
@@ -81,23 +98,32 @@
     ['last', 'Last request', (s) => s.last, (s) => `${dayName(s.last, HOME.data.now, true)} ${clock(s.last)}`, () => ''],
     ['active', 'Worked', (s) => figures(s).active, (s) => (figures(s).active ? span(figures(s).active) : dot), (L) => span(sum(L, (s) => figures(s).active))],
     ['requests', 'Requests', (s) => figures(s).requests, (s) => int(figures(s).requests), (L) => int(sum(L, (s) => figures(s).requests))],
+    ['its', 'Iterations', (s) => figures(s).its, (s) => (wait() ? soon : !s.facts ? none('Lens could not read this log to the end') : int(figures(s).its)), (L) => summed(L, 'its')],
+    ['calls', 'Calls', (s) => figures(s).calls, (s) => counted(s, 'calls'), (L) => summed(L, 'calls')],
+    ['failed', 'Failed', (s) => figures(s).failed, failedCell, (L) => summed(L, 'failed')],
     ['cuts', 'Compacted', (s) => figures(s).cuts, (s) => (figures(s).cuts ? int(figures(s).cuts) : dot), (L) => int(sum(L, (s) => figures(s).cuts))],
     ['burn', 'Burned', (s) => val(s), (s, L) => `<b>${fmt(val(s))}</b>${bar(val(s), L.max, 'start', 3)}`, (L) => fmt(total(L))],
     ['whole', 'Whole session', (s) => s.total, (s) => (s.total === val(s) ? dot : fmt(s.total)), () => ''],
   ];
+  const EXTRA = [
+    ['fresh', 'New', (s) => figures(s).known - figures(s).cached, (s) => (figures(s).known ? fmt(figures(s).known - figures(s).cached) : none('This log does not say what came from cache')), (L) => fmt(sum(L, (s) => figures(s).known - figures(s).cached))],
+    ['peak', 'Peak', (s) => s.peak, (s) => fmt(s.peak), () => ''],
+    ...DEST.map((k) => [`n_${k}`, D.SHORT[k], (s) => figures(s)[`n_${k}`], (s) => heat(s, k), (L) => summed(L, `n_${k}`)]),
+  ];
   // The last column appears only when a session has requests outside the
   // counted days, so that its own page shows a larger number.
-  const columns = (L) => COLS.filter((c) => c[0] !== 'whole' || L.some((s) => s.total !== val(s)));
+  const columns = (L) => [...COLS, ...(HOME.more ? EXTRA : [])].filter((c) => c[0] !== 'whole' || L.some((s) => s.total !== val(s)));
   const table = () => {
     const L = rows();
     const [key, dir] = HOME.sort;
-    const value = COLS.find((c) => c[0] === key)[2];
+    const value = [...COLS, ...EXTRA].find((c) => c[0] === key)[2];
     L.sort((a, b) => { const x = value(a); const y = value(b); return (typeof x === 'string' ? x.localeCompare(y) : x - y) * dir; });
     L.max = Math.max(1, ...L.map((s) => val(s)));
+    HOME.most = Object.fromEntries(DEST.map((k) => [k, Math.max(0, ...L.map((s) => figures(s)[`n_${k}`]))]));
     const C = columns(L);
     const head = C.map((c) => `<th class="${c[5] ? 'dx-l' : ''}"${key === c[0] ? ` aria-sort="${dir > 0 ? 'ascending' : 'descending'}"` : ''}><button type="button" ${act(`sort:${c[0]}`, () => { HOME.sort = [c[0], key === c[0] ? -dir : c[5] ? 1 : -1]; drawHome(); })}>${c[1]}${key === c[0] ? (dir > 0 ? ' ↑' : ' ↓') : ''}</button></th>`).join('');
     const shown = L.slice(0, HOME.rows);
-    return `<table class="dx-table"><thead><tr>${head}</tr></thead><tbody><tr class="dx-sum">${C.map((c) => `<td class="${c[5] ? 'dx-l' : ''}">${c[4](L)}</td>`).join('')}</tr>${shown.map((s) => `<tr class="dx-row" data-s="${esc(s.id)}" data-go="${D.base(s)}">${C.map((c) => `<td class="dx-c-${c[0]}${c[5] ? ' dx-l' : ''}">${c[3](s, L)}</td>`).join('')}</tr>`).join('')}</tbody></table>${L.length ? '' : '<p class="dx-none">No session matches. Remove a filter above.</p>'}${L.length > shown.length ? `<p class="dx-none"><button class="lx-btn" type="button" ${act('rows', () => { HOME.rows = Infinity; drawHome(); })}>Show all ${int(L.length)} sessions</button> The total above already counts them.</p>` : ''}`;
+    return `<div class="dx-th"><h2>Every session</h2><button class="lx-btn" type="button" aria-expanded="${HOME.more}" ${act('more', () => { HOME.more = !HOME.more; if (!HOME.more && EXTRA.some((c) => c[0] === key)) HOME.sort = ['burn', -1]; drawHome(); })}>${HOME.more ? 'Fewer columns' : 'More columns'}</button></div><div class="dx-ox"><table class="dx-table"><thead><tr>${head}</tr></thead><tbody><tr class="dx-sum">${C.map((c) => `<td class="${c[5] ? 'dx-l' : ''}">${c[4](L)}</td>`).join('')}</tr>${shown.map((s) => `<tr class="dx-row" data-s="${esc(s.id)}" data-go="${D.base(s)}">${C.map((c) => `<td class="dx-c-${c[0]}${c[5] ? ' dx-l' : ''}">${c[3](s, L)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>${L.length ? '' : '<p class="dx-none">No session matches. Remove a filter above.</p>'}${L.length > shown.length ? `<p class="dx-none"><button class="lx-btn" type="button" ${act('rows', () => { HOME.rows = Infinity; drawHome(); })}>Show all ${int(L.length)} sessions</button> The total above already counts them.</p>` : ''}`;
   };
 
   // ---------------------------------------------------------------- charts
@@ -109,7 +135,7 @@
 
   // 1. Which sessions burn more than usual? The usual amount is a straight
   // line through all listed sessions on logarithmic axes.
-  const work = { id: 'requests', word: 'request', of: (s) => figures(s).requests };
+  const work = { word: 'call', of: (s) => figures(s).calls };
   const ABOVE = LX(1.5);
   const usual = () => {
     const P = HOME.data.sessions.filter((s) => work.of(s) >= 5 && val(s) > 0).map((s) => [LX(work.of(s)), LX(val(s))]);
@@ -121,11 +147,13 @@
     const b = sum(P, (p) => (p[0] - mx) * (p[1] - my)) / spread;
     return (n) => my + b * (LX(n) - mx);
   };
+  const progress = () => (HOME.done ? `Read ${int(HOME.done[0])} of ${int(HOME.done[1])} logs.` : 'Reading the logs…') + ' Lens keeps the numbers, so the next time is quick.';
   const over = (s, fit) => (fit && work.of(s) >= 5 && val(s) > 0 ? LX(val(s)) - fit(work.of(s)) : 0);
   const scatter = (W, H) => {
     const [l, t, b] = [46, 20, 34];
     const w = W - l - 16;
     const h = H - t - b;
+    if (wait()) return `<div class="dx-msg dx-read" style="height:${H}px"><strong>Counting the calls</strong><p id="dx-prog">${progress()}</p></div>`;
     const show = rows('box').filter((s) => val(s) > 0 && work.of(s) > 0);
     if (!show.length) return empty(W, H);
     const pass = new Set(rows());
@@ -341,12 +369,13 @@
 
   // ---------------------------------------------------------------- answers
   const KEY = () => { const has = new Set(HOME.data.sessions.map((s) => s.client)); return `<span class="dx-key">${has.has('claude') ? '<svg width="11" height="11"><circle cx="5.5" cy="5.5" r="4.5"/></svg> Claude Code ' : ''}${has.has('codex') ? '<svg width="13" height="13"><path d="M6.5,0L13,6.5L6.5,13L0,6.5Z"/></svg> Codex ' : ''}${[...has].some((c) => c !== 'claude' && c !== 'codex') ? '<svg width="11" height="11"><rect x="1" y="1" width="9" height="9"/></svg> other agents' : ''}</span>`; };
+  const without = () => { const n = rows().filter((s) => !work.of(s)).length; return n ? ` ${plural(n, 'session')} without calls ${n === 1 ? 'is' : 'are'} only in the table.` : ''; };
   const nowDays = () => raceDays().map((k) => sum(rows('day'), (s) => sum(s.slots.filter((r) => r.at >= k.from && r.at < Math.min(k.to, k.from + HOME.data.now - midnight(HOME.data.now))), (r) => r.burn)));
   const CH = {
     scatter: {
       q: () => 'Which sessions burn more than usual?', f: scatter,
-      a: () => { const fit = usual(); if (!fit) return 'Too few sessions to say what is usual'; const n = rows().filter((s) => over(s, fit) >= ABOVE).length; return n ? `${plural(n, 'session')} well above the line` : 'None of them stands out'; },
-      n: () => `Each mark is a session. The dashed line is usual for that many ${work.word}s, dark marks burned at least 1.5 times as much. Click to open, drag a box to filter. ${KEY()}`,
+      a: () => { if (wait()) return 'Not known yet'; const fit = usual(); if (!fit) return 'Too few sessions to say what is usual'; const n = rows().filter((s) => over(s, fit) >= ABOVE).length; return n ? `${plural(n, 'session')} well above the line` : 'None of them stands out'; },
+      n: () => `Each mark is a session. The dashed line is usual for that many ${work.word}s, dark marks burned at least 1.5 times as much. Click to open, drag a box to filter. ${KEY()}${wait() ? '' : without()}`,
     },
     cum: {
       q: () => (HOME.race && canRace() ? 'Is today ahead of other days?' : 'How did it add up?'), f: cumul, tools: () => (canRace() ? `<span class="dx-seg">${[[false, 'Whole period'], [true, 'Day by day']].map(([k, n]) => `<button class="dx-opt" type="button" aria-pressed="${HOME.race === k}" ${act(`race${k}`, () => { HOME.race = k; drawHome(); })}>${n}</button>`).join('')}</span>` : ''),
@@ -380,7 +409,7 @@
     d.sessions.forEach((s) => by.set(s.project, (by.get(s.project) || 0) + s.total));
     const projects = [...by].sort((a, b) => b[1] - a[1]).slice(0, 14).map(([p]) => [p, p]);
     const reviews = d.sessions.filter((s) => s.review).length;
-    return `<div class="dx-pop" id="dx-pop"><input id="dx-q" type="search" placeholder="Session or project" aria-label="Search sessions" value="${esc(FL.get('q')?.val || '')}">${pick('Project, largest first', 'project', projects, F.project)}${pick('Agent', 'agent', Object.keys(D.CLIENTS).filter((c) => d.sessions.some((s) => s.client === c)).map((c) => [c, client(c)]), F.agent)}${reviews ? `<fieldset><legend>${plural(reviews, 'automatic approval review')} by Codex</legend><button class="dx-opt" type="button" aria-pressed="${on('review', 'hidden')}" ${act('f:review', F.review)}>Leave them out</button></fieldset>` : ''}</div>`;
+    return `<div class="dx-pop" id="dx-pop"><input id="dx-q" type="search" placeholder="Session or project" aria-label="Search sessions" value="${esc(FL.get('q')?.val || '')}">${pick('Project, largest first', 'project', projects, F.project)}${pick('Agent', 'agent', Object.keys(D.CLIENTS).filter((c) => d.sessions.some((s) => s.client === c)).map((c) => [c, client(c)]), F.agent)}<fieldset><legend>Calls</legend><button class="dx-opt" type="button" aria-pressed="${on('failed', 'yes')}" ${act('f:failed', F.failed)}${wait() ? ' disabled' : ''}>With failed calls</button></fieldset>${reviews ? `<fieldset><legend>${plural(reviews, 'automatic approval review')} by Codex</legend><button class="dx-opt" type="button" aria-pressed="${on('review', 'hidden')}" ${act('f:review', F.review)}>Leave them out</button></fieldset>` : ''}</div>`;
   };
   // The charts and the table share one page. This switch stays in view and
   // scrolls between them.
@@ -455,6 +484,9 @@
       $('#dx-one').innerHTML = '';
       shown = null;
       if (HOME.data && $('#dx-scroll') && HOME.width === $('#dx-home').clientWidth) $('#dx-scroll').scrollTop = HOME.top || 0; else drawHome();
+      // The session was read later than this page and has grown since.
+      const row0 = HOME.data?.sessions.find((x) => x.id === was.id);
+      if (row0 && view.s?.id === was.id && view.s.burn !== row0.total) loadHome();
       if (was.id !== null) {
         $$('.dx-last').forEach((x) => x.classList.remove('dx-last'));
         const row = $(`.dx-row[data-s="${CSS.escape(was.id)}"]`);
@@ -526,20 +558,53 @@
     root.dataset.theme = theme() === 'dark' ? 'light' : 'dark';
     try { sessionStorage.setItem(THEME, root.dataset.theme); } catch { /* storage unavailable */ }
   };
+  // Home's own counters and the figures from whole logs share the slots.
+  const settle = (d) => {
+    d.keys = [...d.slotFields.slice(1), ...d.factFields, ...d.classes.flatMap((c) => [`b_${c}`, `n_${c}`])];
+    const names = ['at', ...d.factFields, ...d.classes.map((c) => `b_${c}`), ...d.classes.map((c) => `n_${c}`)];
+    d.sessions.forEach((s) => {
+      const extra = new Map((s.facts?.rows || []).map((r) => [r[0], r]));
+      s.slots = s.slots.map((r) => {
+        const slot = Object.fromEntries(d.slotFields.map((k, i) => [k, r[i]]));
+        extra.get(slot.at)?.forEach((v, i) => { if (i) slot[names[i]] = v; });
+        return slot;
+      });
+    });
+    return d;
+  };
+  const pause = (t) => new Promise((ok) => { setTimeout(ok, t); });
+  let turn = 0;
   async function loadHome() {
-    try {
-      const period = HOME.period;
-      const d = await api.home({ period });
-      if (period !== HOME.period) return;
-      d.sessions.forEach((s) => { s.slots = s.slots.map((r) => Object.fromEntries(d.slotFields.map((k, i) => [k, r[i]]))); });
-      HOME.data = d;
+    const mine = ++turn;
+    const period = HOME.period;
+    const show = (d) => {
+      HOME.data = settle(d);
       HOME.error = null;
       $('#dx-status').textContent = `Read at ${clock(d.now)}`;
+      if (ST.id === null) drawHome(); else HOME.width = 0;
+    };
+    try {
+      const d = await api.home({ period });
+      if (mine !== turn) return;
+      HOME.done = null;
+      show(d);
+      if (!d.pending) return;
+      for (let left = Infinity; left; ) {
+        const f = await api.facts({ period });
+        if (mine !== turn) return;
+        left = f.pending;
+        HOME.done = [f.total - left, f.total];
+        if ($('#dx-prog')) $('#dx-prog').textContent = progress();
+        if (left) await pause(300);
+      }
+      const whole = await api.home({ period, settled: 1 });
+      if (mine === turn) show({ ...whole, unreadable: d.unreadable });
     } catch (error) {
+      if (mine !== turn) return;
       HOME.error = error;
       $('#dx-status').textContent = HOME.data ? `${error.message} The page shows the last read.` : '';
+      if (ST.id === null && !HOME.data) drawHome();
     }
-    if (ST.id === null) drawHome();
   }
   $('#dx-refresh').onclick = () => { if (ST.id === null) loadHome(); else load(ST.id); };
 

@@ -82,10 +82,14 @@ from the size of incoming tool results.
   and the 6 days before it. A session that also ran earlier shows its whole
   total in a separate column. "Usual" is a straight line through the sessions
   of the period on logarithmic axes; "well above" is 1.5 times that. All
-  charts and the table add up the same 15-minute slots.
+  charts and the table add up the same 15-minute slots. A call belongs to
+  the slot of the request that sent it. Calls stay unknown until every log of
+  the period has been read, so a partial sum is never shown. "–" means that
+  the log does not hold the figure; it is not zero.
 - The dashboard is served by the binary on loopback for the operator's own
-  browser. It reads the index and journals on request and persists nothing
-  new. Display names and prompt previews travel only to that page and to
+  browser. It reads the index and journals on request. It stores only
+  numbers: per session and 15-minute slot, the iterations, calls, failures
+  and input by destination, tied to the exact journal revision. Display names and prompt previews travel only to that page and to
   the agent that runs `lens mcp`. The served page loads scripts from the
   dashboard origin and cannot be framed by another page.
 - The list uses index data only: counters, peak, cache share, compactions,
@@ -396,6 +400,8 @@ or the SQLite index. It serves the operator's own agent on the same machine.
 - src/titles.rs reads client titles and derives display previews in memory.
 - src/messages.rs estimates per-message context for the dashboard in memory.
 - src/overview.rs derives the period overview figures from the index.
+- src/facts.rs reads whole journals on background threads for the figures
+  Home stores.
 - src/home.rs adds up the requests of a period in 15-minute slots.
 - src/story.rs derives one session as iterations, calls and context by
   destination, in memory.

@@ -11,6 +11,9 @@
 - Show every session of a period on one page: which sessions burn more than
   usual, the running total, the hours, the tokens per session, how fast the
   context fills up, and the table. A click on a chart filters the page.
+- Count iterations, calls and failures for every session on that page. The
+  first time Lens reads whole logs in the background, then it keeps the
+  numbers in its index. No text from a log is stored.
 - Add `lens watch --port` to choose the local port.
 
 ## [0.4.4] - 2026-12-10

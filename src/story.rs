@@ -253,6 +253,8 @@ pub struct Story {
     pub calls: Vec<Call>,
     /// Whether the log ties a call to the request that sent it.
     pub linked: bool,
+    /// Whether this kind of log records tool calls at all.
+    pub records_calls: bool,
     pub last_event: Option<i64>,
 }
 
@@ -424,6 +426,9 @@ fn marks(session: &Session) -> Result<Marks> {
                             (client == Client::Codex && find(line, b"\"Script failed").is_some())
                                 .then_some(true)
                         });
+                        // The Messages API leaves `is_error` out of a result
+                        // that did not fail.
+                        let failed = failed.or((client == Client::Claude).then_some(false));
                         marks.result(id, offset, at, failed);
                     }
                 }
@@ -691,6 +696,7 @@ impl Story {
             iterations,
             calls,
             linked,
+            records_calls: parts.attribution.is_some() && session.client != Client::Gemini,
             last_event: marks.last_event,
         })
     }
@@ -699,6 +705,7 @@ impl Story {
         json!({
             "classes": CLASS_IDS,
             "linked": self.linked,
+            "recordsCalls": self.records_calls,
             "lastEvent": self.last_event,
             "idleGapMs": IDLE_GAP_MS,
             "cuts": self.cuts,

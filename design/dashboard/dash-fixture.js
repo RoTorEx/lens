@@ -191,9 +191,14 @@ const home = (period = "7d") => {
   const sessions = SESSIONS.map((s) => {
     const slots = new Map(); let before = null;
     s.reqs.forEach((q) => { const at = ms(s, q.at), k = Math.floor(at / SLOT) * SLOT; if (since !== null && at < since) return; const r = slots.get(k) || slots.set(k, FIELDS.map((f) => f === "at" ? k : 0)).get(k); [q.ctx, q.ctx - q.fresh, q.ctx, 1, q.cut ? 1 : 0, before !== null && at - before <= PAUSE_MS ? at - before : 0].forEach((v, i) => { r[i + 1] += v; }); before = at; });
-    return { id: sid(s), name: s.title, project: s.project, client: codex(s) ? "codex" : "claude", review: false, first: ms(s, s.reqs[0].at), last: ms(s, s.reqs.at(-1).at), total: s.reqs.reduce((a, q) => a + q.ctx, 0), requests: s.reqs.length, peak: s.peak, firstCut: s.reqs.find((q) => q.cut)?.i ?? null, curve: ORDINALS.filter((n) => n <= s.reqs.length).map((n) => s.reqs[n - 1].ctx), slots: [...slots.values()].sort((a, b) => a[0] - b[0]) };
+    const data = story(sid(s)), rows = new Map(), slotOf = (i) => Math.floor(data.requests[i][0] / SLOT) * SLOT;
+    const row = (i) => { const k = slotOf(i); return rows.get(k) || rows.set(k, [k, 0, 0, 0, 0, ...CLASSES.map(() => 0), ...CLASSES.map(() => 0)]).get(k); };
+    data.requests.forEach((q, i) => q[4].forEach((v, c) => { row(i)[5 + c] += v; }));
+    data.iterations.forEach((p) => { row(p.from)[1] += 1; });
+    data.calls.forEach((c) => { const r = row(c.request); r[2] += 1; r[3] += c.failed ? 1 : 0; r[4] += 1; r[15 + CLASSES.indexOf(c.to)] += 1; });
+    return { id: sid(s), facts: { calls: true, rows: [...rows.values()].filter((r) => since === null || r[0] >= since) }, name: s.title, project: s.project, client: codex(s) ? "codex" : "claude", review: false, first: ms(s, s.reqs[0].at), last: ms(s, s.reqs.at(-1).at), total: s.reqs.reduce((a, q) => a + q.ctx, 0), requests: s.reqs.length, peak: s.peak, firstCut: s.reqs.find((q) => q.cut)?.i ?? null, curve: ORDINALS.filter((n) => n <= s.reqs.length).map((n) => s.reqs[n - 1].ctx), slots: [...slots.values()].sort((a, b) => a[0] - b[0]) };
   }).filter((s) => s.slots.length);
-  return { now, period, since, slotMs: SLOT, slotFields: FIELDS, ordinals: ORDINALS, sessions, empty: 0, unreadable: 0, roots: 2 };
+  return { now, period, since, slotMs: SLOT, slotFields: FIELDS, ordinals: ORDINALS, sessions, factFields: ["its", "calls", "failed", "judged"], classes: CLASSES, pending: 0, empty: 0, unreadable: 0, roots: 2 };
 };
 window.LensFixture = Object.assign(window.LensFixture || {}, { story: async (id) => story(id), home: async ({ period } = {}) => home(period) });
 })();

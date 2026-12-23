@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{DirBuilder, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -52,6 +52,11 @@ const STARTUP_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS startup_baselines (
     id INTEGER PRIMARY KEY,
     snapshot TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session_facts (
+    session TEXT PRIMARY KEY REFERENCES sessions(key) ON DELETE CASCADE,
+    revision TEXT NOT NULL,
+    data TEXT
 );";
 
 pub struct Index {
@@ -477,6 +482,30 @@ impl Index {
             }
         }
         Ok(series)
+    }
+
+    /// Stored figures by session, as `(revision, numbers)`. The numbers are
+    /// missing when the journal could not be read.
+    pub fn facts(&self) -> Result<HashMap<String, (String, Option<String>)>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT session, revision, data FROM session_facts")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn save_facts(&mut self, facts: &[(String, String, Option<String>)]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        for (session, revision, data) in facts {
+            // The session may have left the index during the read.
+            tx.execute(
+                "INSERT OR REPLACE INTO session_facts (session, revision, data)
+                 SELECT key, ?2, ?3 FROM sessions WHERE key = ?1",
+                params![session, revision, data],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn session_keys(&self) -> Result<Vec<String>> {

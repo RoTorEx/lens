@@ -38,7 +38,9 @@ and the session view, `home.js` the table, the charts and the router,
   the fixed bar jumps between the charts and the table. Data: `/api/home`,
   15-minute slots that the page adds up, so every total has one source. A
   chart ignores its own filter; every filter is a chip that removes itself.
-  A chart appears only when its data exists.
+  A chart appears only when its data exists. Iterations, calls and failures
+  need whole logs: the page asks `/api/facts` until nothing is pending, shows
+  "Read 40 of 73 logs" meanwhile, then reads `/api/home` once more.
 - **Iteration**: one prompt and every request until the next. A finished
   background task also starts one. Prompts that no request answered join the
   next answered one.

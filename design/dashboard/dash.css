@@ -76,6 +76,12 @@
 .dx-r1 .dx-viz { height: 270px; }
 .dx-r2 .dx-viz { height: 190px; }
 .dx-tw { border-top: 1px solid var(--colors-border); }
+.dx-th { position: sticky; left: 0; display: flex; align-items: center; justify-content: space-between; padding: var(--spacing-3) var(--spacing-6) var(--spacing-1); }
+.dx-th h2 { font-size: var(--text-lg); font-weight: var(--weight-semibold); }
+.dx-ox { overflow-x: auto; }
+.dx-dim { color: var(--colors-ink-muted); }
+.dx-heat { display: inline-block; min-width: 30px; padding: 1px 6px; border-radius: var(--rounded-sm); }
+.dx-read { display: grid; align-content: center; justify-items: center; }
 .dx-none { padding: var(--spacing-5) var(--spacing-6); color: var(--colors-ink-muted); }
 .dx-axis { stroke: var(--colors-chart-axis); }
 .dx-svg text.dx-name { fill: var(--colors-ink); font-weight: var(--weight-semibold); }
