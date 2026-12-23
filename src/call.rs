@@ -8,7 +8,6 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use crate::index::Session;
 use crate::journal::{Client, providers};
 use crate::mask::mask;
 use crate::story::Call;
@@ -217,8 +216,7 @@ fn shown(text: &str) -> Value {
 }
 
 /// `None` when the log no longer holds this call.
-pub fn open(session: &Session, path: &Path, call: &Call) -> Result<Option<Value>> {
-    let client = session.client;
+pub fn open(client: Client, path: &Path, call: &Call) -> Result<Option<Value>> {
     let Some(input) = record(path, call.offset)?.and_then(|record| sent(client, &record, &call.id))
     else {
         return Ok(None);

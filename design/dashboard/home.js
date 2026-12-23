@@ -107,6 +107,7 @@
   ];
   const EXTRA = [
     ['fresh', 'New', (s) => figures(s).known - figures(s).cached, (s) => (figures(s).known ? fmt(figures(s).known - figures(s).cached) : none('This log does not say what came from cache')), (L) => fmt(sum(L, (s) => figures(s).known - figures(s).cached))],
+    ['subs', 'Subagents', (s) => figures(s).subs, (s) => (figures(s).subs ? `${int(figures(s).subs)}, ${fmt(figures(s).sub)}` : dot), (L) => { const n = sum(L, (s) => figures(s).subs); return n ? `${int(n)}, ${fmt(sum(L, (s) => figures(s).sub))}` : dot; }],
     ['peak', 'Peak', (s) => s.peak, (s) => fmt(s.peak), () => ''],
     ...DEST.map((k) => [`n_${k}`, D.SHORT[k], (s) => figures(s)[`n_${k}`], (s) => heat(s, k), (L) => summed(L, `n_${k}`)]),
   ];
@@ -443,7 +444,7 @@
       ${[...FL].map(([k, f]) => `<button class="dx-chip" type="button" ${act(`x:${k}`, () => { FL.delete(k); drawHome(); })} aria-label="Remove filter ${f.label}">${f.label} <span aria-hidden="true">×</span></button>`).join('')}
       <span class="dx-sp"></span>${jump(L.length)}<p class="dx-tot"><b class="dx-big">${fmt(T)}</b> burned ${FL.size ? `in ${plural(L.length, 'session')}` : words}${share}</p></div>
       <div class="dx-col dx-grow" id="dx-scroll"><div class="dx-r1">${card('scatter')}${card('cum')}</div><div class="dx-r2">${['when', 'dist', 'fills'].map(card).join('')}</div><div class="dx-tw" id="dx-table">${table()}</div></div>
-      <p class="dx-foot">Burned: everything the model read ${esc(words)}, repeats from cache included. Click a session to open it.${d.unreadable ? ` ${plural(d.unreadable, 'log')} could not be read.` : ''}${d.empty ? ` ${plural(d.empty, 'log')} without usage counters left out.` : ''}</p>`;
+      <p class="dx-foot">Burned: everything the model read ${esc(words)}, repeats from cache and the work of subagents included. Click a session to open it.${d.unreadable ? ` ${plural(d.unreadable, 'log')} could not be read.` : ''}${d.unreadSubagents ? ` ${plural(d.unreadSubagents, 'subagent log')} could not be read, so totals miss them.` : ''}${d.empty ? ` ${plural(d.empty, 'log')} without usage counters left out.` : ''}</p>`;
     $$('[data-v]', el).forEach((e) => { e.innerHTML = CH[e.dataset.v].f(e.clientWidth, e.clientHeight); });
     after.forEach((f) => f());
     $('#dx-scroll').scrollTop = top;
@@ -478,7 +479,7 @@
     // A call belongs to the iteration of the request that ran it.
     const known = stories.get(next.id);
     if (next.call !== null && known) {
-      if (!known.calls[next.call]) next.call = null; else next.it = known.reqs[known.calls[next.call].request].p;
+      if (!known.all[next.call]) next.call = null; else next.it = D.placeOf(known, known.all[next.call]);
     }
     if (next.id !== was.id || next.it !== was.it) Object.assign(ST, { pt: null, bad: false });
     Object.assign(ST, next);
@@ -541,9 +542,11 @@
     document.title = `Lens · ${s.name}`;
     if (!s.prompts.length) { el.innerHTML = `${D.crumbs(s)}${message('No requests in this log', 'Lens found the session, but its log has no usage counters.')}`; return; }
     if (ST.it !== null && !s.prompts[ST.it]) ST.it = null;
-    if (ST.call !== null) { if (s.calls[ST.call]) ST.it = s.reqs[s.calls[ST.call].request].p; else ST.call = null; }
+    if (ST.call !== null) { if (s.all[ST.call]) ST.it = D.placeOf(s, s.all[ST.call]); else ST.call = null; }
     const p = ST.it === null ? null : s.prompts[ST.it];
-    const c = ST.call === null ? null : s.calls[ST.call];
+    const c = ST.call === null ? null : s.all[ST.call];
+    // Its row is only in the tree.
+    if (c?.own && ST.tab === 'calls') ST.tab = 'tree';
     const active = document.activeElement;
     const focus = shown === s && el.contains(active) && (active.id ? `#${active.id}` : active.dataset.a ? `[data-a="${CSS.escape(active.dataset.a)}"]` : active.getAttribute('aria-label') ? `[aria-label="${CSS.escape(active.getAttribute('aria-label'))}"]` : null);
     const keep = {};

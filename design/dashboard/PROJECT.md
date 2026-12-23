@@ -58,6 +58,9 @@ and the session view, `home.js` the table, the charts and the router,
   arrow leads to the next request, a compaction cuts the flow. Without a link
   between a call and its request there are no frames and no arrows, and the
   view says why.
+- **Subagents**: a branch under the call that started one, with its own
+  requests and calls; it can be closed. One without a recorded link stands at
+  the end of its iteration and says so. Every total includes them.
 - **States**: loading, no usage counters, journal unavailable, one iteration,
   more iterations than fit (a strip scrolls, or all fit at once), no failure
   flags in the log (shown as a dash, not as zero).

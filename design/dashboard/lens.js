@@ -215,6 +215,7 @@
         <a href="${esc(overviewHref())}" data-role="nav-overview"${current === 'overview' ? ' aria-current="page"' : ''}>Overview</a>
         <a href="${esc(listHref())}" data-role="back"${current === 'sessions' ? ' aria-current="page"' : ''}>Sessions</a>
       </nav>
+      <span class="lx-muted" title="Home also counts the work of subagents">Main agent only</span>
       <nav class="lx-crumbs" aria-label="Breadcrumb">${crumbs}</nav>
       <div class="lx-topbar-end">
         <span data-role="status" role="status" aria-live="polite"></span>

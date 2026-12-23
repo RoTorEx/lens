@@ -177,7 +177,7 @@ fn mcp_name(tool: &str) -> Option<String> {
     Some(format!("{server} · {name}"))
 }
 
-fn target(tool: &str, description: &str, to: usize) -> String {
+pub fn target(tool: &str, description: &str, to: usize) -> String {
     let subject = description
         .split_once(" · ")
         .filter(|(name, _)| *name == tool)

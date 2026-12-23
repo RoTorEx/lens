@@ -504,7 +504,11 @@ impl<'a> Frame<'a> {
         }
     }
 
-    fn indexing(&self, client: Client, offset: i64) -> serde_json::Result<IndexEvent<'a>> {
+    pub(crate) fn indexing(
+        &self,
+        client: Client,
+        offset: i64,
+    ) -> serde_json::Result<IndexEvent<'a>> {
         let mut event = IndexEvent {
             cwd: self.cwd.clone(),
             ..IndexEvent::default()

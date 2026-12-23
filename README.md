@@ -44,7 +44,7 @@ cross-origin headers.
   iterations on a timeline: each prompt with everything the agent did for it,
   the pauses between them, every compaction with its size before and after,
   and what filled the context at any moment. Open a call to read what it sent
-  and returned.
+  and returned. Totals include the subagents of Claude Code.
 - **Overview** summarises the sessions active in a period: their state,
   requests, median and mean input and output per session, cold start,
   active time and compactions. Charts show activity per day by client,

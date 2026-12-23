@@ -57,7 +57,28 @@ CREATE TABLE IF NOT EXISTS session_facts (
     session TEXT PRIMARY KEY REFERENCES sessions(key) ON DELETE CASCADE,
     revision TEXT NOT NULL,
     data TEXT
+);
+CREATE TABLE IF NOT EXISTS subagent_facts (
+    session TEXT PRIMARY KEY REFERENCES sessions(key) ON DELETE CASCADE,
+    revision TEXT NOT NULL,
+    data TEXT
 );";
+
+/// Stored figures of whole logs: of the session itself, or of its subagents.
+#[derive(Clone, Copy)]
+pub enum Facts {
+    Session,
+    Subagents,
+}
+
+impl Facts {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Session => "session_facts",
+            Self::Subagents => "subagent_facts",
+        }
+    }
+}
 
 pub struct Index {
     db: Connection,
@@ -486,21 +507,29 @@ impl Index {
 
     /// Stored figures by session, as `(revision, numbers)`. The numbers are
     /// missing when the journal could not be read.
-    pub fn facts(&self) -> Result<HashMap<String, (String, Option<String>)>> {
-        let mut stmt = self
-            .db
-            .prepare("SELECT session, revision, data FROM session_facts")?;
+    pub fn facts(&self, table: Facts) -> Result<HashMap<String, (String, Option<String>)>> {
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT session, revision, data FROM {}",
+            table.name()
+        ))?;
         let rows = stmt.query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn save_facts(&mut self, facts: &[(String, String, Option<String>)]) -> Result<()> {
+    pub fn save_facts(
+        &mut self,
+        table: Facts,
+        facts: &[(String, String, Option<String>)],
+    ) -> Result<()> {
         let tx = self.db.transaction()?;
         for (session, revision, data) in facts {
             // The session may have left the index during the read.
             tx.execute(
-                "INSERT OR REPLACE INTO session_facts (session, revision, data)
-                 SELECT key, ?2, ?3 FROM sessions WHERE key = ?1",
+                &format!(
+                    "INSERT OR REPLACE INTO {} (session, revision, data)
+                     SELECT key, ?2, ?3 FROM sessions WHERE key = ?1",
+                    table.name()
+                ),
                 params![session, revision, data],
             )?;
         }

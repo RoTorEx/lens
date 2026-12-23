@@ -21,6 +21,11 @@
 - Show an iteration, or the whole session, as a tree: requests in order and
   the calls each one sent. Codex does not log which script ran a command, so
   its tree shows only the order.
+- **Totals on Home are now larger.** They include the subagents of Claude Code:
+  tokens, requests, calls and failures. A session that used many subagents can
+  grow several times. The session tree shows each subagent under the call that
+  started it. Overview, Sessions, the terminal viewer and `lens mcp` still
+  count the main agent only, and the two older pages say so.
 - Add `lens watch --port` to choose the local port.
 
 ## [0.4.4] - 2026-12-10

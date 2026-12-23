@@ -19,7 +19,7 @@ use tiny_http::{Header, Method, Request as HttpRequest, Response, Server, Status
 
 use crate::detail;
 use crate::facts::Reader;
-use crate::index::{Index, Request, Session, SessionLookupError};
+use crate::index::{Facts, Index, Request, Session, SessionLookupError};
 use crate::journal::{Client, Discovery};
 use crate::mask::mask;
 use crate::messages::{Kind, Ordered};
@@ -81,8 +81,16 @@ pub(crate) struct App {
     port: u16,
     projects: HashMap<String, String>,
     details: HashMap<String, SessionDetail>,
-    stories: HashMap<String, (crate::journal::FileStamp, Story)>,
+    stories: HashMap<String, (crate::journal::FileStamp, Opened)>,
     reader: Reader,
+}
+
+/// One session as the page shows it, with its subagents.
+struct Opened {
+    story: Story,
+    revision: String,
+    agents: Vec<crate::subagents::Agent>,
+    unread: usize,
 }
 
 struct SessionDetail {
@@ -477,7 +485,7 @@ impl App {
         } else {
             self.index.refresh(&discovery)?.unreadable
         };
-        let stored = self.index.facts()?;
+        let stored = self.index.facts(Facts::Session)?;
         let now = Utc::now().timestamp_millis();
         let period = query.get("period").map_or("7d", String::as_str);
         let since = crate::home::period_start(period, now);
@@ -486,10 +494,36 @@ impl App {
         let titles = crate::titles::read(&self.sources.codex, &listed);
         let mut sessions = Vec::with_capacity(timelines.len());
         let mut pending = 0;
+        let mut subagents = self.index.facts(Facts::Subagents)?;
+        let mut save = Vec::new();
+        let mut unread = 0;
         for (session, requests, compactions) in &timelines {
             let times = crate::home::times(requests, session.started);
             let cuts = crate::story::cuts(requests, compactions);
-            let slots = crate::home::slots(requests, &times, &cuts, since);
+            let mut slots = crate::home::slots(requests, &times, &cuts, since);
+            // Subagents are read here and not in the background, so that no
+            // total appears without them first.
+            let (files, stamp) = crate::subagents::files(session);
+            let mut sub = Value::Null;
+            if !files.is_empty() {
+                sub = match subagents.remove(&session.key) {
+                    Some((revision, Some(data))) if revision == stamp => {
+                        serde_json::from_str(&data)?
+                    }
+                    _ => {
+                        let (agents, unread) =
+                            crate::subagents::collect(&files, requests, None, false);
+                        let figures = crate::subagents::figures(&agents, unread);
+                        // A log that is being written is read again next time.
+                        if unread == 0 {
+                            save.push((session.key.clone(), stamp, Some(figures.to_string())));
+                        }
+                        figures
+                    }
+                };
+                unread += sub["unread"].as_u64().unwrap_or(0);
+            }
+            crate::subagents::merge(&mut slots, &mut Value::Null, &sub, since);
             if slots.is_empty() {
                 continue;
             }
@@ -507,6 +541,12 @@ impl App {
             {
                 rows.retain(|row| row[0].as_i64().is_some_and(|at| at >= since));
             }
+            crate::subagents::merge(&mut Vec::new(), &mut facts, &sub, since);
+            let sum = |column: usize| -> i64 {
+                sub["rows"].as_array().map_or(0, |rows| {
+                    rows.iter().filter_map(|row| row[column].as_i64()).sum()
+                })
+            };
             sessions.push(json!({
                 "facts": facts,
                 "id": session.key,
@@ -517,7 +557,7 @@ impl App {
                     && session.model.as_deref() == Some("codex-auto-review"),
                 "first": times.first(),
                 "last": times.last(),
-                "total": requests.iter().map(|r| r.usage.input).sum::<i64>(),
+                "total": requests.iter().map(|r| r.usage.input).sum::<i64>() + sum(1),
                 "requests": requests.len(),
                 "peak": session.peak,
                 "firstCut": cuts.first(),
@@ -528,9 +568,13 @@ impl App {
                 "slots": slots,
             }));
         }
+        if !save.is_empty() {
+            self.index.save_facts(Facts::Subagents, &save)?;
+        }
         Ok(json!({
             "now": now,
             "period": period,
+            "unreadSubagents": unread,
             "since": since,
             "slotMs": crate::home::SLOT_MS,
             "slotFields": crate::home::SLOT_FIELDS,
@@ -568,14 +612,14 @@ impl App {
             ));
         }
         if !save.is_empty() {
-            self.index.save_facts(&save)?;
+            self.index.save_facts(Facts::Session, &save)?;
         }
         let now = Utc::now().timestamp_millis();
         let period = query.get("period").map_or("7d", String::as_str);
         let since = crate::home::period_start(period, now);
         let mut sessions = self.index.overview(since, None, true)?.sessions;
         sessions.retain(|s| since.is_none_or(|since| s.last_request.is_none_or(|at| at >= since)));
-        let stored = self.index.facts()?;
+        let stored = self.index.facts(Facts::Session)?;
         let total = sessions.len();
         sessions.retain(|session| {
             stored
@@ -605,19 +649,30 @@ impl App {
         if !std::fs::symlink_metadata(&session.path).is_ok_and(|meta| meta.is_file()) {
             return Err(SelectionError::JournalUnavailable.into());
         }
+        let (files, revision) = crate::subagents::files(&session);
         if self
             .stories
             .get(&key)
-            .is_none_or(|(stamp, _)| *stamp != session.stamp)
+            .is_none_or(|(stamp, opened)| *stamp != session.stamp || opened.revision != revision)
         {
-            let story = tell(&self.sources.codex, &session, requests, &compactions)?;
+            let (agents, unread) =
+                crate::subagents::collect(&files, &requests, session.cwd.as_deref(), true);
+            let opened = Opened {
+                story: tell(&self.sources.codex, &session, requests, &compactions)?,
+                revision,
+                agents,
+                unread,
+            };
             if self.stories.len() >= DETAILS_LIMIT {
                 self.stories.clear();
             }
-            self.stories.insert(key.clone(), (session.stamp, story));
+            self.stories.insert(key.clone(), (session.stamp, opened));
         }
         let titles = crate::titles::read(&self.sources.codex, std::slice::from_ref(&session));
-        let mut value = self.stories[&key].1.json();
+        let opened = &self.stories[&key].1;
+        let mut value = opened.story.json();
+        value["agents"] = crate::subagents::json(&opened.agents, &opened.story.calls);
+        value["unreadSubagents"] = json!(opened.unread);
         value["id"] = json!(session.key);
         value["name"] = json!(
             titles
@@ -642,20 +697,25 @@ impl App {
         let key = self.find(id)?;
         // A growing log keeps its records, so an opened story stays usable.
         let known = |app: &Self| {
-            app.stories
-                .get(&key)
-                .and_then(|(_, story)| story.calls.iter().position(|call| call.key == wanted))
+            app.stories.get(&key).is_some_and(|(_, opened)| {
+                opened.story.calls.iter().any(|call| call.key == wanted)
+                    || crate::subagents::find(&opened.agents, wanted).is_some()
+            })
         };
-        let place = match known(self) {
-            Some(place) => place,
-            None => {
-                self.story(&key)?;
-                known(self).ok_or(SelectionError::CallUnavailable)?
-            }
-        };
+        if !known(self) {
+            self.story(&key)?;
+        }
         let session = self.index.session(&key)?;
-        let call = &self.stories[&key].1.calls[place];
-        crate::call::open(&session, &session.path, call)?
+        let opened = &self.stories[&key].1;
+        let (path, call) = opened
+            .story
+            .calls
+            .iter()
+            .find(|call| call.key == wanted)
+            .map(|call| (session.path.as_path(), call))
+            .or_else(|| crate::subagents::find(&opened.agents, wanted))
+            .ok_or(SelectionError::CallUnavailable)?;
+        crate::call::open(session.client, path, call)?
             .ok_or_else(|| SelectionError::CallUnavailable.into())
     }
 

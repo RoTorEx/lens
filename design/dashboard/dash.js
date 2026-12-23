@@ -119,10 +119,25 @@ window.Dash = (() => {
       i, at, ctx: input, cached, output, by: Object.fromEntries(raw.classes.map((k, j) => [k, split[j]]).filter(([, v]) => v > 0)),
       cut: s.cutSet.has(i) && i ? raw.requests[i - 1][1] : 0, calls: [],
     }));
+    // Subagents keep their own requests and calls. Their calls continue the
+    // numbering, and `own` names the subagent that made one.
+    s.agents = (raw.agents || []).map((a, i) => ({
+      ...a, i, own: true, calls: [], subs: [], reqs: a.requests.map(([at, input, cached, output], j) => ({ i: j, at, ctx: input, cached, output, cut: a.cuts.includes(j) && j ? a.requests[j - 1][1] : 0, calls: [] })),
+    }));
     let last = null;
     for (const q of s.reqs) { if (q.at == null) q.at = last ?? raw.requests.find((r) => r[0] != null)?.[0] ?? null; last = q.at; }
     s.calls = raw.calls.map((c, n) => ({ ...c, n }));
     s.calls.forEach((c) => s.reqs[c.request].calls.push(c));
+    s.all = [...s.calls];
+    s.agents.forEach((a, i) => raw.agents[i].calls.forEach((x) => { const c = { ...x, n: s.all.length, own: a }; s.all.push(c); a.calls.push(c); a.reqs[c.request].calls.push(c); }));
+    const byKey = new Map(s.all.map((c) => [c.key, c]));
+    s.agents.forEach((a) => {
+      a.parent = byKey.get(a.parent) || null;
+      if (a.parent) (a.parent.subs ??= []).push(a);
+      a.at = a.reqs.find((q) => q.at != null)?.at ?? a.parent?.at ?? s.reqs[0]?.at;
+      a.burn = sum(a.reqs, (q) => q.ctx);
+      a.failed = a.calls.filter((c) => c.failed).length;
+    });
     s.prompts = raw.iterations.map((it, i) => {
       const reqs = s.reqs.slice(it.from, it.to + 1);
       const calls = reqs.flatMap((q) => q.calls);
@@ -134,16 +149,32 @@ window.Dash = (() => {
         cuts: reqs.filter((q) => q.cut), text: it.text || (it.by === 'task' ? 'Background task finished' : 'No prompt in the log'),
       };
     });
+    // A subagent belongs to the iteration of the call that started it; one
+    // without a link belongs to the iteration in which it started.
+    s.prompts.forEach((p) => { p.subs = []; p.own = p.burn; p.badOwn = p.failed; p.count = p.calls.length; });
+    s.agents.forEach((a) => {
+      let top = a;
+      a.depth = 1;
+      while (top.parent?.own && a.depth < 20) { top = top.parent.own; a.depth += 1; }
+      const p = top.parent ? s.prompts[s.reqs[top.parent.request].p] : s.prompts.filter((x) => x.at <= a.at).at(-1) || s.prompts[0];
+      if (!p) return;
+      Object.assign(a, { p: p.i, root: top.parent || null });
+      p.subs.push(a);
+      p.burn += a.burn;
+      p.failed += a.failed;
+      p.count += a.calls.length;
+    });
     s.prompts.forEach((p, i) => { p.pause = i ? Math.max(0, p.at - s.prompts[i - 1].end) : 0; });
     const final = s.prompts.at(-1);
     if (final?.state === 'open' && raw.now - (raw.lastEvent ?? 0) < 5 * MIN) { final.state = 'live'; s.live = true; }
-    s.burn = sum(s.reqs, (q) => q.ctx);
-    s.failed = s.calls.some((c) => c.failed != null) ? s.calls.filter((c) => c.failed).length : null;
+    s.sub = sum(s.agents, (a) => a.burn);
+    s.burn = sum(s.reqs, (q) => q.ctx) + s.sub;
+    s.failed = s.all.some((c) => c.failed != null) ? s.all.filter((c) => c.failed).length : null;
     s.peak = Math.max(1, ...s.reqs.map((q) => q.ctx));
     s.top = s.peak * 1.08;
     s.used = new Set(s.reqs.flatMap((q) => Object.keys(q.by)));
     s.pauses = s.prompts.filter((p) => p.pause > raw.idleGapMs);
-    s.fresh = s.reqs.every((q) => q.cached == null) ? null : sum(s.reqs, (q) => q.ctx - (q.cached ?? 0));
+    s.fresh = s.reqs.every((q) => q.cached == null) ? null : sum([...s.reqs, ...s.agents.flatMap((a) => a.reqs)], (q) => q.ctx - (q.cached ?? 0));
     return s;
   };
 
@@ -274,7 +305,7 @@ window.Dash = (() => {
     const line = s.prompts.map((p, i) => {
       const pause = i && t.long(p) ? `<button class="dx-ps" type="button" style="left:${t.X[i] - PW + GAP}px;width:${PW - 2 * GAP}px" data-tip="${esc(pauseText(s, p))}" aria-label="${esc(pauseText(s, p).replace('\n', ', '))}"></button>` : '';
       const on = sel === i;
-      const tip = `Iteration ${i + 1}\n${p.text}\n${span(p.dur)}, ${plural(p.calls.length, 'call')}, ${fmt(p.burn)} burned`;
+      const tip = `Iteration ${i + 1}\n${p.text}\n${span(p.dur)}, ${plural(p.count, 'call')}, ${fmt(p.burn)} burned`;
       return `${pause}<a class="dx-ib${on ? ' dx-on' : ''}" href="${base(s)}${on ? '' : `/i${i + 1}`}"${on ? ' aria-current="true"' : ''} style="left:${t.X[i]}px;width:${t.w[i]}px" aria-label="Iteration ${i + 1}, ${esc(p.text)}" data-tip="${esc(tip)}">${t.w[i] > 15 ? `<b>${i + 1}</b>` : ''}${t.w[i] > 78 ? `<span class="dx-cut1">${esc(p.text)}</span>` : ''}</a>`;
     }).join('');
     return `<div class="dx-yl">${scale}</div>
@@ -358,7 +389,7 @@ window.Dash = (() => {
     const t = axis(s, wide ? Math.max(width, s.prompts.length * WIDE) : width, wide ? 62 : 26);
     t.W = wide ? Math.max(width, s.prompts.length * WIDE) : width;
     t.view = width;
-    el.innerHTML = timeline(s, t, { h: tall(p, c), sel: p ? p.i : null, cur: c ? c.request : p && ST.tab === 'ctx' ? pointOf(s, p) : null });
+    el.innerHTML = timeline(s, t, { h: tall(p, c), sel: p ? p.i : null, cur: c ? (c.own ? c.own.root?.request ?? null : c.request) : p && ST.tab === 'ctx' ? pointOf(s, p) : null });
     const scroller = $('#dx-tsc');
     wireChart($('.dx-tl', scroller), s, t);
     if (wide) {
@@ -406,6 +437,7 @@ window.Dash = (() => {
     return out;
   };
   const held = (s, i) => s.calls.filter((c) => c.reads && c.returned && c.in <= i && c.in + c.reads > i);
+  const placeOf = (s, c) => (c.own ? c.own.p : s.reqs[c.request].p);
   const callHref = (s, c) => `${base(s)}/c${c.n + 1}`;
   const treemap = (s, i, W, H) => {
     const q = s.reqs[i];
@@ -437,7 +469,7 @@ window.Dash = (() => {
   // ---------------------------------------------------------------- places
   const stepTo = (d) => {
     const { s } = view;
-    if (ST.call !== null) return s.calls[ST.call + d] ? callHref(s, s.calls[ST.call + d]) : null;
+    if (ST.call !== null) { const c = s.all[ST.call + d]; return c && c.own === s.all[ST.call].own ? callHref(s, c) : null; }
     if (ST.it !== null) return s.prompts[ST.it + d] ? `${base(s)}/i${ST.it + d + 1}` : null;
     return null;
   };
@@ -450,7 +482,7 @@ window.Dash = (() => {
     const L = [['All sessions', '#', count == null ? 'Home' : plural(count, 'session')]];
     if (s) L.push([esc(s.name), base(s), 'One session']);
     if (p) L.push([`Iteration ${p.i + 1}`, `${base(s)}/i${p.i + 1}`, `One iteration of ${s.prompts.length}`]);
-    if (c) L.push([`Call ${c.n + 1}`, '', `One call of ${s.calls.length}`]);
+    if (c) L.push(c.own ? [`Call ${c.own.calls.indexOf(c) + 1}`, '', `One call of ${c.own.calls.length} in a subagent`] : [`Call ${c.n + 1}`, '', `One call of ${s.calls.length}`]);
     return `<nav class="dx-crumbs" aria-label="Where you are">${L.map(([n, h, sub], i) => `${i ? '<span class="dx-sep">›</span>' : ''}${i === L.length - 1
       ? `<div class="dx-here"><small>${sub}</small><h1 class="dx-cut1">${n}</h1></div>`
       : `<a href="${h}"><small>${sub}</small><span class="dx-cut1">${i === 0 ? '‹ ' : ''}${n}</span></a>`}`).join('')}</nav>`;
@@ -466,13 +498,14 @@ window.Dash = (() => {
     const failed = s.failed == null ? '' : s.failed ? `, <span class="dx-bad">✕ ${int(s.failed)} failed</span>` : ', none failed';
     const facts = [
       ['Worked', span(active), `of ${span(last.end - first.at)}, ${plural(s.pauses.length, 'long pause')}`],
-      ['Requests', int(s.reqs.length), 'to the model'],
+      ['Requests', int(s.reqs.length + sum(s.agents, (a) => a.reqs.length)), 'to the model'],
+      ...(s.agents.length ? [['Subagents', int(s.agents.length), `${plural(s.all.length - s.calls.length, 'call')}, ${fmt(s.sub)} burned`]] : []),
       ['New tokens', s.fresh == null ? 'not logged' : fmt(s.fresh), s.fresh == null ? '' : 'not from cache'],
       ['Largest context', fmt(s.peak), ''],
       ['Started by you', int(s.prompts.filter((p) => p.by === 'you').length), s.prompts.some((p) => p.by === 'task') ? `background tasks, ${int(s.prompts.filter((p) => p.by === 'task').length)}` : ''],
       ['Model', esc(s.model || 'not logged'), ''],
     ];
-    return `<div class="dx-ab"><p>${client(s.client)} in ${esc(s.project)}, ${s.live ? `still working, since ${from}` : `${from} to ${until}`}. <b>${plural(s.prompts.length, 'iteration')}</b>, ${plural(s.calls.length, 'call')}${failed}, ${s.cuts.length ? `compacted ${times(s.cuts.length)}` : 'never compacted'}, <b>${fmt(s.burn)} burned</b>.</p><button class="dx-lnk" type="button" aria-expanded="${ST.more}" ${act('about', () => { ST.more = !ST.more; view.draw(); })}>${ST.more ? 'Fewer numbers' : 'More numbers'}</button></div>
+    return `<div class="dx-ab"><p>${client(s.client)} in ${esc(s.project)}, ${s.live ? `still working, since ${from}` : `${from} to ${until}`}. <b>${plural(s.prompts.length, 'iteration')}</b>, ${plural(s.all.length, 'call')}${failed}, ${s.cuts.length ? `compacted ${times(s.cuts.length)}` : 'never compacted'}, <b>${fmt(s.burn)} burned</b>.</p><button class="dx-lnk" type="button" aria-expanded="${ST.more}" ${act('about', () => { ST.more = !ST.more; view.draw(); })}>${ST.more ? 'Fewer numbers' : 'More numbers'}</button></div>
       ${ST.more ? `<dl class="dx-nums">${facts.map(([a, b, d]) => `<div><dt>${a}</dt><dd>${b}<small>${d}</small></dd></div>`).join('')}</dl>` : ''}`;
   };
   const stateMark = (p) => (p.state ? `<span class="dx-is-${p.state}">${STATE[p.state]}</span>` : dot);
@@ -480,10 +513,10 @@ window.Dash = (() => {
   const iterationTable = (s) => {
     const max = Math.max(...s.prompts.map((p) => p.burn));
     const days = daysAgo(s.prompts[0].at, s.now) !== daysAgo(s.prompts.at(-1).end, s.now);
-    return `<table class="dx-table dx-itt"><thead><tr><th></th><th class="dx-l">Iteration</th><th class="dx-l">Result</th><th>Started</th><th>Took</th><th>Calls</th><th>Failed</th><th>Compacted</th><th>Burned</th></tr></thead><tbody>${s.prompts.map((p) => `<tr class="dx-row" data-go="${base(s)}/i${p.i + 1}"><td><span class="dx-pn">${p.i + 1}</span></td><td class="dx-l dx-nm"><a class="dx-cut1" id="it${p.i + 1}" href="${base(s)}/i${p.i + 1}">${esc(p.text)}</a></td><td class="dx-l">${stateMark(p)}</td><td>${days ? `${dayName(p.at, s.now, true)} ` : ''}${clock(p.at)}</td><td>${span(p.dur)}</td><td>${p.calls.length || dot}</td><td>${failedOf(s, p)}</td><td>${p.cuts.length ? times(p.cuts.length) : dot}</td><td class="dx-burn"><b>${fmt(p.burn)}</b>${bar(p.burn, max, 'start', 3)}</td></tr>`).join('')}</tbody></table>`;
+    return `<table class="dx-table dx-itt"><thead><tr><th></th><th class="dx-l">Iteration</th><th class="dx-l">Result</th><th>Started</th><th>Took</th><th>Calls</th><th>Failed</th><th>Compacted</th><th>Burned</th></tr></thead><tbody>${s.prompts.map((p) => `<tr class="dx-row" data-go="${base(s)}/i${p.i + 1}"><td><span class="dx-pn">${p.i + 1}</span></td><td class="dx-l dx-nm"><a class="dx-cut1" id="it${p.i + 1}" href="${base(s)}/i${p.i + 1}">${esc(p.text)}</a></td><td class="dx-l">${stateMark(p)}</td><td>${days ? `${dayName(p.at, s.now, true)} ` : ''}${clock(p.at)}</td><td>${span(p.dur)}</td><td>${p.count || dot}</td><td>${failedOf(s, p)}</td><td>${p.cuts.length ? times(p.cuts.length) : dot}</td><td class="dx-burn"><b>${fmt(p.burn)}</b>${bar(p.burn, max, 'start', 3)}</td></tr>`).join('')}</tbody></table>`;
   };
   const iterationHead = (s, p) => {
-    const facts = [['Took', span(p.dur)], ['Calls', p.calls.length], ['Failed', s.failed == null ? 'not logged' : p.failed ? `<span class="dx-bad">✕ ${p.failed}</span>` : 'none'], ['Compacted', p.cuts.length ? times(p.cuts.length) : 'no'], ['Burned', fmt(p.burn)]];
+    const facts = [['Took', span(p.dur)], ['Calls', `${int(p.count)}${p.subs.length ? `<small>${int(p.count - p.calls.length)} in ${plural(p.subs.length, 'subagent')}</small>` : ''}`], ['Failed', s.failed == null ? 'not logged' : p.failed ? `<span class="dx-bad">✕ ${p.failed}</span>` : 'none'], ['Compacted', p.cuts.length ? times(p.cuts.length) : 'no'], ['Burned', fmt(p.burn)]];
     return `<header class="dx-ih"><div><small>${BY[p.by] || BY.you}, ${clock(p.at)} to ${clock(p.end)}</small><h2>${esc(p.text)}</h2>${p.state || p.outcome ? `<p class="dx-oc">${p.state ? `<b>${stateMark(p)}</b> ` : ''}${esc(p.outcome || '')}</p>` : ''}</div>
       <dl class="dx-fa">${facts.map(([a, b]) => `<div><dt>${a}</dt><dd>${b}</dd></div>`).join('')}</dl>${steps('iteration')}</header>`;
   };
@@ -508,7 +541,7 @@ window.Dash = (() => {
   };
 
   // ---------------------------------------------------------------- calls
-  const onlyBad = (s) => ST.bad && (ST.call === null || s.calls[ST.call].failed);
+  const onlyBad = (s) => ST.bad && (ST.call === null || s.all[ST.call].failed);
   const callRow = (s, c, max) => `<a class="dx-cr${ST.call === c.n ? ' dx-on' : ''}" id="dx-c${c.n + 1}" href="${callHref(s, c)}"${ST.call !== null ? ' data-swap' : ''}${ST.call === c.n ? ' aria-current="true"' : ''}><span class="dx-num lx-muted">${clock(c.at)}</span><span class="dx-cut1">${swatch(c.to)}${DEST[c.to]}</span><span class="dx-cut1 dx-nm">${c.failed ? '<span class="dx-bad">✕ failed</span> ' : ''}${esc(c.target)}</span><span class="dx-num">${c.took == null ? '–' : took(c.took)}</span>${bar(c.returned || 0, max, c.to, 5)}<span class="dx-num">${c.returned == null ? '–' : `~${fmt(c.returned)}`}</span></a>`;
   const callsView = (s, p) => {
     if (!p.calls.length) return `<p class="dx-none">${s.recordsCalls ? 'The agent called nothing in this iteration.' : `${client(s.client)} does not log its calls.`}</p>`;
@@ -517,16 +550,19 @@ window.Dash = (() => {
     const gaps = [p.calls.every((c) => c.took == null) && 'how long a call took', s.failed == null && 'whether it failed', p.calls.every((c) => c.returned == null) && 'what it returned'].filter(Boolean);
     return `${gaps.length ? `<p class="dx-note">This log does not say ${gaps.join(' or ')}.</p>` : ''}<div class="dx-cr dx-hd"><span>Time</span><span>Where</span><span>What</span><span class="dx-num">Took</span><span></span><span class="dx-num">Returned</span></div>${s.reqs.slice(p.from, p.to + 1).map((q) => `${q.cut ? `<p class="dx-cutn"><b>${cutText(q)}</b> at ${clock(q.at)}. The same iteration goes on.</p>` : ''}${q.calls.filter((c) => !bad || c.failed).map((c) => callRow(s, c, max)).join('')}`).join('')}`;
   };
-  const callTools = (s, p) => (p.failed ? `<button class="dx-fb" type="button" aria-pressed="${!!onlyBad(s)}" ${act('bad', () => { ST.bad = !onlyBad(s); view.draw(); })}>${onlyBad(s) ? `Show all ${plural(p.calls.length, 'call')}` : `Show only the ${p.failed} failed`}</button>` : '');
+  const callTools = (s, p) => (p.badOwn ? `<button class="dx-fb" type="button" aria-pressed="${!!onlyBad(s)}" ${act('bad', () => { ST.bad = !onlyBad(s); view.draw(); })}>${onlyBad(s) ? `Show all ${plural(p.calls.length, 'call')}` : `Show only the ${p.badOwn} failed`}</button>` : '');
   // What the log ties this call to.
   const sits = (s, c) => {
+    const started = (c.subs || []).map((a) => ` It started a subagent: ${plural(a.reqs.length, 'request')}, ${plural(a.calls.length, 'call')}, ${fmt(a.burn)} burned. <button class="dx-lnk" type="button" ${act(`sub${a.i}`, () => { ST.tab = 'tree'; SHUT.delete(a.i); view.draw(); $(`#dx-c${c.n + 1}`)?.scrollIntoView({ block: 'center' }); })}>Show it in the tree</button>`).join('');
+    if (c.own) return `Sent by request ${c.request + 1} of ${c.own.reqs.length} of the subagent ${c.own.parent ? `<a href="${callHref(s, c.own.parent)}" data-swap>${esc(c.own.task)}</a>` : `“${esc(c.own.task)}”`}.${started}`;
     const of = `request ${c.request + 1} of ${s.reqs.length}`;
     if (!s.linked) return `Ran at ${of}. ${client(s.client)} does not log which script ran it.`;
     const mates = s.reqs[c.request].calls.filter((x) => x !== c);
     const shown = mates.slice(0, 6).map((x) => `<a href="${callHref(s, x)}" data-swap>${esc(x.target)}</a>`).join(', ');
-    return `Sent by ${of}${mates.length ? `, together with ${shown}${mates.length > 6 ? ` and ${mates.length - 6} more` : ''}` : ''}.`;
+    return `Sent by ${of}${mates.length ? `, together with ${shown}${mates.length > 6 ? ` and ${mates.length - 6} more` : ''}` : ''}.${started}`;
   };
   const stayed = (s, c) => {
+    if (c.own) return '';
     if (!s.linked || !c.returned) return '';
     if (!c.reads) {
       const next = s.reqs[c.request + 1];
@@ -568,7 +604,7 @@ window.Dash = (() => {
       ['Sent', c.sent == null ? '–' : `~${fmt(c.sent)}`, 'tokens'],
       ['Returned', c.returned == null ? '–' : `~${fmt(c.returned)}`, c.returned == null ? 'not logged' : `tokens${lines ? `, ${plural(lines, 'line')}` : ''}`],
     ];
-    return `<article class="dx-call" aria-label="Call ${c.n + 1}"><header><h2 class="dx-cut1">${swatch(c.to)}${DEST[c.to]}, ${esc(c.target)}</h2><span class="dx-sp"></span>${steps('call')}<a class="lx-btn dx-close" href="${base(s)}/i${s.reqs[c.request].p + 1}" data-swap>Close</a></header>
+    return `<article class="dx-call" aria-label="Call ${c.n + 1}"><header><h2 class="dx-cut1">${swatch(c.to)}${DEST[c.to]}, ${esc(c.target)}</h2><span class="dx-sp"></span>${steps('call')}<a class="lx-btn dx-close" href="${base(s)}/i${ST.it + 1}" data-swap>Close</a></header>
       <dl class="dx-fa">${facts.map(([a, b, d]) => `<div><dt>${a}</dt><dd>${b}${d ? `<small>${d}</small>` : ''}</dd></div>`).join('')}</dl><p class="dx-sit">${sits(s, c)}</p>${callText(c)}<p class="dx-note">${stayed(s, c)}</p></article>`;
   };
   // Asks for the text once per opened call.
@@ -586,9 +622,15 @@ window.Dash = (() => {
   // ---------------------------------------------------------------- tree
   // Only what the log records: the prompt, its requests in order and the
   // calls each request sent. Without a link to the request no arrow is drawn.
-  const chip = (s, c) => `<a class="dx-chp${ST.call === c.n ? ' dx-on' : ''}${c.failed ? ' dx-no' : ''}" id="dx-c${c.n + 1}" href="${callHref(s, c)}"${ST.call !== null ? ' data-swap' : ''} data-tip="${DEST[c.to]}, ${esc(c.target)}${c.failed ? ', failed' : ''}\n${clock(c.at)}, took ${took(c.took)}${c.returned == null ? '' : `, returned ~${fmt(c.returned)}`}\nClick to open">${swatch(c.to)}${c.failed ? '✕ ' : ''}${esc(chipText(c))}</a>`;
+  const chip = (s, c) => `<a class="dx-chp${ST.call === c.n ? ' dx-on' : ''}${c.failed ? ' dx-no' : ''}" id="dx-c${c.n + 1}" href="${callHref(s, c)}"${ST.call !== null ? ' data-swap' : ''} data-tip="${DEST[c.to]}, ${esc(c.target)}${c.failed ? ', failed' : ''}\n${clock(c.at)}, took ${took(c.took)}${c.returned == null ? '' : `, returned ~${fmt(c.returned)}`}\nClick to open">${swatch(c.to)}${c.failed ? '✕ ' : ''}${c.subs ? 'Subagent ' : ''}${esc(chipText(c))}</a>`;
   const chipText = (c) => (c.target.length > 34 ? `${c.target.slice(0, 33).trimEnd()}…` : c.target);
-  const chipWidth = (c) => (chipText(c).length + (c.failed ? 2 : 0)) * 7.4 + 32;
+  const chipWidth = (c) => (chipText(c).length + (c.failed ? 2 : 0) + (c.subs ? 9 : 0)) * 7.4 + 32;
+  // Closed subagents, by number.
+  const SHUT = new Set();
+  const branch = (s, a, W) => {
+    const open = !SHUT.has(a.i);
+    return `<section class="dx-sub"><button class="dx-sh" type="button" aria-expanded="${open}" ${act(`shut${a.i}`, () => { if (open) SHUT.add(a.i); else SHUT.delete(a.i); view.draw(); })}><i>${open ? '▾' : '▸'}</i><b>${esc(a.kind)}</b> <span>${esc(a.task)}</span><small>${a.parent ? '' : 'no link to a call in the log, '}${plural(a.reqs.length, 'request')}, ${plural(a.calls.length, 'call')}${a.failed ? `, <span class="dx-bad">✕ ${a.failed}</span>` : ''}, ${fmt(a.burn)} burned</small></button>${open ? flow(s, a.reqs, W, false) : ''}</section>`;
+  };
   const flow = (s, reqs, W, plain) => {
     let out = '';
     let row = [];
@@ -609,6 +651,8 @@ window.Dash = (() => {
         row.push(G.length > 1 ? `<span class="dx-tog" data-tip="${G.length} calls sent by one request">${G.map((c) => chip(s, c)).join('')}</span>` : chip(s, G[0]));
         w += need;
       });
+      const started = q.calls.flatMap((c) => c.subs || []);
+      if (started.length) { flush(); started.forEach((a) => { out += branch(s, a, Math.max(260, W - 84)); }); }
     });
     flush();
     return out;
@@ -616,12 +660,12 @@ window.Dash = (() => {
   const used = (calls) => legend(new Set(calls.map((c) => c.to)));
   const treeView = (s, p, W) => {
     const R = s.reqs.slice(p.from, p.to + 1);
-    if (!p.calls.length) return callsView(s, p);
+    if (!p.count) return callsView(s, p);
     const silent = R.filter((q) => !q.calls.length).length;
     const how = s.linked
-      ? `${plural(R.length, 'request')}, ${plural(p.calls.length, 'call')}. An arrow leads to the next request. Calls in one frame were sent by the same request.${silent ? ` ${plural(silent, 'request')} without calls ${silent === 1 ? 'is' : 'are'} left out.` : ''}`
+      ? `${plural(R.length, 'request')}, ${plural(p.calls.length, 'call')}. An arrow leads to the next request. Calls in one frame were sent by the same request.${silent ? ` ${plural(silent, 'request')} without calls ${silent === 1 ? 'is' : 'are'} left out.` : ''}${p.subs.length ? ` ${plural(p.subs.length, 'subagent')} ${p.subs.length === 1 ? 'opens' : 'open'} under the call that started ${p.subs.length === 1 ? 'it' : 'them'}.` : ''}`
       : `${plural(R.length, 'request')}, ${plural(p.calls.length, 'call')}, in the order they ran. ${client(s.client)} does not log which script ran which command, so no such line is drawn.`;
-    return `<p class="dx-key1">${how} ${used(p.calls)}</p><div class="dx-tree"><p class="dx-nd"><b>${BY[p.by] || BY.you}</b> ${esc(p.text)}</p>${flow(s, R, W - 20, !s.linked)}${p.state || p.outcome ? `<p class="dx-nd">${p.state ? `<b>${stateMark(p)}</b> ` : ''}${esc(p.outcome || '')}</p>` : ''}</div>`;
+    return `<p class="dx-key1">${how} ${used(p.calls)}</p><div class="dx-tree"><p class="dx-nd"><b>${BY[p.by] || BY.you}</b> ${esc(p.text)}</p>${flow(s, R, W - 20, !s.linked)}${p.subs.filter((a) => !a.parent).map((a) => branch(s, a, Math.max(260, W - 104))).join('')}${p.state || p.outcome ? `<p class="dx-nd">${p.state ? `<b>${stateMark(p)}</b> ` : ''}${esc(p.outcome || '')}</p>` : ''}</div>`;
   };
   // The same tree for the whole session, one line per iteration.
   const treeAll = (s, W) => {
@@ -644,7 +688,7 @@ window.Dash = (() => {
       }).join(''), plural(p.to - p.from + 1, 'request'));
     };
     const column = per > 1 ? `A column is ${per} requests` : 'A column is a request';
-    return `<p class="dx-key1">${column}, a square is a call ${s.linked ? 'it sent' : 'that ran at it'}, up to three in a column. A cross is a failed call, a tall line is a compaction. ${used(s.calls)}</p><div class="dx-tall">${s.prompts.map((p) => `<button class="dx-tp" type="button" id="it${p.i + 1}" ${act(`ti${p.i}`, () => { ST.tab = 'tree'; view.go(`${base(s)}/i${p.i + 1}`); })}><span class="dx-pn">${p.i + 1}</span><b class="dx-cut1">${esc(p.text)}</b><span class="dx-num lx-muted">${plural(p.calls.length, 'call')}${p.failed ? `, <span class="dx-bad">✕ ${p.failed}</span>` : ''}</span>${strip(p)}</button>`).join('')}</div>`;
+    return `<p class="dx-key1">${column}, a square is a call ${s.linked ? 'it sent' : 'that ran at it'}, up to three in a column. A cross is a failed call, a tall line is a compaction. ${used(s.calls)}</p><div class="dx-tall">${s.prompts.map((p) => `<button class="dx-tp" type="button" id="it${p.i + 1}" ${act(`ti${p.i}`, () => { ST.tab = 'tree'; view.go(`${base(s)}/i${p.i + 1}`); })}><span class="dx-pn">${p.i + 1}</span><b class="dx-cut1">${esc(p.text)}</b><span class="dx-num lx-muted">${plural(p.count, 'call')}${p.failed ? `, <span class="dx-bad">✕ ${p.failed}</span>` : ''}</span>${strip(p)}</button>${p.subs.map((a) => `<button class="dx-tsb" type="button" style="margin-left:${24 + Math.min(a.depth, 5) * 20}px" ${act(`ta${a.i}`, () => { ST.tab = 'tree'; SHUT.delete(a.i); view.go(a.parent ? callHref(s, a.parent) : `${base(s)}/i${p.i + 1}`); })}>${swatch('agents')}<b>${esc(a.kind)}</b> <span class="dx-cut1">${esc(a.task)}</span> <span class="dx-num lx-muted">${plural(a.calls.length, 'call')}, ${fmt(a.burn)} burned</span></button>`).join('')}`).join('')}</div>`;
   };
 
   // Views of one iteration, one at a time.
@@ -674,6 +718,6 @@ window.Dash = (() => {
   return {
     MIN, $, $$, sum, clamp, esc, int, fmt, pct, plural, times, clock, span, took, midnight, daysAgo, dayName, client, CLIENTS,
     DEST, SHORT, CAUSE, ORDER, COLOR, est, bg, swatch, dot, failedMark, bar, legend, text, svg, DEFS, nice, round, acts, act, api,
-    model, ST, view, base, stepTo, steps, crumbs, sessionHtml, afterSession, axis, treeView, treeAll,
+    model, ST, view, base, stepTo, steps, crumbs, sessionHtml, afterSession, axis, treeView, treeAll, placeOf,
   };
 })();

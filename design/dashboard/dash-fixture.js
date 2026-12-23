@@ -180,12 +180,13 @@ const story = (id) => {
     lastEvent: ms(s, s.end), cuts: s.reqs.filter((q) => q.cut).map((q) => q.i),
     requests: s.reqs.map((q) => { const known = Object.entries(q.by).reduce((a, [k, v]) => a + (k === "gap" ? 0 : v), 0); return [ms(s, q.at), q.ctx, q.ctx - q.fresh, q.out, CLASSES.map((k) => k === "gap" ? q.ctx - known : q.by[k] || 0)]; }),
     iterations: s.prompts.map((p) => ({ from: p.from, to: p.to, at: ms(s, p.at), end: ms(s, p.at + p.dur), text: p.text, by: p.wake ? "task" : "you", state: p.state === "live" ? "open" : p.state, outcome: p.outcome })),
+    agents: s.subs.map((a) => ({ kind: a.kind, task: a.task, parent: key(s, a.parent), cuts: [], requests: a.reqs.map((q) => [ms(s, q.at), q.ctx, q.ctx - q.fresh, q.out]), calls: a.calls.map((c) => ({ key: key(s, c), at: ms(s, c.at), took: Math.round(c.took * 1000), failed: c.failed, exit: c.exit, to: c.dest, target: c.target, request: c.sreq, sent: c.args, returned: c.size, in: null, reads: 0 })) })), unreadSubagents: 0,
     calls: s.calls.map((c) => ({ key: key(s, c), at: ms(s, c.at), took: Math.round(c.took * 1000), failed: c.failed, exit: c.exit, to: c.dest, target: c.target, request: c.req, sent: c.args, returned: c.size, in: codex(s) || !c.reads ? null : c.in, reads: codex(s) ? 0 : c.reads })),
   };
 };
 const SLOT = 15 * 60000;
 const ORDINALS = [...Array.from({ length: 10 }, (_, i) => 1 + 2 * i), ...Array.from({ length: 71 }, (_, i) => 21 + 4 * i)];
-const FIELDS = ["at", "burn", "cached", "known", "requests", "cuts", "active"];
+const FIELDS = ["at", "burn", "cached", "known", "requests", "cuts", "active", "sub", "subs"];
 const home = (period = "7d") => {
   const since = period === "all" ? null : new Date(2026, 11, { today: 23, "7d": 17, "30d": -6 }[period]).getTime();
   const sessions = SESSIONS.map((s) => {
@@ -196,13 +197,19 @@ const home = (period = "7d") => {
     data.requests.forEach((q, i) => q[4].forEach((v, c) => { row(i)[5 + c] += v; }));
     data.iterations.forEach((p) => { row(p.from)[1] += 1; });
     data.calls.forEach((c) => { const r = row(c.request); r[2] += 1; r[3] += c.failed ? 1 : 0; r[4] += 1; r[15 + CLASSES.indexOf(c.to)] += 1; });
-    return { id: sid(s), facts: { calls: true, rows: [...rows.values()].filter((r) => since === null || r[0] >= since) }, name: s.title, project: s.project, client: codex(s) ? "codex" : "claude", review: false, first: ms(s, s.reqs[0].at), last: ms(s, s.reqs.at(-1).at), total: s.reqs.reduce((a, q) => a + q.ctx, 0), requests: s.reqs.length, peak: s.peak, firstCut: s.reqs.find((q) => q.cut)?.i ?? null, curve: ORDINALS.filter((n) => n <= s.reqs.length).map((n) => s.reqs[n - 1].ctx), slots: [...slots.values()].sort((a, b) => a[0] - b[0]) };
+    // Subagents join the same slots, like on the server.
+    s.subs.forEach((a) => {
+      const slotOf = (q) => Math.floor(ms(s, q.at) / SLOT) * SLOT;
+      a.reqs.forEach((q, i) => { const k = slotOf(q); if (since !== null && k < since) return; const r = slots.get(k) || slots.set(k, FIELDS.map((f) => f === "at" ? k : 0)).get(k); [[1, q.ctx], [2, q.ctx - q.fresh], [3, q.ctx], [4, 1], [7, q.ctx], [8, i ? 0 : 1]].forEach(([j, v]) => { r[j] += v; }); const f = rows.get(k) || rows.set(k, [k, 0, 0, 0, 0, ...CLASSES.map(() => 0), ...CLASSES.map(() => 0)]).get(k); f[5 + 6] += q.ctx; });
+      a.calls.forEach((c) => { const r = rows.get(slotOf(a.reqs[c.sreq])); r[2] += 1; r[3] += c.failed ? 1 : 0; r[4] += 1; r[15 + CLASSES.indexOf(c.dest)] += 1; });
+    });
+    return { id: sid(s), facts: { calls: true, rows: [...rows.values()].filter((r) => since === null || r[0] >= since) }, name: s.title, project: s.project, client: codex(s) ? "codex" : "claude", review: false, first: ms(s, s.reqs[0].at), last: ms(s, s.reqs.at(-1).at), total: s.reqs.reduce((a, q) => a + q.ctx, 0) + s.subs.reduce((a, x) => a + x.reqs.reduce((b, q) => b + q.ctx, 0), 0), requests: s.reqs.length, peak: s.peak, firstCut: s.reqs.find((q) => q.cut)?.i ?? null, curve: ORDINALS.filter((n) => n <= s.reqs.length).map((n) => s.reqs[n - 1].ctx), slots: [...slots.values()].sort((a, b) => a[0] - b[0]) };
   }).filter((s) => s.slots.length);
   return { now, period, since, slotMs: SLOT, slotFields: FIELDS, ordinals: ORDINALS, sessions, factFields: ["its", "calls", "failed", "judged"], classes: CLASSES, pending: 0, empty: 0, unreadable: 0, roots: 2 };
 };
 // Like the server: masked text of one call and the number of hidden values.
 const callOf = (id, k) => {
-  const s = SESSIONS.find((x) => sid(x) === id), c = s && s.calls.find((x) => key(s, x) === k);
+  const s = SESSIONS.find((x) => sid(x) === id), c = s && s.all.find((x) => key(s, x) === k);
   if (!c) throw new Error("No such call on the board");
   const t = callText(c), part = (text) => ({ text, hidden: (text.match(/\u2588+/g) || []).length, bytes: text.length, cut: false });
   return { key: k, input: part(t.input), output: part(t.lines.join("\n")) };

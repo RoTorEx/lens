@@ -13,6 +13,7 @@ mod review;
 mod snapshot;
 mod startup;
 mod story;
+mod subagents;
 mod telemetry;
 mod titles;
 mod tui;

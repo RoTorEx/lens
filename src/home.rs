@@ -74,8 +74,9 @@ pub fn times(requests: &[Request], fallback: Option<i64>) -> Vec<i64> {
 
 /// What the numbers in a slot row mean. `known` is the input whose cache share
 /// the log records; `active` is milliseconds without pauses.
-pub const SLOT_FIELDS: [&str; 7] = [
-    "at", "burn", "cached", "known", "requests", "cuts", "active",
+/// `sub` is the part of `burn` that subagents read, `subs` how many started.
+pub const SLOT_FIELDS: [&str; 9] = [
+    "at", "burn", "cached", "known", "requests", "cuts", "active", "sub", "subs",
 ];
 
 /// Rows in the order of [`SLOT_FIELDS`], from `since` on.
@@ -116,7 +117,9 @@ pub fn slots(
                 slot.known,
                 slot.requests,
                 slot.cuts,
-                slot.active
+                slot.active,
+                0,
+                0
             ])
         })
         .collect()
@@ -152,9 +155,12 @@ mod tests {
         let times = times(&requests, None);
         let rows = slots(&requests, &times, &[3], None);
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0], json!([SLOT_MS, 60, 34, 40, 3, 0, SLOT_MS - 1]));
+        assert_eq!(
+            rows[0],
+            json!([SLOT_MS, 60, 34, 40, 3, 0, SLOT_MS - 1, 0, 0])
+        );
         // The long gap before the last request is not work.
-        assert_eq!(rows[1], json!([5 * SLOT_MS, 40, 0, 40, 1, 1, 0]));
+        assert_eq!(rows[1], json!([5 * SLOT_MS, 40, 0, 40, 1, 1, 0, 0, 0]));
         assert_eq!(
             slots(&requests, &times, &[3], Some(2 * SLOT_MS)).len(),
             1,

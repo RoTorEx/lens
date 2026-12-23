@@ -83,6 +83,12 @@ from the size of incoming tool results.
   loopback page. Values that look like keys are replaced before the text
   leaves the reader, and there is no way to show them; the page says that the
   check can miss one. Prompts, answers and call labels pass the same check.
+- Home and the session view include Claude Code subagents: their tokens,
+  requests, calls and failures. The first page that shows a total already has
+  them, so a total without them never appears there. Their logs are read next
+  to the session's own log; a request copied from another log counts once.
+  Overview, Sessions, the terminal viewer and `lens mcp` count the main agent
+  only, and those pages are labelled. "Worked" time is the main agent's.
 - Home counts requests inside whole local days: a period of 7 days is today
   and the 6 days before it. A session that also ran earlier shows its whole
   total in a separate column. "Usual" is a straight line through the sessions
@@ -410,6 +416,8 @@ or the SQLite index. It serves the operator's own agent on the same machine.
 - src/home.rs adds up the requests of a period in 15-minute slots.
 - src/call.rs reads the text of one opened call; src/mask.rs hides key-like
   values in it.
+- src/subagents.rs reads the logs of a session's subagents and adds them to
+  Home and the session view.
 - src/story.rs derives one session as iterations, calls and context by
   destination, in memory.
 - src/web.rs serves the loopback dashboard and its JSON API; its pages and

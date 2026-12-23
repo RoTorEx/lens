@@ -2902,6 +2902,110 @@ fn an_opened_call_shows_its_text_masked_and_leaves_no_copy() {
     );
 }
 
+/// A subagent log next to the orchard session. `name` is its file name.
+fn orchard_subagent(fixture: &Fixture, name: &str, started_by: Option<&str>, lines: &[Value]) {
+    let lines: Vec<Value> = lines
+        .iter()
+        .map(|line| {
+            let mut line = line.clone();
+            line["isSidechain"] = json!(true);
+            line
+        })
+        .collect();
+    let base = ".claude/projects/demo/orchard/subagents";
+    let path = fixture.journal(&format!("{base}/agent-{name}.jsonl"), &lines);
+    let mut meta = json!({"agentType":"Explore","description":"Look for ripe plums"});
+    if let Some(id) = started_by {
+        meta["toolUseId"] = json!(id);
+    }
+    fs::write(path.with_extension("meta.json"), meta.to_string()).unwrap();
+}
+
+#[test]
+fn subagents_grow_every_total_by_the_same_amount() {
+    let fixture = Fixture::new();
+    fixture.journal(".claude/projects/demo/orchard.jsonl", &orchard_journal());
+    orchard_subagent(
+        &fixture,
+        "a1",
+        Some("c4"),
+        &[
+            claude_user(101, json!("Look for ripe plums")),
+            claude_request(
+                101,
+                "s1",
+                700,
+                "tool_use",
+                json!([tool_use("d1", "Grep", json!({"pattern":"plum"}))]),
+            ),
+            claude_user(102, json!([tool_result("d1", "one plum", true)])),
+            claude_request(103, "s2", 900, "end_turn", json!([{"type":"text","text":"One."}])),
+        ],
+    );
+    // A copy of a request of the main log is counted once.
+    orchard_subagent(
+        &fixture,
+        "a2",
+        None,
+        &[
+            claude_request(1, "r1", 1_000, "end_turn", json!([])),
+            claude_request(104, "s3", 50, "end_turn", json!([])),
+        ],
+    );
+    let (_server, port, address) = watch(&fixture);
+
+    // The first page already includes them, before calls are known.
+    let first = dashboard_json(port, &address, "/api/home?period=all");
+    let burn = |home: &Value| -> (i64, i64) {
+        home["sessions"][0]["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .fold((0, 0), |(burn, sub), slot| {
+                (burn + slot[1].as_i64().unwrap(), sub + slot[7].as_i64().unwrap())
+            })
+    };
+    assert_eq!(burn(&first), (4_400 + 1_650, 1_650));
+    let home = settled_home(port, &address);
+    assert_eq!(burn(&home), (6_050, 1_650));
+    assert_eq!(home["sessions"][0]["total"], 6_050);
+    let rows = home["sessions"][0]["facts"]["rows"].as_array().unwrap();
+    let sum = |from: usize, to: usize| -> i64 {
+        rows.iter()
+            .flat_map(|row| &row.as_array().unwrap()[from..to])
+            .map(|v| v.as_i64().unwrap())
+            .sum()
+    };
+    assert_eq!([sum(1, 2), sum(2, 3), sum(3, 4)], [3, 5, 2]);
+    assert_eq!(sum(5, 15), 6_050);
+
+    let story = dashboard_json(port, &address, "/api/story?id=claude%3Aorchard");
+    let agents = story["agents"].as_array().unwrap();
+    assert_eq!(agents.len(), 2);
+    assert_eq!(agents[0]["kind"], "Explore");
+    let parent = story["calls"].as_array().unwrap().last().unwrap();
+    assert_eq!(agents[0]["parent"], parent["key"]);
+    assert_eq!(agents[1]["parent"], Value::Null);
+    let total: i64 = story["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(agents.iter().flat_map(|a| a["requests"].as_array().unwrap()))
+        .map(|request| request[1].as_i64().unwrap())
+        .sum();
+    assert_eq!(total, 6_050);
+
+    // Its call opens from its own log.
+    let key = agents[0]["calls"][0]["key"].as_str().unwrap();
+    let call = dashboard_json(
+        port,
+        &address,
+        &format!("/api/call?id=claude%3Aorchard&call={key}"),
+    );
+    assert_eq!(call["input"]["text"], "plum");
+    assert_eq!(call["output"]["text"], "one plum");
+}
+
 /// Home after every journal of the period has been read.
 fn settled_home(port: u16, address: &str) -> Value {
     for _ in 0..200 {

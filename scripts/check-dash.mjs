@@ -53,4 +53,22 @@ assert.equal(count(flat, 'class="dx-tog"') + count(flat, 'class="dx-arr"'), 0);
 assert.equal(count(flat, 'class="dx-chp'), 3);
 assert.match(flat, /does not log which script/);
 
+// A subagent opens under the call that started it and grows every total; one
+// without a link stays visible and says so.
+const sub = (parent, input) => ({
+  kind: 'Explore', task: 'Look for ripe plums', parent, cuts: [], requests: [[2 * MIN, input, 0, 1]],
+  calls: [{ ...call(0, 'files', `Read ${input}.ts`, true), key: `sub-${input}` }],
+});
+const whole = Dash.model({ ...story(true), agents: [sub('1-npm test', 1_000), sub('sub-1000', 70), sub(null, 5)] });
+assert.deepEqual([whole.burn, whole.all.length, whole.failed], [100 + 200 + 300 + 50 + 90 + 1_075, 8, 4]);
+assert.equal(whole.prompts[0].burn, 100 + 200 + 1_075);
+assert.equal(whole.prompts.reduce((n, p) => n + p.burn, 0), whole.burn);
+assert.equal(whole.prompts.reduce((n, p) => n + p.count, 0), whole.all.length);
+assert.deepEqual(whole.agents.map((a) => [a.p, a.depth]), [[0, 1], [0, 2], [0, 1]]);
+const nested = Dash.treeView(whole, whole.prompts[0], 900);
+assert.equal(count(nested, 'class="dx-sub"'), 3);
+assert.equal(count(nested, 'no link to a call'), 1);
+assert.ok(nested.indexOf('npm test') < nested.indexOf('Read 1000.ts') && nested.indexOf('Read 1000.ts') < nested.indexOf('Read 70.ts'));
+assert.equal(Dash.placeOf(whole, whole.all[6]), 0);
+
 console.log('Checked pauses, compactions and the call tree');
