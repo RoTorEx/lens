@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-23
+
 - Include Claude and Codex sessions when a profile links its journal directory
   directly to the default location.
 - Open `lens watch` on a new page. A session is now a line of iterations: one
