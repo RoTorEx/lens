@@ -14,7 +14,7 @@ use crate::story::{CLASSES, Story};
 
 /// Changes when the meaning of a stored figure changes, so that old and new
 /// figures never meet on one page.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 const WORKERS: usize = 4;
 /// Journals handed to the workers at a time. Work stops soon after the page
 /// stops asking.
@@ -26,7 +26,8 @@ pub const ATTEMPTS: u32 = 3;
 /// class of `story::CLASS_IDS`.
 pub const FIELDS: [&str; 4] = ["its", "calls", "failed", "judged"];
 
-/// `{calls: whether the log records calls, rows: [[slot, …FIELDS, …split, …to]]}`
+/// `{calls: whether the log records calls, price: [USD, its input,
+/// incomplete], rows: [[slot, …FIELDS, …split, …to]]}`
 pub fn figures(story: &Story, times: &[i64]) -> Value {
     const HEAD: usize = FIELDS.len();
     let mut slots = BTreeMap::<i64, [i64; HEAD + 2 * CLASSES]>::new();
@@ -52,7 +53,10 @@ pub fn figures(story: &Story, times: &[i64]) -> Value {
         .into_iter()
         .map(|(start, row)| std::iter::once(start).chain(row).collect())
         .collect();
-    json!({ "calls": story.records_calls, "rows": rows })
+    let price = story
+        .price
+        .map(|price| json!([price.usd, price.input, price.incomplete]));
+    json!({ "calls": story.records_calls, "price": price, "rows": rows })
 }
 
 struct Job {

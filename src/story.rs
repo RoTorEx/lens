@@ -257,6 +257,7 @@ pub struct Story {
     pub calls: Vec<Call>,
     /// Whether the log ties a call to the request that sent it.
     pub linked: bool,
+    pub price: Option<Price>,
     /// Whether this kind of log records tool calls at all.
     pub records_calls: bool,
     pub last_event: Option<i64>,
@@ -301,7 +302,69 @@ struct Marks {
     /// Turn ends by offset.
     ends: Vec<(i64, State)>,
     items: Vec<CodexItem>,
+    price: Option<Price>,
     last_event: Option<i64>,
+}
+
+/// What Claude Code itself recorded about the cost at API prices, and the
+/// input it counted for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Price {
+    pub usd: f64,
+    pub input: i64,
+    /// Totals of earlier runs, after which the client counted from zero.
+    pub before: (f64, i64),
+    pub incomplete: bool,
+}
+
+impl Price {
+    /// Each record repeats the running totals; a smaller one starts again.
+    fn add(&mut self, usd: f64, input: i64, incomplete: bool) {
+        let running = self.input - self.before.1;
+        if input < running {
+            self.before = (self.usd, self.input);
+        }
+        self.usd = self.before.0 + usd;
+        self.input = self.before.1 + input;
+        self.incomplete |= incomplete;
+    }
+
+    /// The price belongs to a session only when it covers the same input.
+    /// After `/clear` the client keeps counting, so a record can hold the
+    /// work of another session; it can also miss a part of this one. Small
+    /// helper requests that the log leaves out are allowed for.
+    pub fn json(self, input: i64) -> Value {
+        let ratio = self.input as f64 / input.max(1) as f64;
+        let covers = if self.incomplete {
+            "unknown"
+        } else if ratio < 0.98 {
+            "part"
+        } else if ratio > 1.25 {
+            "more"
+        } else {
+            "all"
+        };
+        json!({ "covers": covers, "usd": (covers == "all").then_some(self.usd) })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CostState {
+    #[serde(rename = "totalCostUSD")]
+    usd: f64,
+    #[serde(default)]
+    has_unknown_model_cost: bool,
+    #[serde(default)]
+    model_usage: HashMap<String, CostUsage>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct CostUsage {
+    input_tokens: i64,
+    cache_read_input_tokens: i64,
+    cache_creation_input_tokens: i64,
 }
 
 #[derive(Deserialize)]
@@ -438,6 +501,24 @@ fn marks(session: &Session) -> Result<Marks> {
                 }
             }
             match (client, frame.kind) {
+                (Client::Claude, "cost-state") => {
+                    if let Ok(cost) = serde_json::from_slice::<CostState>(line) {
+                        let input = cost
+                            .model_usage
+                            .values()
+                            .map(|usage| {
+                                usage.input_tokens
+                                    + usage.cache_read_input_tokens
+                                    + usage.cache_creation_input_tokens
+                            })
+                            .sum();
+                        marks.price.get_or_insert_default().add(
+                            cost.usd,
+                            input,
+                            cost.has_unknown_model_cost,
+                        );
+                    }
+                }
                 (Client::Claude, "assistant") => {
                     marks.last_event = marks.last_event.max(at);
                     if let Some(reply) = frame
@@ -700,6 +781,7 @@ impl Story {
             iterations,
             calls,
             linked,
+            price: marks.price,
             records_calls: parts.attribution.is_some() && session.client != Client::Gemini,
             last_event: marks.last_event,
         })
@@ -935,4 +1017,26 @@ fn iterations(requests: &[Request], parts: &Parts<'_>, marks: &Marks) -> Vec<Ite
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_price_counts_once_and_only_for_the_same_input() {
+        let mut price = Price::default();
+        price.add(1.0, 100, false);
+        price.add(1.0, 100, false);
+        price.add(3.0, 250, false);
+        // The client started from zero.
+        price.add(0.5, 50, false);
+        price.add(1.0, 90, false);
+        assert_eq!((price.usd, price.input), (4.0, 340));
+        assert_eq!(price.json(340), json!({"covers":"all","usd":4.0}));
+        assert_eq!(price.json(500), json!({"covers":"part","usd":null}));
+        assert_eq!(price.json(100), json!({"covers":"more","usd":null}));
+        price.add(2.0, 100, true);
+        assert_eq!(price.json(350)["covers"], "unknown");
+    }
 }

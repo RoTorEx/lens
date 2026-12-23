@@ -2939,7 +2939,13 @@ fn subagents_grow_every_total_by_the_same_amount() {
                 json!([tool_use("d1", "Grep", json!({"pattern":"plum"}))]),
             ),
             claude_user(102, json!([tool_result("d1", "one plum", true)])),
-            claude_request(103, "s2", 900, "end_turn", json!([{"type":"text","text":"One."}])),
+            claude_request(
+                103,
+                "s2",
+                900,
+                "end_turn",
+                json!([{"type":"text","text":"One."}]),
+            ),
         ],
     );
     // A copy of a request of the main log is counted once.
@@ -2962,7 +2968,10 @@ fn subagents_grow_every_total_by_the_same_amount() {
             .unwrap()
             .iter()
             .fold((0, 0), |(burn, sub), slot| {
-                (burn + slot[1].as_i64().unwrap(), sub + slot[7].as_i64().unwrap())
+                (
+                    burn + slot[1].as_i64().unwrap(),
+                    sub + slot[7].as_i64().unwrap(),
+                )
             })
     };
     assert_eq!(burn(&first), (4_400 + 1_650, 1_650));
@@ -2990,7 +2999,11 @@ fn subagents_grow_every_total_by_the_same_amount() {
         .as_array()
         .unwrap()
         .iter()
-        .chain(agents.iter().flat_map(|a| a["requests"].as_array().unwrap()))
+        .chain(
+            agents
+                .iter()
+                .flat_map(|a| a["requests"].as_array().unwrap()),
+        )
         .map(|request| request[1].as_i64().unwrap())
         .sum();
     assert_eq!(total, 6_050);
@@ -3056,7 +3069,7 @@ fn home_counts_calls_and_failures_like_the_story_and_stores_only_numbers() {
     assert!(
         stored
             .chars()
-            .all(|c| c.is_ascii_digit() || "{}[]\",:-calsrowtue".contains(c)),
+            .all(|c| c.is_ascii_digit() || "{}[]\",:-.calsrowtuepinf".contains(c)),
         "only numbers are stored: {stored}"
     );
 }

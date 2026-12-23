@@ -116,9 +116,13 @@
     const parts = D.ORDER.filter((k) => f[`b_${k}`] > 0);
     return `<span class="dx-mix" data-tip="${esc(parts.map((k) => `${D.SHORT[k]} ${D.pct(f[`b_${k}`], f.burn)}`).join('\n'))}">${parts.map((k) => `<i style="width:${(f[`b_${k}`] / f.burn) * 100}%;${D.bg(k)}"></i>`).join('')}</span>`;
   };
+  const cap = (t) => t[0].toUpperCase() + t.slice(1);
   const EXTRA = [
     ['fresh', 'New', (s) => figures(s).known - figures(s).cached, (s) => (figures(s).known ? fmt(figures(s).known - figures(s).cached) : none('This log does not say what came from cache')), (L) => fmt(sum(L, (s) => figures(s).known - figures(s).cached))],
     ['subs', 'Subagents', (s) => figures(s).subs, (s) => (figures(s).subs ? `${int(figures(s).subs)}, ${fmt(figures(s).sub)}` : dot), (L) => { const n = sum(L, (s) => figures(s).subs); return n ? `${int(n)}, ${fmt(sum(L, (s) => figures(s).sub))}` : dot; }],
+    // Claude Code records one price for a whole session, so it is not cut to
+    // the period.
+    ['price', 'API price', (s) => s.price?.usd ?? -1, (s) => (wait() ? soon : s.price?.usd != null ? `<span data-tip="At API prices, recorded by Claude Code for the whole session">~$${s.price.usd.toFixed(2)}</span>` : none(cap(D.priceWhy(s)))), (L) => { const P = L.filter((s) => s.price?.usd != null); return wait() ? soon : P.length ? `<span data-tip="Whole sessions, ${plural(P.length, 'price')} known of ${L.length}">~$${Math.round(sum(P, (s) => s.price.usd)).toLocaleString('en-US')}</span>` : dot; }],
     ['peak', 'Peak', (s) => s.peak, (s) => fmt(s.peak), () => ''],
     ['mix', 'What burned it', (s) => figures(s).b_start / Math.max(1, figures(s).burn), (s) => (wait() || !s.facts ? counted(s, 'its') : mix(s)), () => '', 1],
     ...DEST.map((k) => [`n_${k}`, D.SHORT[k], (s) => figures(s)[`n_${k}`], (s) => heat(s, k), (L) => summed(L, `n_${k}`)]),

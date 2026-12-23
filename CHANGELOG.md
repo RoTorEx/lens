@@ -29,6 +29,9 @@
   grow several times. The session tree shows each subagent under the call that
   started it. Overview, Sessions, the terminal viewer and `lens mcp` still
   count the main agent only, and the two older pages say so.
+- Show the API price that Claude Code records for a session. It appears only
+  when it covers the same tokens as the session; otherwise Lens says why there
+  is none. Other agents do not log a price.
 - Add `lens watch --port` to choose the local port.
 
 ## [0.4.4] - 2026-12-10

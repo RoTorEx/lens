@@ -24,7 +24,7 @@ use crate::journal::{Client, Discovery};
 use crate::mask::mask;
 use crate::messages::{Kind, Ordered};
 use crate::snapshot::Snapshot;
-use crate::story::{Parts, Story};
+use crate::story::{Parts, Price, Story};
 use crate::tui::reader::visible_project;
 
 const PORT: u16 = 7341;
@@ -541,13 +541,21 @@ impl App {
             {
                 rows.retain(|row| row[0].as_i64().is_some_and(|at| at >= since));
             }
+            let price = facts["price"].as_array().map(|price| Price {
+                usd: price[0].as_f64().unwrap_or(0.0),
+                input: price[1].as_i64().unwrap_or(0),
+                incomplete: price[2] == true,
+                ..Price::default()
+            });
             crate::subagents::merge(&mut Vec::new(), &mut facts, &sub, since);
             let sum = |column: usize| -> i64 {
                 sub["rows"].as_array().map_or(0, |rows| {
                     rows.iter().filter_map(|row| row[column].as_i64()).sum()
                 })
             };
+            let total = requests.iter().map(|r| r.usage.input).sum::<i64>() + sum(1);
             sessions.push(json!({
+                "price": price.map(|price| price.json(total)),
                 "facts": facts,
                 "id": session.key,
                 "name": titles.get(&session.key).cloned().unwrap_or_else(|| session.project().to_owned()),
@@ -557,7 +565,7 @@ impl App {
                     && session.model.as_deref() == Some("codex-auto-review"),
                 "first": times.first(),
                 "last": times.last(),
-                "total": requests.iter().map(|r| r.usage.input).sum::<i64>() + sum(1),
+                "total": total,
                 "requests": requests.len(),
                 "peak": session.peak,
                 "firstCut": cuts.first(),
@@ -672,6 +680,14 @@ impl App {
         let opened = &self.stories[&key].1;
         let mut value = opened.story.json();
         value["agents"] = crate::subagents::json(&opened.agents, &opened.story.calls);
+        let input = opened
+            .story
+            .requests
+            .iter()
+            .chain(opened.agents.iter().flat_map(|agent| &agent.requests))
+            .map(|request| request.usage.input)
+            .sum();
+        value["price"] = json!(opened.story.price.map(|price| price.json(input)));
         value["unreadSubagents"] = json!(opened.unread);
         value["id"] = json!(session.key);
         value["name"] = json!(

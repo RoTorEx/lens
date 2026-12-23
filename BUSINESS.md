@@ -95,6 +95,11 @@ from the size of incoming tool results.
   not be read to the end counts as not explained. With one destination chosen,
   every number of tokens on the page means only that destination and carries
   `~`; the usual line is hidden because it is not known for a part.
+- The API price is the total that Claude Code records, never a price that Lens
+  works out. The client keeps counting after `/clear`, and a record can miss
+  an earlier run, so the price is shown only when its input is between 98% and
+  125% of the session's own input. It belongs to the whole session and is not
+  cut to a period.
 - Home counts requests inside whole local days: a period of 7 days is today
   and the 6 days before it. A session that also ran earlier shows its whole
   total in a separate column. "Usual" is a straight line through the sessions

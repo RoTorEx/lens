@@ -490,6 +490,13 @@ window.Dash = (() => {
   };
 
   // ---------------------------------------------------------------- session
+  // Why there is a price, or why there is none.
+  const priceWhy = (s) => (s.client !== 'claude' ? `${client(s.client)} does not log a price` : !s.price ? 'not in this log' : {
+    all: 'recorded by Claude Code',
+    part: 'the log prices only a part of this session',
+    more: 'the recorded price includes another session',
+    unknown: 'the log misses the price of one model',
+  }[s.price.covers]);
   const about = (s) => {
     const first = s.prompts[0];
     const last = s.prompts.at(-1);
@@ -504,6 +511,7 @@ window.Dash = (() => {
       ['New tokens', s.fresh == null ? 'not logged' : fmt(s.fresh), s.fresh == null ? '' : 'not from cache'],
       ['Largest context', fmt(s.peak), ''],
       ['Started by you', int(s.prompts.filter((p) => p.by === 'you').length), s.prompts.some((p) => p.by === 'task') ? `background tasks, ${int(s.prompts.filter((p) => p.by === 'task').length)}` : ''],
+      ['API price', s.price?.usd != null ? `~$${s.price.usd.toFixed(2)}` : '–', priceWhy(s)],
       ['Model', esc(s.model || 'not logged'), ''],
     ];
     return `<div class="dx-ab"><p>${client(s.client)} in ${esc(s.project)}, ${s.live ? `still working, since ${from}` : `${from} to ${until}`}. <b>${plural(s.prompts.length, 'iteration')}</b>, ${plural(s.all.length, 'call')}${failed}, ${s.cuts.length ? `compacted ${times(s.cuts.length)}` : 'never compacted'}, <b>${fmt(s.burn)} burned</b>.</p><button class="dx-lnk" type="button" aria-expanded="${ST.more}" ${act('about', () => { ST.more = !ST.more; view.draw(); })}>${ST.more ? 'Fewer numbers' : 'More numbers'}</button></div>
@@ -719,6 +727,6 @@ window.Dash = (() => {
   return {
     MIN, $, $$, sum, clamp, esc, int, fmt, pct, plural, times, clock, span, took, midnight, daysAgo, dayName, client, CLIENTS,
     DEST, SHORT, CAUSE, ORDER, COLOR, est, bg, swatch, dot, failedMark, bar, legend, text, svg, DEFS, nice, round, acts, act, api,
-    model, ST, view, base, stepTo, steps, crumbs, sessionHtml, afterSession, axis, treeView, treeAll, placeOf,
+    model, ST, view, base, stepTo, steps, crumbs, sessionHtml, afterSession, axis, treeView, treeAll, placeOf, priceWhy,
   };
 })();
