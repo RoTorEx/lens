@@ -274,6 +274,16 @@ pub fn ordered(
                             }
                         }
                     }
+                    (Client::Antigravity, Some("CHECKPOINT"))
+                        if compactions.binary_search(&offset).is_ok() =>
+                    {
+                        // The summary also lists user requests that were still
+                        // waiting for a planner step.
+                        replacement_offsets.insert(n, offset);
+                        if let Some(summary) = record["content"].as_str() {
+                            items.push(text_item(Kind::Summary, summary));
+                        }
+                    }
                     (Client::Antigravity, _) => {
                         items.extend(provider_inputs(session.client, &record))
                     }

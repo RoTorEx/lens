@@ -83,6 +83,16 @@ impl Client {
         configured_path(variable, home).unwrap_or_else(|| home.join(default))
     }
 
+    /// The revision of what Lens reads from this client's journals. Raising it
+    /// reindexes them once, even when the files have not changed.
+    pub fn reader(self) -> i64 {
+        match self {
+            // 1: checkpoints became compaction markers.
+            Self::Antigravity => 1,
+            _ => 0,
+        }
+    }
+
     pub fn recordable(self) -> bool {
         matches!(self, Self::Claude | Self::Codex | Self::Qwen | Self::Kimi)
     }

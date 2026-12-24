@@ -2369,6 +2369,155 @@ fn antigravity_journals_index_steps_revisions_and_complete_lines() {
     );
 }
 
+const CHECKPOINTED: &str = "12345678-9012-3456-7890-123456789012";
+
+/// Two planner steps, a compaction, and one more planner step.
+fn antigravity_with_a_checkpoint(fixture: &Fixture) {
+    let step = |index: i64, kind: &str, status: &str, text: &str, input: i64| {
+        json!({
+            "type":kind, "source":"SYSTEM", "status":status, "step_index":index,
+            "created_at":format!("2026-07-20T12:00:{index:02}Z"), "content":text,
+            "model":(kind == "PLANNER_RESPONSE").then_some("local-model"),
+            "input_tokens":input, "cache_read_tokens":0, "output_tokens":4,
+        })
+    };
+    let user = |index: i64, text: &str| {
+        json!({
+            "type":"USER_INPUT", "source":"USER_EXPLICIT", "status":"DONE", "step_index":index,
+            "created_at":format!("2026-07-20T12:00:{index:02}Z"),
+            "content":format!("<USER_REQUEST>{text}</USER_REQUEST>"),
+        })
+    };
+    fixture.journal(
+        &format!(".gemini/antigravity-cli/brain/{CHECKPOINTED}/.system_generated/logs/transcript_full.jsonl"),
+        &[
+            user(0, "Water the orchard"),
+            step(1, "PLANNER_RESPONSE", "DONE", "Started", 400),
+            step(2, "CHECKPOINT", "RUNNING", "Unfinished summary", 410),
+            step(3, "PLANNER_RESPONSE", "DONE", "Still going", 500),
+            user(4, "Then prune it"),
+            step(5, "CHECKPOINT", "DONE", "Water the orchard, then prune it", 520),
+            step(6, "PLANNER_RESPONSE", "DONE", "Pruning", 60),
+        ],
+    );
+}
+
+#[test]
+fn antigravity_checkpoints_appear_as_compactions_with_their_summary() {
+    let fixture = Fixture::new();
+    antigravity_with_a_checkpoint(&fixture);
+    let review: Value = serde_json::from_str(&fixture.output(&[
+        "review",
+        "--since",
+        "1d",
+        "--until",
+        "2026-07-20T13:00:00Z",
+        "--json",
+    ]))
+    .unwrap();
+    let facts = &review["clients"]["antigravity"];
+    assert_eq!(facts["compaction_markers"], 1);
+    assert_eq!(facts["usage"]["requests"], 3);
+    assert_eq!(facts["usage"]["input_tokens"], 960);
+    assert_eq!(facts["usage"]["output_tokens"], 12);
+
+    let (_server, port, addr) = watch(&fixture);
+    let session = dashboard_json(port, &addr, &format!("/api/session?id={CHECKPOINTED}"));
+    assert_eq!(session["observedCompactions"], 1);
+    assert_eq!(session["compactions"], json!([2]));
+    let requests = session["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1]["input"], 500);
+    assert!(requests[1]["boundary"].is_null());
+    assert_eq!(requests[1]["ctx"]["tokens"]["summary"], 0);
+    assert_eq!(requests[2]["input"], 60);
+    assert_eq!(requests[2]["boundary"], "compaction");
+    // The summary replaces everything recorded before the checkpoint.
+    let after = &requests[2]["ctx"]["tokens"];
+    assert!(after["summary"].as_i64().unwrap() > 0);
+    assert_eq!(after["prompt"], 0);
+    assert_eq!(after["assistant"], 0);
+    let timing = dashboard_json(port, &addr, &format!("/api/timing?id={CHECKPOINTED}"));
+    let marks: Vec<_> = timing["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["kind"] == "Compaction")
+        .collect();
+    assert_eq!(marks.len(), 1, "{timing}");
+}
+
+#[test]
+fn an_index_without_checkpoint_markers_gains_them_once() {
+    let fixture = Fixture::new();
+    antigravity_with_a_checkpoint(&fixture);
+    fixture.journal(
+        ".claude/projects/demo/abcd.jsonl",
+        &[claude_usage("same", 10, 1)],
+    );
+    assert_eq!(indexed_count(&fixture), 4);
+    // Lens 0.5.0 wrote neither the column nor the markers. The changed input
+    // shows which journals are read again.
+    let old = fixture.index();
+    old.execute_batch(
+        "ALTER TABLE sessions DROP COLUMN reader;
+         DELETE FROM compactions;
+         UPDATE requests SET input = 900;
+         INSERT INTO startup_baselines (id, snapshot) VALUES (7, '{\"old_schema\":true}');",
+    )
+    .unwrap();
+    drop(old);
+
+    let inputs = |client: &str| -> i64 {
+        fixture
+            .index()
+            .query_row(
+                "SELECT sum(r.input) FROM requests r JOIN sessions s ON s.key = r.session
+                  WHERE s.client = ?1",
+                [client],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let markers = || -> i64 {
+        fixture
+            .index()
+            .query_row("SELECT count(*) FROM compactions", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(indexed_count(&fixture), 4);
+    assert_eq!(markers(), 1);
+    assert_eq!(inputs("antigravity"), 960);
+    assert_eq!(inputs("claude"), 900);
+    let db = fixture.index();
+    let version: i64 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 4);
+    let baseline: String = db
+        .query_row(
+            "SELECT snapshot FROM startup_baselines WHERE id = 7",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(baseline, "{\"old_schema\":true}");
+
+    // The next refresh leaves the current journal alone.
+    db.execute_batch("UPDATE requests SET input = 900;")
+        .unwrap();
+    assert_eq!(indexed_count(&fixture), 4);
+    assert_eq!(inputs("antigravity"), 2700);
+
+    // After a downgrade, 0.5.0 can index the journal again without markers.
+    // It does not know the column, so the default asks for another read.
+    db.execute_batch("DELETE FROM compactions; UPDATE sessions SET reader = 0;")
+        .unwrap();
+    assert_eq!(indexed_count(&fixture), 4);
+    assert_eq!(markers(), 1);
+    assert_eq!(inputs("claude"), 900);
+}
+
 #[test]
 fn gemini_formats_share_full_ids_and_report_only_native_usage() {
     let fixture = Fixture::new();

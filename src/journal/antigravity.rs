@@ -8,6 +8,7 @@ pub(crate) const CONTEXT_RECORDS: &[&[u8]] = &[
     b"\"USER_INPUT\"",
     b"\"SYSTEM_MESSAGE\"",
     b"\"PLANNER_RESPONSE\"",
+    b"\"CHECKPOINT\"",
 ];
 
 pub(crate) fn user_text(record: &Value) -> Option<&str> {
@@ -58,9 +59,14 @@ pub(super) fn indexing(line: &[u8]) -> serde_json::Result<(Option<i64>, IndexEve
         .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
         .map(|date| date.timestamp_millis());
     let mut event = IndexEvent::default();
-    if step.kind == "PLANNER_RESPONSE" && step.status == Some("DONE") {
-        event.request = step.sample();
-        event.model = step.model;
+    match (step.kind, step.status) {
+        ("PLANNER_RESPONSE", Some("DONE")) => {
+            event.request = step.sample();
+            event.model = step.model;
+        }
+        // A checkpoint has its own counters but is not a planner request.
+        ("CHECKPOINT", Some("DONE")) => event.compaction = Some("CHECKPOINT"),
+        _ => {}
     }
     Ok((at, event))
 }
@@ -109,6 +115,25 @@ mod tests {
                     .request
                     .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn only_a_completed_checkpoint_marks_a_compaction() {
+        for (kind, status, marker) in [
+            ("CHECKPOINT", json!("DONE"), Some("CHECKPOINT")),
+            ("CHECKPOINT", json!("RUNNING"), None),
+            ("CHECKPOINT", json!(null), None),
+            ("PLANNER_RESPONSE", json!("DONE"), None),
+        ] {
+            let step = json!({"type":kind,"source":"SYSTEM","status":status,"step_index":7,
+                "created_at":"2026-12-02T10:00:00Z","content":"Short summary",
+                "input_tokens":14,"cache_read_tokens":9,"output_tokens":7});
+            let bytes = serde_json::to_vec(&step).unwrap();
+            let (at, event) = indexing(&bytes).unwrap();
+            assert_eq!(at, Some(1_796_205_600_000));
+            assert_eq!(event.compaction, marker);
+            assert_eq!(event.request.is_some(), kind == "PLANNER_RESPONSE");
         }
     }
 

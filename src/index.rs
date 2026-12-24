@@ -25,7 +25,8 @@ const SESSION_FIELDS: &str = "
     ended INTEGER,
     cwd TEXT,
     model TEXT,
-    bad_records INTEGER NOT NULL DEFAULT 0";
+    bad_records INTEGER NOT NULL DEFAULT 0,
+    reader INTEGER NOT NULL DEFAULT 0";
 
 const SCHEMA: &str = "
 CREATE TABLE requests (
@@ -186,6 +187,13 @@ pub struct ReviewInput {
 struct Checkpoint {
     path: String,
     stamp: FileStamp,
+    reader: i64,
+}
+
+impl Checkpoint {
+    fn is_current(&self, journal: &Journal) -> bool {
+        self.stamp == journal.stamp && self.reader == journal.client.reader()
+    }
 }
 
 const SESSION_COLUMNS: &str = "
@@ -232,6 +240,14 @@ pub(crate) fn check_foreign_keys(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn has_session_column(db: &Connection, name: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = ?1)",
+        [name],
+        |row| row.get(0),
+    )
+}
+
 impl Index {
     pub fn open(path: &Path) -> Result<Self> {
         let mut db = open_local(path)?;
@@ -244,12 +260,7 @@ impl Index {
             }
             1..=3 => {
                 // Early v1 databases did not have a revision stamp.
-                let has_change_time: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'changed_at_ns')",
-                    [],
-                    |row| row.get(0),
-                )?;
-                if !has_change_time {
+                if !has_session_column(&tx, "changed_at_ns")? {
                     tx.execute_batch(
                         "ALTER TABLE sessions ADD COLUMN changed_at_ns INTEGER NOT NULL DEFAULT 0;",
                     )?;
@@ -267,7 +278,15 @@ impl Index {
                 )?;
                 check_foreign_keys(&tx)?;
             }
-            4 => {}
+            // Lens 0.5.0 opens version 4 only and ignores this column. A journal
+            // that it reindexes falls back to 0 and is read again here.
+            4 => {
+                if !has_session_column(&tx, "reader")? {
+                    tx.execute_batch(
+                        "ALTER TABLE sessions ADD COLUMN reader INTEGER NOT NULL DEFAULT 0;",
+                    )?;
+                }
+            }
             version => bail!("unsupported Lens index version {version}"),
         }
         tx.execute_batch(STARTUP_SCHEMA)?;
@@ -352,7 +371,7 @@ impl Index {
             present.insert(journal.key.as_str());
             let existing = checkpoint(&tx, &journal.key)?;
             if let Some(old) = &existing
-                && old.stamp == journal.stamp
+                && old.is_current(journal)
             {
                 let path = utf8_path(&journal.path)?;
                 if old.path != path {
@@ -551,24 +570,23 @@ impl Index {
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
             return Ok(());
         };
-        let stamp = FileStamp::from_meta(&metadata);
-        if stamp == prior.stamp || !metadata.is_file() {
-            return Ok(());
-        }
         let Some((client, _)) = key.split_once(':') else {
             return Ok(());
         };
+        let journal = Journal {
+            client: Client::from_id(client),
+            path,
+            key: key.to_owned(),
+            stamp: FileStamp::from_meta(&metadata),
+        };
+        if prior.is_current(&journal) || !metadata.is_file() {
+            return Ok(());
+        }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = checkpoint(&tx, key)?;
         if existing.is_some_and(|current| current.stamp == prior.stamp) {
-            let journal = Journal {
-                client: Client::from_id(client),
-                path,
-                key: key.to_owned(),
-                stamp,
-            };
             import(&tx, &journal)?;
         }
         tx.commit()?;
@@ -728,7 +746,8 @@ fn read_session(row: &Row<'_>) -> rusqlite::Result<Session> {
 
 fn checkpoint(db: &Connection, key: &str) -> rusqlite::Result<Option<Checkpoint>> {
     db.prepare_cached(
-        "SELECT path, dev, ino, size, mtime, mtime_ns, changed_at_ns FROM sessions WHERE key = ?1",
+        "SELECT path, dev, ino, size, mtime, mtime_ns, changed_at_ns, reader
+           FROM sessions WHERE key = ?1",
     )?
     .query_row([key], |row| {
         Ok(Checkpoint {
@@ -741,6 +760,7 @@ fn checkpoint(db: &Connection, key: &str) -> rusqlite::Result<Option<Checkpoint>
                 mtime_ns: row.get(5)?,
                 changed_at_ns: row.get(6)?,
             },
+            reader: row.get(7)?,
         })
     })
     .optional()
@@ -753,8 +773,9 @@ fn import(db: &Connection, journal: &Journal) -> Result<()> {
     // journal so the indexed counters describe the same bytes as its evidence.
     db.execute("DELETE FROM sessions WHERE key = ?1", [&journal.key])?;
     db.execute(
-        "INSERT INTO sessions (key, client, path, dev, ino, size, mtime, mtime_ns, changed_at_ns)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO sessions
+             (key, client, path, dev, ino, size, mtime, mtime_ns, changed_at_ns, reader)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             journal.key,
             journal.client.id(),
@@ -765,6 +786,7 @@ fn import(db: &Connection, journal: &Journal) -> Result<()> {
             stamp.mtime,
             stamp.mtime_ns,
             stamp.changed_at_ns,
+            journal.client.reader(),
         ],
     )?;
 

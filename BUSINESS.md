@@ -43,6 +43,12 @@ from the size of incoming tool results.
   Gross input adds uncached input and cache reads. Output includes thinking.
   Repeated observations of one step revise its counters at its first position.
   Generic activity and checkpoint records do not supply planner usage.
+  A completed checkpoint is a compaction. Its text is the summary that
+  replaces the earlier context, including user requests that were still
+  waiting. Its own tokens are not in any total.
+- When Lens starts to read more from one client's journals, it raises that
+  client's reader revision (`Client::reader`). The next refresh reindexes only
+  those journals, once. Saved baselines and other clients stay as they are.
 - Gemini CLI main chats use the full session ID from their header. A JSONL
   continuation supersedes the older JSON copy. Replacements, removals and
   rewinds govern which assistant messages survive. Each surviving message

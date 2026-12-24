@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- Show the compactions of Antigravity CLI sessions, with their time, the input
+  before and after, and the summary in the context views. Lens reported none
+  before. Sessions that are already in the index are read again once.
+
 ## [0.5.0] - 2026-12-23
 
 - Include Claude and Codex sessions when a profile links its journal directory

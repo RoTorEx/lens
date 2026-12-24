@@ -943,7 +943,7 @@ fn journal_events(
                 Client::Qwen | Client::Kimi | Client::Antigravity
             ) {
                 let markers: &[&[u8]] = if session.client == Client::Antigravity {
-                    &[b"\"USER_INPUT\""]
+                    &[b"\"USER_INPUT\"", b"\"CHECKPOINT\""]
                 } else if session.client == Client::Qwen {
                     &[
                         b"\"functionCall\"",
