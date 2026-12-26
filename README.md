@@ -508,3 +508,5 @@ and both assets appear on the [Releases page](https://github.com/RoTorEx/lens/re
 ## License
 
 [MIT](LICENSE)
+
+Made by [Aleksey Strelkov](https://alekseystrelkov.com) at [42nd Floor](https://42nd-floor.com).
